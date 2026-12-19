@@ -11,18 +11,21 @@ that apply to contributions.
 
 ## Before You Start
 
-For substantial changes, please open or join a discussion before
-starting implementation. This helps establish the intended behavior
-and avoids spending time on work that may not fit the project's
-direction.
+For substantial changes, please discuss the proposal with the
+maintainer before starting implementation. This helps establish the
+intended behavior and avoids spending time on work that may not fit
+the project's direction.
 
-Bug reports and feature discussions should explain the problem or
-proposed outcome clearly. For bug reports, include relevant versions,
-environment details, logs with secrets removed, and reliable
-reproduction steps where possible.
+GitHub Issues are not used for bug reports, feature requests, or
+project discussions. Please use the project's established
+communication channels and coordinate directly with the maintainer.
 
-For security vulnerabilities, do not open a public issue. Follow the
-private reporting guidance in [SECURITY.md](SECURITY.md).
+When reporting a bug, include relevant versions, environment details,
+logs with secrets removed, and reliable reproduction steps where
+possible.
+
+For security vulnerabilities, do not disclose them through public
+channels. Follow the private reporting guidance in [SECURITY.md](SECURITY.md).
 
 ## Development Guidelines
 
@@ -97,23 +100,29 @@ the project's contribution requirements.
 For this project, a DCO sign-off is required on **every commit**, not
 just the final commit in a series.
 
-## Submitting Changes
+## Contribution Workflow
 
-When submitting a pull request:
+Cadence does not currently use GitHub Issues or GitHub pull requests
+as part of its contribution workflow. Do not open an issue or pull
+request expecting it to be reviewed, tracked, or merged.
 
-1. Explain the problem or motivation.
-2. Describe the changes and their externally observable behavior.
-3. Link any related issue or design discussion.
-4. Summarize the tests and checks you ran, including any that could
-   not be completed.
-5. Call out compatibility, migration, configuration, or operational
-   impacts.
+Coordinate proposed contributions directly with the maintainer
+through the project's established communication channels before
+beginning implementation. Agree on the scope, approach, and review
+expectations first.
 
-Keep pull requests focused and reasonably sized. Be prepared to discuss
-the design and revise the contribution based on review feedback.
+When a contribution is requested or coordinated, provide:
 
-Do not force-push, rewrite shared history, or merge a contribution
-without the appropriate coordination and authorization.
+1. A clear explanation of the problem or motivation.
+2. A description of the changes and their externally observable
+   behavior.
+3. Links to any relevant design discussions or project context.
+4. A summary of tests and checks run, including anything not completed.
+5. Any compatibility, migration, configuration, or operational impacts.
+
+The project may use other review and integration methods as appropriate.
+This workflow may change as the project and its contributor community
+evolve.
 
 ## Licensing
 

@@ -241,7 +241,7 @@ service, or environment is not available, state that limitation clearly.
 - Do not add speculative promises, unsupported compatibility claims,
   or unverified operational instructions.
 
-## Project Planning Records and SourceVault Compatibility
+## Project Planning Records and Future Compatibility
 
 The project-planning repository is the canonical home for Cadence product
 plans, architecture decisions, and cross-project planning conventions.
@@ -250,33 +250,75 @@ Before creating or changing project work records, consult the current
 [GotCode project-tracking convention](https://github.com/gotcode-org/project-planning/tree/main/templates/project-tracking)
 and the relevant Cadence planning documents.
 
-The proposed [SourceVault Project Storage Specification](https://github.com/gotcode-org/project-planning/blob/main/sourcevault/PROJECT-STORAGE-SPEC.md)
-defines a future Git-native record format intended to be managed by
-SourceVault and independently consumed by Blueprint. It is currently a
-draft and is not yet an approved storage contract.
+The proposed Git-native project storage specification describes a future
+shared record format. It is currently a draft and is not an approved
+storage contract.
 
-Until that specification is finalized and explicitly adopted:
+Until a new format is explicitly approved and adopted:
 
-- Do not invent or independently implement a competing project-record
-  layout, schema, identifier convention, or workflow format.
 - Follow the currently approved project-tracking convention when
-  maintaining project work records.
-- Treat the SourceVault specification as design context only. Its
-  proposed directory layout, frontmatter, workflow schema, and sharding
-  rules are not implementation requirements yet.
-- Do not create SourceVault application dependencies or require a
-  SourceVault service/database for Cadence development.
-- Preserve the ability for project records to be imported into a future
-  SourceVault-compatible repository format. Preserve existing ULIDs,
-  creation dates, record content, and Git history when migrating.
-- Blueprint must ultimately be able to read the finalized format
-  directly from a Git repository without requiring SourceVault to be
-  running. Do not make Cadence-specific assumptions that would prevent
-  independent readers from interpreting the shared format.
+  creating and maintaining work records.
+- Do not independently introduce a competing record layout, schema,
+  identifier convention, or workflow.
+- Do not migrate, rename, or reorganize existing project records.
+- Preserve existing ULIDs, creation dates, record content, and Git
+  history.
+- Do not introduce dependencies on external project-management
+  services or databases. Project records must remain usable directly
+  from the Git repository.
 
-When the storage specification is approved or materially revised, review
-these instructions and update them only with explicit maintainer approval.
-Do not silently promote a draft proposal into a binding engineering rule.
+### Maintaining TODO.md and CHANGELOG.md
+
+Until project-tracking automation is available, agents are responsible
+for manually maintaining the repository-root `TODO.md` and
+`CHANGELOG.md` files.
+
+These files must remain consistent with the actual project work records
+and implemented behavior.
+
+**TODO.md**
+
+- Add an entry when a new tracked work item is created.
+- Keep entries synchronized when work-item descriptions, priorities,
+  or statuses change.
+- Mark completed items as completed rather than silently removing them.
+- Include the work-item ID and a link to its corresponding record.
+- Keep the file useful as a high-level project overview. It is not a
+  replacement for the detailed work-item records.
+- Do not mark work complete merely because implementation has started
+  or because an agent believes the work is substantially finished.
+
+**CHANGELOG.md**
+
+- Update it when a completed change is meaningful to users,
+  administrators, operators, or contributors.
+- Include the originating work-item ID with each entry and link to
+  its work record.
+- Describe the actual change or observable result, not just the
+  original task title.
+- Group entries under the appropriate release or development heading.
+- Do not add routine internal work, incomplete changes, or every
+  administrative task merely because its work item was closed.
+- Do not duplicate an existing entry when updating or revisiting work.
+
+**General requirements**
+
+- Update the relevant tracking files as part of the same work that
+  creates, changes, or completes the associated work item.
+- Review both files before reporting work complete.
+- Preserve useful existing content and organization.
+- Do not claim that a change has shipped unless it has actually been
+  released.
+- If an entry's release status or changelog relevance is unclear,
+  ask the maintainer rather than guessing.
+
+These files are maintained manually for now. Do not introduce scripts,
+generators, or automated synchronization mechanisms without explicit
+approval.
+
+When the shared project storage specification is approved and Cadence
+formally adopts it, these instructions can be revised. Do not silently
+promote a draft proposal into a binding engineering rule.
 
 ## Completion Report
 

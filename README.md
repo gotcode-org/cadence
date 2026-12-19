@@ -1,0 +1,119 @@
+# Cadence
+
+Cadence is a self-hosted Discord music bot written in Go. It is being
+built to provide reliable music playback and a shared music experience
+across Discord servers and voice channels, while remaining straightforward
+to run and operate yourself.
+
+The goal is a capable, maintainable music bot that can grow over time
+without becoming tied to a hosted service or a single Discord server.
+
+## What Cadence Is
+
+Cadence is intended to run as one application that can manage multiple
+Discord bot identities and multiple independent playback sessions.
+
+A single bot identity can participate in one voice channel per Discord
+server, while the same identity can serve different servers concurrently.
+When more than one music session is needed in the same server, Cadence
+will be able to manage additional bot identities within that same running
+application.
+
+Each voice-channel session will have its own queue and playback state.
+People in a voice channel will be able to share that session rather than
+having to manage separate personal players.
+
+Cadence is designed as a self-hosted application for people who want to
+run and manage their own bot. It is not intended to be a hosted music-bot
+service.
+
+## Project Goals
+
+The main goals for Cadence are:
+
+- **Reliable playback:** dependable voice connections, audio delivery,
+  and recovery from interruptions.
+- **Multiple sessions:** independent playback in multiple voice channels
+  and Discord servers from one running Cadence instance.
+- **Multiple bot identities:** support multiple Discord bot accounts
+  when multiple simultaneous sessions are needed within one server.
+- **Shared music experience:** queues, playlists, playback controls, and
+  related features that work naturally for everyone in a voice channel.
+- **Persistence:** retain playlists and important queue state across
+  restarts, with backup and recovery capabilities.
+- **Operational visibility:** useful logs, health information, and
+  metrics to make the application understandable and maintainable.
+- **Straightforward self-hosting:** support practical deployment as a
+  standalone application or in a container.
+- **Room to grow:** keep application logic separated from Discord,
+  audio providers, and storage so that the project can evolve without
+  becoming difficult to maintain.
+
+## Roadmap
+
+### Version 1.x
+
+The first major release is focused on delivering a solid, usable music
+bot with YouTube as its initial music provider.
+
+The planned 1.x foundation includes:
+
+- Discord bot connectivity and voice playback.
+- Multiple Discord servers and independent voice-channel sessions.
+- Management of multiple bot identities in one Cadence process.
+- Queue and playlist management.
+- Playback controls and sensible session recovery.
+- Persistent application data and backup/restore support.
+- Prefix commands and Discord slash commands.
+- Useful playback information and music-related interactive features.
+- Configuration, logging, metrics, and operational health reporting.
+
+The emphasis for 1.x is a dependable end-to-end application, not simply
+a collection of provider integrations.
+
+### Version 2.x and Beyond
+
+Additional music providers are planned for a later release. Potential
+integrations include Plex and other services such as Pandora and Spotify.
+Their inclusion will depend on provider capabilities, API availability,
+and applicable terms of service.
+
+The architecture will leave room for these integrations, but the initial
+release will concentrate on getting YouTube playback and the overall
+session experience right.
+
+Other ideas may be explored as the project develops. The roadmap is
+directional; details and priorities may change as implementation and
+testing provide better information.
+
+## Design Approach
+
+Cadence is being developed as a modular monolith: one application and
+one deployment, with clear internal boundaries.
+
+The intent is to keep core application behavior independent of specific
+Discord, audio-provider, and persistence implementations wherever
+practical. This should make the system easier to test, operate, and
+extend while avoiding the overhead of splitting the application into
+separate services prematurely.
+
+Reliability and maintainability take priority over adding features
+quickly. Changes are expected to be developed and tested deliberately,
+with particular attention to concurrency, voice-session lifecycle,
+recovery, and data integrity.
+
+## Project Status
+
+Cadence is under active development. It is not yet a stable, general-use
+release, and the roadmap describes intended capabilities rather than a
+promise that every feature is currently available.
+
+The repository will document implementation status, development
+practices, architecture, and future plans as those materials are
+established.
+
+## License
+
+Cadence is licensed under the GNU General Public License, version 3 or
+(at your option) any later version. See [LICENSE](LICENSE) for the
+complete license text.

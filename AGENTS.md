@@ -241,6 +241,43 @@ service, or environment is not available, state that limitation clearly.
 - Do not add speculative promises, unsupported compatibility claims,
   or unverified operational instructions.
 
+## Project Planning Records and SourceVault Compatibility
+
+The project-planning repository is the canonical home for Cadence product
+plans, architecture decisions, and cross-project planning conventions.
+
+Before creating or changing project work records, consult the current
+[GotCode project-tracking convention](https://github.com/gotcode-org/project-planning/tree/main/templates/project-tracking)
+and the relevant Cadence planning documents.
+
+The proposed [SourceVault Project Storage Specification](https://github.com/gotcode-org/project-planning/blob/main/sourcevault/PROJECT-STORAGE-SPEC.md)
+defines a future Git-native record format intended to be managed by
+SourceVault and independently consumed by Blueprint. It is currently a
+draft and is not yet an approved storage contract.
+
+Until that specification is finalized and explicitly adopted:
+
+- Do not invent or independently implement a competing project-record
+  layout, schema, identifier convention, or workflow format.
+- Follow the currently approved project-tracking convention when
+  maintaining project work records.
+- Treat the SourceVault specification as design context only. Its
+  proposed directory layout, frontmatter, workflow schema, and sharding
+  rules are not implementation requirements yet.
+- Do not create SourceVault application dependencies or require a
+  SourceVault service/database for Cadence development.
+- Preserve the ability for project records to be imported into a future
+  SourceVault-compatible repository format. Preserve existing ULIDs,
+  creation dates, record content, and Git history when migrating.
+- Blueprint must ultimately be able to read the finalized format
+  directly from a Git repository without requiring SourceVault to be
+  running. Do not make Cadence-specific assumptions that would prevent
+  independent readers from interpreting the shared format.
+
+When the storage specification is approved or materially revised, review
+these instructions and update them only with explicit maintainer approval.
+Do not silently promote a draft proposal into a binding engineering rule.
+
 ## Completion Report
 
 When completing an implementation or review, report:

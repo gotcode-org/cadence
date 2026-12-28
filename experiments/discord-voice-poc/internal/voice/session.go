@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	disgovoice "github.com/disgoorg/disgo/voice"
@@ -16,7 +18,10 @@ import (
 	"gotcode.org/gotcode/cadence/experiments/discord-voice-poc/internal/observe"
 )
 
-const defaultCloseTimeout = 5 * time.Second
+const (
+	defaultCloseTimeout  = 5 * time.Second
+	defaultDetachTimeout = 1 * time.Second
+)
 
 // SessionState describes the lifecycle state of a single-guild voice session.
 type SessionState string
@@ -60,6 +65,8 @@ var (
 	ErrMoveDisconnectAckTimeout = errors.New("timed out waiting for move disconnect acknowledgment")
 	// ErrOldConnStillRegistered indicates the old DisGo voice connection remained registered after disconnect teardown.
 	ErrOldConnStillRegistered = errors.New("old voice connection still registered in voice manager")
+	// ErrWatcherShutdownTimeout indicates Close expired before the sender watcher goroutine exited.
+	ErrWatcherShutdownTimeout = errors.New("timed out waiting for sender watcher exit")
 )
 
 // VoiceConn abstracts the per-guild DisGo voice connection operations owned by GuildSession.
@@ -78,6 +85,58 @@ type DAVEInspectable interface {
 	DAVESnapshot() (dave.Snapshot, bool)
 	EpochCode(ctx context.Context) (string, error)
 	WaitDAVEReady(ctx context.Context) (time.Duration, error)
+}
+
+type ownedVoiceConn struct {
+	VoiceConn
+	closeOnce sync.Once
+}
+
+func newOwnedVoiceConn(raw VoiceConn) *ownedVoiceConn {
+	if raw == nil {
+		return nil
+	}
+	if owned, ok := raw.(*ownedVoiceConn); ok {
+		return owned
+	}
+	return &ownedVoiceConn{VoiceConn: raw}
+}
+
+func (c *ownedVoiceConn) Close(ctx context.Context) {
+	if c == nil || c.VoiceConn == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		c.VoiceConn.Close(ctx)
+	})
+}
+
+func (c *ownedVoiceConn) expectsDisconnectAck() bool {
+	if c == nil || c.VoiceConn == nil {
+		return false
+	}
+	if ack, ok := c.VoiceConn.(disconnectAckConn); ok {
+		return ack.expectsDisconnectAck()
+	}
+	return false
+}
+
+func (c *ownedVoiceConn) removedFromManager() bool {
+	if c == nil || c.VoiceConn == nil {
+		return true
+	}
+	if rem, ok := c.VoiceConn.(managerRemovalChecker); ok {
+		return rem.removedFromManager()
+	}
+	return true
+}
+
+func (c *ownedVoiceConn) daveInspectable() (DAVEInspectable, bool) {
+	if c == nil || c.VoiceConn == nil {
+		return nil, false
+	}
+	ins, ok := c.VoiceConn.(DAVEInspectable)
+	return ins, ok
 }
 
 type disconnectAckConn interface {
@@ -204,8 +263,12 @@ type SessionOptions struct {
 	Tone                  audio.ToneOptions
 	Sender                SenderOptions
 	SourceFactory         SourceFactory
+	TrackProvider         TrackProvider
+	Controller            ControllerOptions
+	Retirer               RetirerOptions
 	CloseTimeout          time.Duration
 	MoveDisconnectTimeout time.Duration
+	DetachTimeout         time.Duration
 }
 
 // SessionSnapshot captures an immutable point-in-time view of a GuildSession.
@@ -225,13 +288,17 @@ type SessionSnapshot struct {
 	Stats               observe.SenderStatsSnapshot
 }
 
-// GuildSession owns the voice connection, audio source, AudioSender, and metrics for one guild.
+// GuildSession owns the persistent playback transport/controller pipeline and
+// active Discord voice connection for one guild.
 type GuildSession struct {
-	guildID       snowflake.ID
-	connFactory   ConnFactory
-	sourceFactory SourceFactory
-	opts          SessionOptions
-	metrics       *observe.SenderMetrics
+	guildID         snowflake.ID
+	connFactory     ConnFactory
+	sourceFactory   SourceFactory
+	opts            SessionOptions
+	toneMode        bool
+	metrics         *observe.SenderMetrics
+	playbackMetrics *observe.PlaybackMetrics
+	transport       *SwitchableTransport
 
 	mu                  sync.Mutex
 	state               SessionState
@@ -240,9 +307,16 @@ type GuildSession struct {
 	freqHz              float64
 	sourceEOF           bool
 	lastErr             error
-	conn                VoiceConn
-	source              SessionSource
+	conn                *ownedVoiceConn
+	pipeGen             uint64
+	retirer             *StreamRetirer
 	sender              *AudioSender
+	controller          *PlaybackController
+	toneProv            *sessionToneProvider
+	pipelineFailed      bool
+	activeToneSrc       *sessionToneTrackSource
+	activeToneTrackID   string
+	toneSeq             uint64
 	opGen               uint64
 	opCancel            context.CancelFunc
 	opDone              chan struct{}
@@ -261,9 +335,146 @@ type GuildSession struct {
 	onWaitCleanup      func(point string)
 	onAfterWaitCleanup func(point string)
 	onWaitMoveAck      func()
+	onMoveBeforeDetach func()
+	onMoveBeforeAttach func()
 }
 
-// NewGuildSession validates options and creates an idle GuildSession for guildID.
+type sessionToneTrackSource struct {
+	base      SessionSource
+	tone      *audio.ToneSource
+	closeOnce sync.Once
+	closeErr  error
+	sawEOF    atomic.Bool
+	errMu     sync.Mutex
+	errVal    error
+}
+
+func newSessionToneTrackSource(base SessionSource) *sessionToneTrackSource {
+	tone, _ := base.(*audio.ToneSource)
+	return &sessionToneTrackSource{
+		base: base,
+		tone: tone,
+	}
+}
+
+func (a *sessionToneTrackSource) setReadErr(err error) {
+	a.errMu.Lock()
+	if a.errVal == nil {
+		a.errVal = err
+	}
+	a.errMu.Unlock()
+}
+
+func (a *sessionToneTrackSource) readErr() error {
+	a.errMu.Lock()
+	err := a.errVal
+	a.errMu.Unlock()
+	return err
+}
+
+func (a *sessionToneTrackSource) readNextFrame(ctx context.Context) ([]byte, error) {
+	if a.tone != nil {
+		return a.tone.NextFrameContext(ctx)
+	}
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		frame, err := a.base.NextFrame()
+		if err != nil || len(frame) > 0 {
+			return frame, err
+		}
+		timer := time.NewTimer(5 * time.Millisecond)
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		select {
+		case <-timer.C:
+		case <-ctxDone:
+			timer.Stop()
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (a *sessionToneTrackSource) NextFrame(ctx context.Context) ([]byte, error) {
+	frame, err := a.readNextFrame(ctx)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			a.sawEOF.Store(true)
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			a.setReadErr(err)
+		}
+	}
+	return frame, err
+}
+
+func (a *sessionToneTrackSource) Close() error {
+	a.closeOnce.Do(func() {
+		a.closeErr = a.base.Close()
+	})
+	return a.closeErr
+}
+
+type sessionToneProvider struct {
+	sess        *GuildSession
+	mu          sync.Mutex
+	lastTrackID string
+	lastSrc     *sessionToneTrackSource
+}
+
+func (p *sessionToneProvider) Open(ctx context.Context, track TrackDescriptor) (audio.TrackSource, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	p.sess.mu.Lock()
+	freqHz := p.sess.freqHz
+	p.sess.mu.Unlock()
+
+	src, err := p.sess.sourceFactory(freqHz)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := newSessionToneTrackSource(src)
+
+	p.mu.Lock()
+	p.lastTrackID = track.TrackID
+	p.lastSrc = wrapped
+	p.mu.Unlock()
+
+	return wrapped, nil
+}
+
+func (p *sessionToneProvider) take(trackID string) *sessionToneTrackSource {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastTrackID != trackID {
+		return nil
+	}
+	src := p.lastSrc
+	p.lastTrackID = ""
+	p.lastSrc = nil
+	return src
+}
+
+func (p *sessionToneProvider) clear(trackID string) {
+	p.mu.Lock()
+	if p.lastTrackID == trackID {
+		p.lastTrackID = ""
+		p.lastSrc = nil
+	}
+	p.mu.Unlock()
+}
+
+// NewGuildSession validates options and creates an idle GuildSession for guildID
+// with an initialized persistent SwitchableTransport, AudioSender, StreamRetirer,
+// and PlaybackController pipeline.
 func NewGuildSession(guildID snowflake.ID, connFactory ConnFactory, opts SessionOptions) (*GuildSession, error) {
 	if guildID == 0 {
 		return nil, ErrInvalidGuildID
@@ -291,16 +502,109 @@ func NewGuildSession(guildID snowflake.ID, connFactory ConnFactory, opts Session
 		}
 	}
 
-	return &GuildSession{
-		guildID:        guildID,
-		connFactory:    connFactory,
-		sourceFactory:  srcFactory,
-		opts:           norm,
-		metrics:        observe.NewSenderMetrics(),
-		state:          StateIdle,
-		freqHz:         freqHz,
-		pendingCleanup: make(map[chan struct{}]struct{}),
-	}, nil
+	playMetrics := norm.Controller.Metrics
+	if playMetrics == nil {
+		playMetrics = norm.Retirer.Metrics
+	}
+	if playMetrics == nil {
+		playMetrics = observe.NewPlaybackMetrics()
+	}
+
+	s := &GuildSession{
+		guildID:         guildID,
+		connFactory:     connFactory,
+		sourceFactory:   srcFactory,
+		opts:            norm,
+		toneMode:        norm.TrackProvider == nil,
+		metrics:         observe.NewSenderMetrics(),
+		playbackMetrics: playMetrics,
+		transport:       NewSwitchableTransport(),
+		state:           StateIdle,
+		freqHz:          freqHz,
+		pendingCleanup:  make(map[chan struct{}]struct{}),
+	}
+
+	s.mu.Lock()
+	err = s.initPipelineLocked()
+	s.mu.Unlock()
+	if err != nil {
+		_, _ = s.transport.Close(context.Background())
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *GuildSession) initPipelineLocked() error {
+	retOpts := s.opts.Retirer
+	if retOpts.Metrics == nil {
+		retOpts.Metrics = s.playbackMetrics
+	}
+	retirer, err := NewStreamRetirer(retOpts)
+	if err != nil {
+		return err
+	}
+
+	senderOpts := s.opts.Sender
+	senderOpts.Metrics = s.metrics
+	sender, err := NewPersistentAudioSender(s.transport, senderOpts)
+	if err != nil {
+		retirer.Close()
+		return err
+	}
+	if err := sender.Start(context.Background()); err != nil {
+		_ = sender.Close()
+		retirer.Close()
+		return err
+	}
+
+	nextGen := s.pipeGen + 1
+	var toneProv *sessionToneProvider
+	provider := s.opts.TrackProvider
+	if provider == nil {
+		toneProv = &sessionToneProvider{sess: s}
+		provider = toneProv
+	}
+
+	ctrlOpts := s.opts.Controller
+	ctrlOpts.Metrics = s.playbackMetrics
+	ctrlOpts.SharedRetirer = false
+
+	ctrl, err := NewPlaybackController(sender, retirer, provider, ctrlOpts)
+	if err != nil {
+		_ = sender.Close()
+		retirer.Close()
+		return err
+	}
+
+	s.pipeGen = nextGen
+	s.retirer = retirer
+	s.sender = sender
+	s.controller = ctrl
+	s.toneProv = toneProv
+	s.pipelineFailed = false
+	s.activeToneSrc = nil
+	s.activeToneTrackID = ""
+	s.startSenderWatcherLocked(sender, nextGen)
+	return nil
+}
+
+// Controller returns the session's current PlaybackController.
+// Preserved across ordinary Join, Move, and Leave transitions; rebuilt only on
+// a subsequent Join after a terminal sender failure, or cleared when closed.
+func (s *GuildSession) Controller() *PlaybackController {
+	s.mu.Lock()
+	ctrl := s.controller
+	s.mu.Unlock()
+	return ctrl
+}
+
+// PlaybackSnapshot returns an immutable snapshot from the session's active PlaybackController.
+func (s *GuildSession) PlaybackSnapshot() PlaybackSnapshot {
+	ctrl := s.Controller()
+	if ctrl == nil {
+		return PlaybackSnapshot{State: PlaybackClosed}
+	}
+	return ctrl.Snapshot()
 }
 
 // GuildID returns the guild snowflake ID owned by this session.
@@ -311,6 +615,7 @@ func (s *GuildSession) GuildID() snowflake.ID {
 // State returns the current lifecycle state.
 func (s *GuildSession) State() SessionState {
 	s.mu.Lock()
+	s.reconcileConnectedStateLocked()
 	st := s.state
 	s.mu.Unlock()
 	return st
@@ -324,6 +629,7 @@ func (s *GuildSession) Stats() observe.SenderStatsSnapshot {
 // Snapshot returns an immutable point-in-time view of session state and metrics.
 func (s *GuildSession) Snapshot() SessionSnapshot {
 	s.mu.Lock()
+	s.reconcileConnectedStateLocked()
 	snap := SessionSnapshot{
 		GuildID:             s.guildID,
 		ChannelID:           s.channelID,
@@ -339,7 +645,7 @@ func (s *GuildSession) Snapshot() SessionSnapshot {
 	conn := s.conn
 	s.mu.Unlock()
 	snap.Stats = s.metrics.Snapshot()
-	if ins, ok := conn.(DAVEInspectable); ok {
+	if ins, ok := conn.daveInspectable(); ok {
 		snap.DAVE, snap.DAVEAvailable = ins.DAVESnapshot()
 	}
 	return snap
@@ -347,6 +653,7 @@ func (s *GuildSession) Snapshot() SessionSnapshot {
 
 func (s *GuildSession) inspectableConn() (DAVEInspectable, error) {
 	s.mu.Lock()
+	s.reconcileConnectedStateLocked()
 	if s.state == StateClosed || s.closing {
 		s.mu.Unlock()
 		return nil, ErrSessionClosed
@@ -358,7 +665,7 @@ func (s *GuildSession) inspectableConn() (DAVEInspectable, error) {
 	conn := s.conn
 	s.mu.Unlock()
 
-	ins, ok := conn.(DAVEInspectable)
+	ins, ok := conn.daveInspectable()
 	if !ok {
 		return nil, dave.ErrNotInspectable
 	}
@@ -395,8 +702,8 @@ func (s *GuildSession) WaitDAVEReady(ctx context.Context) (time.Duration, error)
 	return ins.WaitDAVEReady(ctx)
 }
 
-// Join connects to channelID and starts audio delivery for this guild.
-// Join is idempotent when already connected to channelID.
+// Join connects to channelID and ensures the guild's persistent playback pipeline
+// is attached. Join is idempotent when already connected to channelID.
 func (s *GuildSession) Join(ctx context.Context, channelID snowflake.ID) error {
 	if channelID == 0 {
 		return ErrInvalidChannelID
@@ -439,7 +746,6 @@ func (s *GuildSession) Join(ctx context.Context, channelID snowflake.ID) error {
 	}
 
 	prevState := s.state
-	freqHz := s.freqHz
 	s.opGen++
 	myGen := s.opGen
 	opCtx, opCancel := context.WithCancel(ctx)
@@ -448,6 +754,18 @@ func (s *GuildSession) Join(ctx context.Context, channelID snowflake.ID) error {
 	s.lastErr = nil
 	s.opCancel = opCancel
 	s.opDone = opDone
+	pipelineFailed := s.pipelineFailed || s.controller == nil
+	var oldCtrl *PlaybackController
+	var oldWatch chan struct{}
+	if pipelineFailed {
+		oldCtrl = s.controller
+		oldWatch = s.watchDone
+		s.controller = nil
+		s.sender = nil
+		s.retirer = nil
+		s.watchDone = nil
+		s.activeToneSrc = nil
+	}
 	s.mu.Unlock()
 
 	defer func() {
@@ -461,8 +779,7 @@ func (s *GuildSession) Join(ctx context.Context, channelID snowflake.ID) error {
 		close(opDone)
 	}()
 
-	conn, source, sender, err := s.openAndStartPipeline(opCtx, myGen, StateConnecting, channelID, freqHz, false)
-	if err != nil {
+	revertJoinErr := func(err error) error {
 		s.mu.Lock()
 		if s.opGen == myGen && s.state == StateConnecting && !s.closing {
 			s.state = prevState
@@ -472,26 +789,124 @@ func (s *GuildSession) Join(ctx context.Context, channelID snowflake.ID) error {
 		return err
 	}
 
-	s.mu.Lock()
-	if s.opGen != myGen || s.closing || s.state != StateConnecting {
-		closing := s.closing
+	if pipelineFailed {
+		if oldCtrl != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), s.opts.CloseTimeout)
+			_ = oldCtrl.Close(shutCtx)
+			cancel()
+		}
+		if oldWatch != nil {
+			<-oldWatch
+		}
+
+		s.mu.Lock()
+		if s.opGen != myGen || s.closing || s.state != StateConnecting {
+			closing := s.closing
+			s.mu.Unlock()
+			return preemptedErr(closing, opCtx)
+		}
+		if err := s.initPipelineLocked(); err != nil {
+			s.pipelineFailed = true
+			if s.opGen == myGen && s.state == StateConnecting && !s.closing {
+				s.state = prevState
+				s.lastErr = err
+			}
+			s.mu.Unlock()
+			return err
+		}
 		s.mu.Unlock()
-		s.teardownTuple(ctx, sender, source, conn, nil, nil)
+	}
+
+	if s.transport.Draining() {
+		return revertJoinErr(ErrTransportDetaching)
+	}
+
+	rawConn, err := s.connFactory(s.guildID)
+	if err != nil {
+		return revertJoinErr(err)
+	}
+	conn := newOwnedVoiceConn(rawConn)
+
+	if err := conn.Open(opCtx, channelID, false, true); err != nil {
+		s.closeConnBounded(context.Background(), conn)
+		return revertJoinErr(err)
+	}
+
+	s.mu.Lock()
+	preempted := s.opGen != myGen || s.closing || s.state != StateConnecting
+	closing := s.closing
+	ctrl := s.controller
+	toneProv := s.toneProv
+	var toneTrack TrackDescriptor
+	if !preempted && s.toneMode {
+		s.toneSeq++
+		toneTrack = TrackDescriptor{
+			TrackID: fmt.Sprintf("tone-%d-%d", s.guildID, s.toneSeq),
+		}
+	}
+	s.mu.Unlock()
+	if preempted {
+		s.closeConnBounded(context.Background(), conn)
 		return preemptedErr(closing, opCtx)
 	}
+
+	var toneSrc *sessionToneTrackSource
+	if s.toneMode {
+		if err := ctrl.Play(opCtx, toneTrack); err != nil {
+			if toneProv != nil {
+				toneProv.clear(toneTrack.TrackID)
+			}
+			s.closeConnBounded(context.Background(), conn)
+			return revertJoinErr(err)
+		}
+		if toneProv != nil {
+			toneSrc = toneProv.take(toneTrack.TrackID)
+		}
+	}
+
+	s.mu.Lock()
+	if s.opGen != myGen || s.closing || s.state != StateConnecting || s.pipelineFailed {
+		closing := s.closing
+		failed := s.pipelineFailed
+		errOut := s.lastErr
+		s.mu.Unlock()
+		if s.toneMode && !closing {
+			s.stopPlaybackAndWaitRetirer(context.Background())
+		}
+		s.closeConnBounded(context.Background(), conn)
+		if failed && errOut != nil {
+			return errOut
+		}
+		return preemptedErr(closing, opCtx)
+	}
+	if err := s.transport.Attach(conn); err != nil {
+		closing := s.closing
+		if !closing {
+			s.state = prevState
+			s.lastErr = err
+		}
+		s.mu.Unlock()
+		if s.toneMode && !closing {
+			s.stopPlaybackAndWaitRetirer(context.Background())
+		}
+		s.closeConnBounded(context.Background(), conn)
+		return err
+	}
 	s.conn = conn
-	s.source = source
-	s.sender = sender
 	s.channelID = channelID
+	s.activeToneSrc = toneSrc
+	s.activeToneTrackID = toneTrack.TrackID
 	s.sourceEOF = false
 	s.lastErr = nil
 	s.state = StatePlaying
-	s.startSenderWatcherLocked(sender)
+	s.reconcileConnectedStateLocked()
 	s.mu.Unlock()
 	return nil
 }
 
-// Move moves an active session to targetChannelID using MoveStrategyRejoin.
+// Move moves an active session to targetChannelID using MoveStrategyRejoin while
+// preserving the persistent SwitchableTransport, AudioSender, StreamRetirer,
+// PlaybackController, and active TrackStream.
 // MoveStrategyInPlace is explicitly rejected with ErrUnsupportedMoveStrategy.
 func (s *GuildSession) Move(ctx context.Context, targetChannelID snowflake.ID) error {
 	if targetChannelID == 0 {
@@ -524,20 +939,12 @@ func (s *GuildSession) Move(ctx context.Context, targetChannelID snowflake.ID) e
 		return nil
 	}
 
-	wasPaused := s.state == StatePaused
-	freqHz := s.freqHz
-	oldSender := s.sender
-	oldSource := s.source
 	oldConn := s.conn
-	oldWatchDone := s.watchDone
-	s.sender = nil
-	s.source = nil
 	s.conn = nil
-	s.watchDone = nil
 	prior := s.snapshotCleanupLocked()
 
 	var moveAckCh chan struct{}
-	if ackConn, ok := oldConn.(disconnectAckConn); ok && ackConn.expectsDisconnectAck() {
+	if oldConn.expectsDisconnectAck() {
 		moveAckCh = make(chan struct{})
 	}
 
@@ -556,6 +963,8 @@ func (s *GuildSession) Move(ctx context.Context, targetChannelID snowflake.ID) e
 		s.moveAckGen = 0
 		s.moveAckCh = nil
 	}
+	onBeforeDetach := s.onMoveBeforeDetach
+	onBeforeAttach := s.onMoveBeforeAttach
 	s.mu.Unlock()
 
 	defer func() {
@@ -573,22 +982,58 @@ func (s *GuildSession) Move(ctx context.Context, targetChannelID snowflake.ID) e
 		close(opDone)
 	}()
 
-	// Rejoin step 1-3: stop old sender, wait for old watcher/cleanup, close old source, close old connection.
-	s.teardownTuple(ctx, oldSender, oldSource, oldConn, oldWatchDone, prior)
+	waitAll(prior)
 
-	// Rejoin step 4: wait boundedly for the expected disconnect echo before creating any replacement conn.
+	if onBeforeDetach != nil {
+		onBeforeDetach()
+	}
+
+	// Rejoin step 1: detach old transport from persistent AudioSender (force-closing on timeout).
+	detachBudgetCtx, detachBudgetCancel := s.newCloseBudgetCtx(opCtx)
+	connToClose, detachErr := s.detachTransportForTeardown(detachBudgetCtx, oldConn)
+	detachBudgetCancel()
+	if connToClose != nil {
+		s.closeConnBounded(opCtx, connToClose)
+	}
+
+	s.mu.Lock()
+	if s.opGen != myGen || s.closing || s.state != StateMoving {
+		closing := s.closing
+		s.mu.Unlock()
+		return preemptedErr(closing, opCtx)
+	}
+	if s.pipelineFailed {
+		errOut := s.lastErr
+		if errOut == nil {
+			errOut = ErrSenderClosed
+		}
+		s.mu.Unlock()
+		return s.finalizeFailedMove(myGen, errOut)
+	}
+	s.mu.Unlock()
+
+	if detachErr != nil {
+		s.stopPlaybackAndWaitRetirer(context.Background())
+		return s.finalizeFailedMove(myGen, detachErr)
+	}
+
+	// Rejoin step 2: wait boundedly for the expected disconnect echo before creating any replacement conn.
 	if moveAckCh != nil {
 		if err := s.waitMoveDisconnectAck(opCtx, myGen, moveAckCh); err != nil {
-			s.finalizeFailedMove(myGen, err)
-			return err
+			if !s.movePreempted(myGen) {
+				s.stopPlaybackAndWaitRetirer(context.Background())
+			}
+			return s.finalizeFailedMove(myGen, err)
 		}
 	}
 
-	// Rejoin step 5: verify old connection is no longer registered in DisGo's VoiceManager.
-	if remConn, ok := oldConn.(managerRemovalChecker); ok && !remConn.removedFromManager() {
+	// Rejoin step 3: verify old connection is no longer registered in DisGo's VoiceManager.
+	if !oldConn.removedFromManager() {
 		err := ErrOldConnStillRegistered
-		s.finalizeFailedMove(myGen, err)
-		return err
+		if !s.movePreempted(myGen) {
+			s.stopPlaybackAndWaitRetirer(context.Background())
+		}
+		return s.finalizeFailedMove(myGen, err)
 	}
 
 	s.mu.Lock()
@@ -601,36 +1046,83 @@ func (s *GuildSession) Move(ctx context.Context, targetChannelID snowflake.ID) e
 		s.mu.Unlock()
 		return preemptedErr(closing, opCtx)
 	}
+	if s.pipelineFailed {
+		errOut := s.lastErr
+		s.mu.Unlock()
+		if errOut == nil {
+			errOut = ErrSenderClosed
+		}
+		return s.finalizeFailedMove(myGen, errOut)
+	}
 	s.mu.Unlock()
 
-	// Rejoin step 6: create fresh conn, open target channel, start new AudioSender.
-	newConn, newSource, newSender, err := s.openAndStartPipeline(opCtx, myGen, StateMoving, targetChannelID, freqHz, wasPaused)
-	if err != nil {
-		s.finalizeFailedMove(myGen, err)
-		return err
+	if s.transport.Draining() {
+		s.stopPlaybackAndWaitRetirer(context.Background())
+		return s.finalizeFailedMove(myGen, ErrTransportDetaching)
 	}
 
+	// Rejoin step 4: create and open replacement VoiceConn without touching sender/controller.
+	rawNewConn, err := s.connFactory(s.guildID)
+	if err != nil {
+		if !s.movePreempted(myGen) {
+			s.stopPlaybackAndWaitRetirer(context.Background())
+		}
+		return s.finalizeFailedMove(myGen, err)
+	}
+	newConn := newOwnedVoiceConn(rawNewConn)
+
+	if err := newConn.Open(opCtx, targetChannelID, false, true); err != nil {
+		s.closeConnBounded(context.Background(), newConn)
+		if !s.movePreempted(myGen) {
+			s.stopPlaybackAndWaitRetirer(context.Background())
+		}
+		return s.finalizeFailedMove(myGen, err)
+	}
+
+	if onBeforeAttach != nil {
+		onBeforeAttach()
+	}
+
+	// Rejoin step 5: atomic preemption check, transport Attach, and controller-reconciled publication under s.mu.
 	s.mu.Lock()
 	if s.opGen != myGen || s.closing || s.state != StateMoving {
 		closing := s.closing
 		s.mu.Unlock()
-		s.teardownTuple(ctx, newSender, newSource, newConn, nil, nil)
+		s.closeConnBounded(context.Background(), newConn)
 		return preemptedErr(closing, opCtx)
 	}
-	s.conn = newConn
-	s.source = newSource
-	s.sender = newSender
-	s.channelID = targetChannelID
-	s.sourceEOF = false
-	s.lastErr = nil
-	if wasPaused {
-		s.state = StatePaused
-	} else {
-		s.state = StatePlaying
+	if s.pipelineFailed {
+		errOut := s.lastErr
+		s.mu.Unlock()
+		if errOut == nil {
+			errOut = ErrSenderClosed
+		}
+		s.closeConnBounded(context.Background(), newConn)
+		return s.finalizeFailedMove(myGen, errOut)
 	}
-	s.startSenderWatcherLocked(newSender)
+	if err := s.transport.Attach(newConn); err != nil {
+		closing := s.closing
+		s.mu.Unlock()
+		s.closeConnBounded(context.Background(), newConn)
+		if !closing && !s.movePreempted(myGen) {
+			s.stopPlaybackAndWaitRetirer(context.Background())
+		}
+		return s.finalizeFailedMove(myGen, err)
+	}
+	s.conn = newConn
+	s.channelID = targetChannelID
+	s.lastErr = nil
+	s.state = StatePlaying
+	s.reconcileConnectedStateLocked()
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *GuildSession) movePreempted(myGen uint64) bool {
+	s.mu.Lock()
+	preempted := s.opGen != myGen || s.closing || s.state != StateMoving
+	s.mu.Unlock()
+	return preempted
 }
 
 // Pause pauses audio output while retaining the voice connection.
@@ -640,19 +1132,33 @@ func (s *GuildSession) Pause() error {
 		s.mu.Unlock()
 		return ErrSessionClosed
 	}
-	if s.state == StatePaused {
-		s.mu.Unlock()
-		return nil
-	}
-	if s.state != StatePlaying || s.source == nil {
+	s.reconcileConnectedStateLocked()
+	if (s.state != StatePlaying && s.state != StatePaused && s.state != StateMoving) || s.pipelineFailed || s.controller == nil {
 		s.mu.Unlock()
 		return ErrNotConnected
 	}
-	src := s.source
-	s.state = StatePaused
+	if s.toneMode && s.sourceEOF {
+		s.mu.Unlock()
+		return nil
+	}
+	ctrl := s.controller
 	s.mu.Unlock()
 
-	src.SetPaused(true)
+	ctx, cancel := context.WithTimeout(context.Background(), s.opts.CloseTimeout)
+	err := ctrl.Pause(ctx)
+	cancel()
+
+	s.mu.Lock()
+	s.reconcileConnectedStateLocked()
+	eof := s.toneMode && s.sourceEOF
+	s.mu.Unlock()
+
+	if err != nil {
+		if errors.Is(err, ErrNothingPlaying) && eof {
+			return nil
+		}
+		return err
+	}
 	return nil
 }
 
@@ -663,57 +1169,75 @@ func (s *GuildSession) Resume() error {
 		s.mu.Unlock()
 		return ErrSessionClosed
 	}
-	if s.state == StatePlaying {
-		s.mu.Unlock()
-		return nil
-	}
-	if s.state != StatePaused {
+	s.reconcileConnectedStateLocked()
+	if (s.state != StatePlaying && s.state != StatePaused && s.state != StateMoving) || s.pipelineFailed || s.controller == nil {
 		s.mu.Unlock()
 		return ErrNotConnected
 	}
-	if s.sourceEOF || s.source == nil {
+	if s.toneMode && s.sourceEOF {
 		s.mu.Unlock()
 		return ErrSourceExhausted
 	}
-	src := s.source
-	s.state = StatePlaying
+	ctrl := s.controller
 	s.mu.Unlock()
 
-	src.SetPaused(false)
+	ctx, cancel := context.WithTimeout(context.Background(), s.opts.CloseTimeout)
+	err := ctrl.Resume(ctx)
+	cancel()
+
+	s.mu.Lock()
+	s.reconcileConnectedStateLocked()
+	eof := s.toneMode && s.sourceEOF
+	s.mu.Unlock()
+
+	if err != nil {
+		if eof && errors.Is(err, ErrNothingPlaying) {
+			return ErrSourceExhausted
+		}
+		return err
+	}
 	return nil
 }
 
-// Skip updates the tone frequency in Hz on an active session without rebuilding transport.
+// Skip updates the tone frequency in Hz on an active tone-mode session without
+// rebuilding transport.
 func (s *GuildSession) Skip(freqHz float64) error {
 	s.mu.Lock()
 	if s.state == StateClosed || s.closing {
 		s.mu.Unlock()
 		return ErrSessionClosed
 	}
+	s.reconcileConnectedStateLocked()
 	if s.state != StatePlaying && s.state != StatePaused {
 		s.mu.Unlock()
 		return ErrNotConnected
 	}
-	if s.sourceEOF || s.source == nil {
+	if s.sourceEOF {
 		s.mu.Unlock()
 		return ErrSourceExhausted
 	}
-	src := s.source
+	if s.activeToneSrc == nil {
+		s.mu.Unlock()
+		return ErrNothingPlaying
+	}
+	src := s.activeToneSrc
 	s.mu.Unlock()
 
-	if err := src.SetFrequency(freqHz); err != nil {
+	if err := src.base.SetFrequency(freqHz); err != nil {
 		return err
 	}
 
 	s.mu.Lock()
-	if s.source == src {
+	if s.activeToneSrc == src {
 		s.freqHz = freqHz
 	}
 	s.mu.Unlock()
 	return nil
 }
 
-// Leave disconnects from any active voice channel, cleans up owned resources, and transitions to Idle.
+// Leave disconnects from any active voice channel, detaches the transport, stops
+// active playback, closes the VoiceConn, and transitions to Idle while keeping
+// the persistent transport/sender/controller pipeline reusable.
 // Leave is idempotent on Idle or Disconnected sessions.
 func (s *GuildSession) Leave(ctx context.Context) error {
 	if ctx == nil {
@@ -736,7 +1260,7 @@ func (s *GuildSession) Leave(ctx context.Context) error {
 		return ErrSessionClosed
 	}
 	if (s.state == StateIdle || s.state == StateDisconnected) &&
-		s.opDone == nil && s.sender == nil && s.source == nil && s.conn == nil {
+		s.opDone == nil && s.conn == nil && s.activeToneSrc == nil && !s.transport.Draining() {
 		prior := s.snapshotCleanupLocked()
 		onWait := s.onWaitCleanup
 		onAfter := s.onAfterWaitCleanup
@@ -744,6 +1268,7 @@ func (s *GuildSession) Leave(ctx context.Context) error {
 		s.channelID = 0
 		s.sourceEOF = false
 		s.lastErr = nil
+		s.activeToneTrackID = ""
 		s.mu.Unlock()
 		if len(prior) > 0 && onWait != nil {
 			onWait("leave_fast_prior")
@@ -758,24 +1283,22 @@ func (s *GuildSession) Leave(ctx context.Context) error {
 	s.opGen++
 	opCancel := s.opCancel
 	opDone := s.opDone
-	sender := s.sender
-	source := s.source
 	conn := s.conn
-	watchDone := s.watchDone
+	toneSrc := s.activeToneSrc
 	s.opCancel = nil
 	s.opDone = nil
 	s.moveAckGen = 0
 	s.moveAckCh = nil
-	s.sender = nil
-	s.source = nil
 	s.conn = nil
-	s.watchDone = nil
+	s.activeToneSrc = nil
+	s.activeToneTrackID = ""
 	s.channelID = 0
 	s.sourceEOF = false
 	s.lastErr = nil
 	s.state = StateIdle
 	prior := s.snapshotCleanupLocked()
 	leaveDone := s.registerCleanupLocked()
+	hasWatch := s.watchDone != nil
 	onWait := s.onWaitCleanup
 	s.mu.Unlock()
 
@@ -784,7 +1307,7 @@ func (s *GuildSession) Leave(ctx context.Context) error {
 		close(leaveDone)
 	}()
 
-	if (opDone != nil || watchDone != nil || len(prior) > 0) && onWait != nil {
+	if (opDone != nil || hasWatch || len(prior) > 0) && onWait != nil {
 		onWait("leave_wait")
 	}
 	if opCancel != nil {
@@ -793,11 +1316,27 @@ func (s *GuildSession) Leave(ctx context.Context) error {
 	if opDone != nil {
 		<-opDone
 	}
+	waitAll(prior)
 
-	return s.teardownTuple(ctx, sender, source, conn, watchDone, prior)
+	budgetCtx, budgetCancel := s.newCloseBudgetCtx(ctx)
+	defer budgetCancel()
+
+	connToClose, _ := s.detachTransportForTeardown(budgetCtx, conn)
+	s.stopPlaybackAndWaitRetirer(budgetCtx)
+
+	var srcErr error
+	if toneSrc != nil {
+		srcErr = toneSrc.Close()
+	}
+	if connToClose != nil {
+		s.closeConnForce(budgetCtx, connToClose)
+	}
+	return srcErr
 }
 
-// Close permanently terminates the session, stops its sender, and releases all owned resources.
+// Close permanently terminates the session, detaches transport, stops its
+// PlaybackController (owning AudioSender and StreamRetirer), closes SwitchableTransport,
+// closes any active VoiceConn, and awaits bounded watcher exit.
 // Close is idempotent.
 func (s *GuildSession) Close(ctx context.Context) error {
 	if ctx == nil {
@@ -812,7 +1351,9 @@ func (s *GuildSession) Close(ctx context.Context) error {
 		if onWait != nil {
 			onWait("close_wait_done")
 		}
-		<-closeDone
+		if err := waitDoneCtx(ctx, closeDone); err != nil {
+			return err
+		}
 		s.mu.Lock()
 		err := s.closeErr
 		s.mu.Unlock()
@@ -825,17 +1366,21 @@ func (s *GuildSession) Close(ctx context.Context) error {
 	s.opGen++
 	opCancel := s.opCancel
 	opDone := s.opDone
-	sender := s.sender
-	source := s.source
 	conn := s.conn
+	toneSrc := s.activeToneSrc
+	ctrl := s.controller
 	watchDone := s.watchDone
 	s.opCancel = nil
 	s.opDone = nil
 	s.moveAckGen = 0
 	s.moveAckCh = nil
-	s.sender = nil
-	s.source = nil
 	s.conn = nil
+	s.activeToneSrc = nil
+	s.activeToneTrackID = ""
+	s.controller = nil
+	s.sender = nil
+	s.retirer = nil
+	s.toneProv = nil
 	s.watchDone = nil
 	s.channelID = 0
 	s.sourceEOF = false
@@ -845,18 +1390,61 @@ func (s *GuildSession) Close(ctx context.Context) error {
 	onWait := s.onWaitCleanup
 	s.mu.Unlock()
 
+	budgetCtx, budgetCancel := s.newCloseBudgetCtx(ctx)
+	defer budgetCancel()
+
 	if (opDone != nil || watchDone != nil || len(prior) > 0) && onWait != nil {
 		onWait("close_wait_prior")
 	}
 	if opCancel != nil {
 		opCancel()
 	}
+	var preWaitErr error
 	if opDone != nil {
-		<-opDone
+		if err := waitDoneCtx(budgetCtx, opDone); err != nil {
+			preWaitErr = errors.Join(preWaitErr, fmt.Errorf("wait operation exit: %w", err))
+		}
+	}
+	if len(prior) > 0 {
+		if err := waitAllCtx(budgetCtx, prior); err != nil {
+			preWaitErr = errors.Join(preWaitErr, fmt.Errorf("wait prior cleanup: %w", err))
+		}
 	}
 
-	err := s.teardownTuple(ctx, sender, source, conn, watchDone, prior)
+	// Phase 1: Detach transport (forcing old VoiceConn close if wedged so controller/sender Close unblocks).
+	connToClose, detachErr := s.detachTransportForTeardown(budgetCtx, conn)
 
+	// Phase 2: Close PlaybackController (owns AudioSender, StreamRetirer, scheduler, observer shutdown).
+	var ctrlErr error
+	if ctrl != nil {
+		ctrlErr = ctrl.Close(budgetCtx)
+	}
+
+	// Phase 3: Permanently close SwitchableTransport.
+	trConn, trCloseErr := s.transport.Close(budgetCtx)
+	if connToClose == nil && trConn != nil {
+		connToClose, _ = trConn.(*ownedVoiceConn)
+	}
+
+	// Phase 4: Bounded wait for session watcher exit before final VoiceConn close.
+	var watchErr error
+	if watchDone != nil {
+		if err := waitDoneCtx(budgetCtx, watchDone); err != nil {
+			watchErr = fmt.Errorf("%w: %w", ErrWatcherShutdownTimeout, err)
+		}
+	}
+
+	// Phase 5: Close VoiceConn at most once (no-op if already force-closed during Phase 1).
+	if connToClose != nil {
+		s.closeConnForce(budgetCtx, connToClose)
+	}
+
+	var srcErr error
+	if toneSrc != nil {
+		srcErr = toneSrc.Close()
+	}
+
+	err := errors.Join(preWaitErr, srcErr, ctrlErr, detachErr, trCloseErr, watchErr)
 	s.mu.Lock()
 	s.closeErr = err
 	delete(s.pendingCleanup, closeDone)
@@ -950,19 +1538,26 @@ func (s *GuildSession) waitMoveDisconnectAck(opCtx context.Context, myGen uint64
 	}
 }
 
-func (s *GuildSession) finalizeFailedMove(myGen uint64, err error) {
+func (s *GuildSession) finalizeFailedMove(myGen uint64, err error) error {
 	s.mu.Lock()
 	if s.moveAckGen == myGen {
 		s.moveAckGen = 0
 		s.moveAckCh = nil
 	}
+	outErr := err
 	if s.opGen == myGen && s.state == StateMoving && !s.closing {
+		if s.pipelineFailed && s.lastErr != nil {
+			outErr = s.lastErr
+		}
 		s.state = StateDisconnected
 		s.channelID = 0
 		s.sourceEOF = false
-		s.lastErr = err
+		s.activeToneSrc = nil
+		s.activeToneTrackID = ""
+		s.lastErr = outErr
 	}
 	s.mu.Unlock()
+	return outErr
 }
 
 // OnVoiceStateUpdate processes bot voice state events from Discord.
@@ -977,7 +1572,7 @@ func (s *GuildSession) OnVoiceStateUpdate(channelID *snowflake.ID) {
 		s.mu.Unlock()
 		return
 	}
-	if s.state == StateIdle || s.state == StateDisconnected || s.state == StateClosed || s.closing {
+	if (s.state == StateIdle || s.state == StateDisconnected || s.state == StateClosed || s.closing) && !s.transport.Draining() {
 		prior := s.snapshotCleanupLocked()
 		closeDone := s.closeDone
 		onWait := s.onWaitCleanup
@@ -991,22 +1586,31 @@ func (s *GuildSession) OnVoiceStateUpdate(channelID *snowflake.ID) {
 		waitAll(prior)
 		return
 	}
+	if s.state == StateClosed || s.closing {
+		closeDone := s.closeDone
+		onWait := s.onWaitCleanup
+		s.mu.Unlock()
+		if closeDone != nil && onWait != nil {
+			onWait("disconnect_wait")
+		}
+		if closeDone != nil {
+			<-closeDone
+		}
+		return
+	}
 
 	s.opGen++
 	opCancel := s.opCancel
 	opDone := s.opDone
-	sender := s.sender
-	source := s.source
 	conn := s.conn
-	watchDone := s.watchDone
+	toneSrc := s.activeToneSrc
 	s.opCancel = nil
 	s.opDone = nil
 	s.moveAckGen = 0
 	s.moveAckCh = nil
-	s.sender = nil
-	s.source = nil
 	s.conn = nil
-	s.watchDone = nil
+	s.activeToneSrc = nil
+	s.activeToneTrackID = ""
 	s.channelID = 0
 	s.sourceEOF = false
 	s.lastErr = ErrExternalDisconnect
@@ -1026,7 +1630,19 @@ func (s *GuildSession) OnVoiceStateUpdate(channelID *snowflake.ID) {
 	if opDone != nil {
 		<-opDone
 	}
-	_ = s.teardownTuple(context.Background(), sender, source, conn, watchDone, prior)
+	waitAll(prior)
+
+	budgetCtx, budgetCancel := s.newCloseBudgetCtx(context.Background())
+	defer budgetCancel()
+
+	connToClose, _ := s.detachTransportForTeardown(budgetCtx, conn)
+	s.stopPlaybackAndWaitRetirer(budgetCtx)
+	if toneSrc != nil {
+		_ = toneSrc.Close()
+	}
+	if connToClose != nil {
+		s.closeConnForce(budgetCtx, connToClose)
+	}
 }
 
 // OnVoiceServerUpdate records the updated voice server endpoint without tearing down healthy sessions.
@@ -1051,66 +1667,79 @@ func (s *GuildSession) OnGatewayReconnect(resumed bool) {
 	s.mu.Unlock()
 }
 
-func (s *GuildSession) openAndStartPipeline(
-	opCtx context.Context,
-	myGen uint64,
-	expectedState SessionState,
-	channelID snowflake.ID,
-	freqHz float64,
-	paused bool,
-) (VoiceConn, SessionSource, *AudioSender, error) {
-	conn, err := s.connFactory(s.guildID)
-	if err != nil {
-		return nil, nil, nil, err
+func (s *GuildSession) reconcileConnectedStateLocked() {
+	if s.closing || s.conn == nil || s.pipelineFailed || s.controller == nil || (s.state != StatePlaying && s.state != StatePaused) {
+		return
+	}
+	ctrlSnap := s.controller.Snapshot()
+	if !s.toneMode {
+		if ctrlSnap.State == PlaybackPaused {
+			s.state = StatePaused
+		} else {
+			s.state = StatePlaying
+		}
+		return
 	}
 
-	if err := conn.Open(opCtx, channelID, false, true); err != nil {
-		s.closeConnBounded(context.Background(), conn)
-		return nil, nil, nil, err
+	src := s.activeToneSrc
+	if src == nil {
+		if ctrlSnap.State == PlaybackPlaying {
+			s.state = StatePlaying
+		} else {
+			s.state = StatePaused
+		}
+		return
 	}
 
-	s.mu.Lock()
-	preempted := s.opGen != myGen || s.closing || s.state != expectedState
-	closing := s.closing
-	s.mu.Unlock()
-	if preempted {
-		s.closeConnBounded(context.Background(), conn)
-		return nil, nil, nil, preemptedErr(closing, opCtx)
+	switch ctrlSnap.State {
+	case PlaybackPlaying:
+		s.sourceEOF = false
+		s.lastErr = nil
+		s.state = StatePlaying
+	case PlaybackPaused:
+		s.state = StatePaused
+	case PlaybackIdle:
+		if s.sourceEOF {
+			s.state = StatePaused
+			return
+		}
+		if ctrlSnap.LastErr != nil {
+			s.sourceEOF = false
+			s.lastErr = ctrlSnap.LastErr
+			s.activeToneSrc = nil
+			s.activeToneTrackID = ""
+			s.state = StatePaused
+			return
+		}
+		if readErr := src.readErr(); readErr != nil {
+			s.sourceEOF = false
+			s.lastErr = readErr
+			s.activeToneSrc = nil
+			s.activeToneTrackID = ""
+			s.state = StatePaused
+			return
+		}
+		if src.sawEOF.Load() {
+			s.sourceEOF = true
+			s.lastErr = nil
+			s.state = StatePaused
+			return
+		}
+		s.sourceEOF = false
+		s.activeToneSrc = nil
+		s.activeToneTrackID = ""
+		s.state = StatePaused
 	}
-
-	source, err := s.sourceFactory(freqHz)
-	if err != nil {
-		s.closeConnBounded(context.Background(), conn)
-		return nil, nil, nil, err
-	}
-	if paused {
-		source.SetPaused(true)
-	}
-
-	senderOpts := s.opts.Sender
-	senderOpts.Metrics = s.metrics
-	sender, err := NewAudioSender(source, conn, senderOpts)
-	if err != nil {
-		_ = source.Close()
-		s.closeConnBounded(context.Background(), conn)
-		return nil, nil, nil, err
-	}
-
-	if err := sender.Start(context.Background()); err != nil {
-		_ = sender.Close()
-		s.closeConnBounded(context.Background(), conn)
-		return nil, nil, nil, err
-	}
-
-	return conn, source, sender, nil
 }
 
-func (s *GuildSession) startSenderWatcherLocked(sender *AudioSender) {
+func (s *GuildSession) startSenderWatcherLocked(sender *AudioSender, pipeGen uint64) {
 	watchDone := make(chan struct{})
 	s.watchDone = watchDone
-	onExit := s.onWatcherExit
 	go func() {
 		defer func() {
+			s.mu.Lock()
+			onExit := s.onWatcherExit
+			s.mu.Unlock()
 			if onExit != nil {
 				onExit()
 			}
@@ -1118,72 +1747,134 @@ func (s *GuildSession) startSenderWatcherLocked(sender *AudioSender) {
 			close(watchDone)
 		}()
 		<-sender.Done()
-		s.onSenderExited(sender, sender.Err(), watchDone)
+		s.onSenderExited(sender, pipeGen, sender.Err(), watchDone)
 	}()
 }
 
-func (s *GuildSession) onSenderExited(sender *AudioSender, err error, watchDone chan struct{}) {
+func (s *GuildSession) onSenderExited(sender *AudioSender, pipeGen uint64, err error, watchDone chan struct{}) {
 	s.mu.Lock()
-	if s.sender != sender || s.state == StateClosed || s.closing {
+	if s.sender != sender || s.pipeGen != pipeGen || s.state == StateClosed || s.closing {
 		s.mu.Unlock()
 		return
 	}
-	s.sender = nil
+	if err == nil {
+		// Persistent sender only exits with nil when stopped/closed by session lifecycle.
+		s.mu.Unlock()
+		return
+	}
+
+	s.pipelineFailed = true
 	if s.watchDone == watchDone {
 		s.watchDone = nil
 	}
-	src := s.source
-	s.source = nil
+	s.lastErr = err
 	prior := s.snapshotCleanupLocked()
 	s.ensurePendingCleanupLocked(watchDone)
 
-	if err == nil {
-		// Finite source reached io.EOF cleanly: retain VoiceConn and pause session.
-		s.sourceEOF = true
-		s.lastErr = nil
-		s.state = StatePaused
+	if s.state == StateMoving || s.state == StateConnecting {
+		opCancel := s.opCancel
 		s.mu.Unlock()
-		waitAll(prior)
-		if src != nil {
-			_ = src.Close()
+		if opCancel != nil {
+			opCancel()
 		}
 		return
 	}
 
-	// Terminal sender error: tear down resources and enter Disconnected.
 	conn := s.conn
 	s.conn = nil
+	toneSrc := s.activeToneSrc
+	s.activeToneSrc = nil
+	s.activeToneTrackID = ""
 	s.channelID = 0
 	s.sourceEOF = false
-	s.lastErr = err
 	s.state = StateDisconnected
 	s.mu.Unlock()
 
 	waitAll(prior)
-	if src != nil {
-		_ = src.Close()
+	budgetCtx, budgetCancel := s.newCloseBudgetCtx(context.Background())
+	defer budgetCancel()
+
+	connToClose, _ := s.detachTransportForTeardown(budgetCtx, conn)
+	if toneSrc != nil {
+		_ = toneSrc.Close()
 	}
-	if conn != nil {
-		s.closeConnBounded(context.Background(), conn)
+	if connToClose != nil {
+		s.closeConnForce(budgetCtx, connToClose)
 	}
 }
 
-func (s *GuildSession) teardownTuple(ctx context.Context, sender *AudioSender, source SessionSource, conn VoiceConn, watchDone chan struct{}, prior []chan struct{}) error {
-	if sender != nil {
-		sender.Stop()
+func (s *GuildSession) detachTransportForTeardown(budgetCtx context.Context, ownedConn *ownedVoiceConn) (*ownedVoiceConn, error) {
+	detachCtx, detachCancel := context.WithTimeout(budgetCtx, s.opts.DetachTimeout)
+	detached, detachErr := s.transport.Detach(detachCtx)
+	detachCancel()
+
+	connToClose := ownedConn
+	if connToClose == nil && detached != nil {
+		connToClose, _ = detached.(*ownedVoiceConn)
 	}
-	if watchDone != nil {
-		<-watchDone
+	if detachErr == nil {
+		return connToClose, nil
 	}
-	waitAll(prior)
-	var srcErr error
-	if source != nil {
-		srcErr = source.Close()
+
+	if errors.Is(detachErr, ErrTransportDetachTimeout) {
+		if connToClose != nil {
+			s.closeConnForce(budgetCtx, connToClose)
+		}
+		if budgetCtx.Err() != nil {
+			return connToClose, detachErr
+		}
+		reDrainTimeout := s.opts.DetachTimeout
+		if reDrainTimeout <= 0 || reDrainTimeout > 250*time.Millisecond {
+			reDrainTimeout = 250 * time.Millisecond
+		}
+		reDrainCtx, reDrainCancel := context.WithTimeout(budgetCtx, reDrainTimeout)
+		_, reDrainErr := s.transport.Detach(reDrainCtx)
+		reDrainCancel()
+		return connToClose, reDrainErr
 	}
-	if conn != nil {
-		s.closeConnBounded(ctx, conn)
+	return connToClose, detachErr
+}
+
+func (s *GuildSession) stopPlaybackAndWaitRetirer(ctx context.Context) {
+	s.mu.Lock()
+	ctrl := s.controller
+	ret := s.retirer
+	failed := s.pipelineFailed
+	s.mu.Unlock()
+	if ctrl == nil || failed {
+		return
 	}
-	return srcErr
+
+	stopCtx, stopCancel := s.newCloseBudgetCtx(ctx)
+	_ = ctrl.Stop(stopCtx)
+	if ret != nil {
+		_ = ret.WaitAll(stopCtx)
+	}
+	stopCancel()
+}
+
+func (s *GuildSession) newCloseBudgetCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil || ctx.Err() != nil {
+		return context.WithTimeout(context.Background(), s.opts.CloseTimeout)
+	}
+	return context.WithTimeout(ctx, s.opts.CloseTimeout)
+}
+
+func (s *GuildSession) closeConnForce(budgetCtx context.Context, conn *ownedVoiceConn) {
+	if conn == nil {
+		return
+	}
+	if budgetCtx != nil && budgetCtx.Err() == nil {
+		conn.Close(budgetCtx)
+		return
+	}
+	grace := min(s.opts.CloseTimeout, 50*time.Millisecond)
+	if grace <= 0 {
+		grace = 50 * time.Millisecond
+	}
+	forceCtx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	conn.Close(forceCtx)
 }
 
 func (s *GuildSession) snapshotCleanupLocked() []chan struct{} {
@@ -1300,6 +1991,12 @@ func normalizeSessionOptions(opts SessionOptions) (SessionOptions, error) {
 	}
 	if opts.MoveDisconnectTimeout == 0 {
 		opts.MoveDisconnectTimeout = opts.CloseTimeout
+	}
+	if opts.DetachTimeout < 0 {
+		return SessionOptions{}, fmt.Errorf("detach timeout must be non-negative, got %s", opts.DetachTimeout)
+	}
+	if opts.DetachTimeout == 0 {
+		opts.DetachTimeout = min(defaultDetachTimeout, opts.CloseTimeout)
 	}
 	return opts, nil
 }

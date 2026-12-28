@@ -137,12 +137,12 @@ type fakeTransport struct {
 	daveReady atomic.Bool
 	clock     senderClock
 
-	mu         sync.Mutex
-	events     []transportEvent
-	writeHooks []error
-	speakHooks []error
-	onWrite    func(ctx context.Context, frame []byte) error
-	onSpeak    func(ctx context.Context, flags disgovoice.SpeakingFlags) error
+	mu          sync.Mutex
+	events      []transportEvent
+	writeHooks  []error
+	speakHooks  []error
+	onWrite     func(ctx context.Context, frame []byte) error
+	onSpeak     func(ctx context.Context, flags disgovoice.SpeakingFlags) error
 	writeNotify chan struct{}
 }
 
@@ -371,6 +371,88 @@ func mustWaitDone(t *testing.T, done <-chan struct{}, timeout time.Duration) {
 	case <-timer.C:
 		t.Fatalf("timed out waiting for sender Done()")
 	}
+}
+
+type fakeTrackSource struct {
+	mu       sync.Mutex
+	steps    []sourceStep
+	reuseBuf []byte
+
+	onNext  func(ctx context.Context) ([]byte, error)
+	onClose func() error
+
+	nextCount  atomic.Int32
+	closeCount atomic.Int32
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeCh    chan struct{}
+}
+
+func newFakeTrackSource(steps ...sourceStep) *fakeTrackSource {
+	return &fakeTrackSource{
+		steps:   append([]sourceStep(nil), steps...),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (s *fakeTrackSource) NextFrame(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.onNext != nil {
+		s.nextCount.Add(1)
+		return s.onNext(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.nextCount.Add(1)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, io.EOF
+	}
+	if len(s.steps) == 0 {
+		return nil, io.EOF
+	}
+	step := s.steps[0]
+	s.steps = s.steps[1:]
+	if step.err != nil {
+		return nil, step.err
+	}
+	if step.frame == nil {
+		return nil, nil
+	}
+	if s.reuseBuf != nil {
+		if cap(s.reuseBuf) < len(step.frame) {
+			s.reuseBuf = make([]byte, len(step.frame))
+		}
+		s.reuseBuf = s.reuseBuf[:len(step.frame)]
+		copy(s.reuseBuf, step.frame)
+		return s.reuseBuf, nil
+	}
+	return bytes.Clone(step.frame), nil
+}
+
+func (s *fakeTrackSource) Close() error {
+	s.closed.Store(true)
+	s.closeCount.Add(1)
+	s.closeOnce.Do(func() {
+		close(s.closeCh)
+	})
+	if s.onClose != nil {
+		return s.onClose()
+	}
+	return nil
+}
+
+func (s *fakeTrackSource) NextCount() int32 {
+	return s.nextCount.Load()
+}
+
+func (s *fakeTrackSource) CloseCount() int32 {
+	return s.closeCount.Load()
 }
 
 var _ error = errors.New("compile check")

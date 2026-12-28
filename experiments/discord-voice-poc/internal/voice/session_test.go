@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -34,6 +35,7 @@ type fakeVoiceConn struct {
 	openCount  int
 	closeCount int
 	writes     int
+	frames     [][]byte
 	speaking   []disgovoice.SpeakingFlags
 	openFn     func(ctx context.Context, ch snowflake.ID) error
 	writeFn    func(ctx context.Context, frame []byte) error
@@ -89,6 +91,7 @@ func (c *fakeVoiceConn) WriteOpus(ctx context.Context, frame []byte) error {
 
 	c.mu.Lock()
 	c.writes++
+	c.frames = append(c.frames, bytes.Clone(frame))
 	c.mu.Unlock()
 
 	select {
@@ -166,6 +169,22 @@ func (c *fakeVoiceConn) CloseCount() int {
 	n := c.closeCount
 	c.mu.Unlock()
 	return n
+}
+
+func (c *fakeVoiceConn) OpusFrames() [][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([][]byte, len(c.frames))
+	for i, f := range c.frames {
+		out[i] = bytes.Clone(f)
+	}
+	return out
+}
+
+func (c *fakeVoiceConn) SpeakingHistory() []disgovoice.SpeakingFlags {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]disgovoice.SpeakingFlags(nil), c.speaking...)
 }
 
 func (c *fakeVoiceConn) WaitWrites(t *testing.T, target int, timeout time.Duration) {
@@ -360,6 +379,7 @@ func TestSessionJoinSuccessFailureAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewGuildSession error: %v", err)
 		}
+		defer func() { _ = sess.Close(context.Background()) }()
 		if err := sess.Join(context.Background(), 10); !errors.Is(err, errDial) {
 			t.Fatalf("Join expected %v, got %v", errDial, err)
 		}
@@ -387,6 +407,7 @@ func TestSessionJoinSuccessFailureAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewGuildSession error: %v", err)
 		}
+		defer func() { _ = sess.Close(context.Background()) }()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
@@ -418,6 +439,7 @@ func TestSessionJoinSuccessFailureAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewGuildSession error: %v", err)
 		}
+		defer func() { _ = sess.Close(context.Background()) }()
 		joinErr := make(chan error, 1)
 		go func() { joinErr <- sess.Join(context.Background(), 30) }()
 		<-openStarted
@@ -641,17 +663,19 @@ func TestSessionTerminalSenderError(t *testing.T) {
 	}
 	defer func() { _ = sess.Close(context.Background()) }()
 
+	watcherExited := make(chan struct{})
+	var exitOnce sync.Once
+	sess.mu.Lock()
+	sess.onWatcherExit = func() {
+		exitOnce.Do(func() { close(watcherExited) })
+	}
+	sess.mu.Unlock()
+
 	if err := sess.Join(context.Background(), 4001); err != nil {
 		t.Fatalf("Join error: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if sess.State() == StateDisconnected {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitChan(t, watcherExited, "terminal sender watcher exit")
 
 	snap := sess.Snapshot()
 	if snap.State != StateDisconnected || !errors.Is(snap.LastErr, disgovoice.ErrGatewayNotConnected) {
@@ -685,7 +709,7 @@ func TestSessionFiniteSourceEOF(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if snap := sess.Snapshot(); snap.State == StatePaused && snap.SourceEOF {
+		if snap := sess.Snapshot(); snap.State == StatePaused && snap.SourceEOF && snap.Stats.SilenceFramesSent == DefaultSilenceTrailFrames {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -723,6 +747,19 @@ func TestSessionFiniteSourceEOF(t *testing.T) {
 
 func TestSessionStaleSenderWatcherProtection(t *testing.T) {
 	hub := newFakeConnHub()
+	var failConn2 atomic.Bool
+	var connSeq atomic.Int32
+	hub.onCreat = func(c *fakeVoiceConn) {
+		if connSeq.Add(1) == 2 {
+			c.writeFn = func(context.Context, []byte) error {
+				if failConn2.Load() {
+					return disgovoice.ErrGatewayNotConnected
+				}
+				return nil
+			}
+		}
+	}
+
 	sess, err := NewGuildSession(60, hub.Factory(), SessionOptions{})
 	if err != nil {
 		t.Fatalf("NewGuildSession error: %v", err)
@@ -732,9 +769,14 @@ func TestSessionStaleSenderWatcherProtection(t *testing.T) {
 	if err := sess.Join(context.Background(), 6001); err != nil {
 		t.Fatalf("Join error: %v", err)
 	}
+	hub.Conns(60)[0].WaitWrites(t, 2, 2*time.Second)
 
 	sess.mu.Lock()
+	oldTransport := sess.transport
 	oldSender := sess.sender
+	oldRetirer := sess.retirer
+	oldCtrl := sess.controller
+	oldPipeGen := sess.pipeGen
 	oldWatchDone := sess.watchDone
 	sess.mu.Unlock()
 
@@ -742,14 +784,37 @@ func TestSessionStaleSenderWatcherProtection(t *testing.T) {
 		t.Fatalf("Move error: %v", err)
 	}
 
-	// Directly invoke stale watcher callback with an error from oldSender; must be ignored.
-	sess.onSenderExited(oldSender, net.ErrClosed, oldWatchDone)
+	sess.mu.Lock()
+	if sess.transport != oldTransport || sess.sender != oldSender || sess.retirer != oldRetirer || sess.controller != oldCtrl || sess.pipeGen != oldPipeGen {
+		sess.mu.Unlock()
+		t.Fatalf("Move recreated persistent pipeline unexpectedly")
+	}
+	sess.mu.Unlock()
+
+	// Induce terminal sender failure on conn2 and recover with a fresh Join (new pipeGen/sender).
+	failConn2.Store(true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.State() != StateDisconnected {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sess.State() != StateDisconnected {
+		t.Fatalf("expected StateDisconnected after terminal sender error, got %s", sess.State())
+	}
+
+	if err := sess.Join(context.Background(), 6003); err != nil {
+		t.Fatalf("recovery Join error: %v", err)
+	}
+	hub.Conns(60)[2].WaitWrites(t, 2, 2*time.Second)
+
+	// Directly invoke stale watcher callback from oldSender/oldPipeGen; must be ignored.
+	sess.onSenderExited(oldSender, oldPipeGen, net.ErrClosed, oldWatchDone)
 
 	snap := sess.Snapshot()
-	if snap.State != StatePlaying || snap.ChannelID != 6002 || snap.LastErr != nil {
+	if snap.State != StatePlaying || snap.ChannelID != 6003 || snap.LastErr != nil {
 		t.Fatalf("stale watcher callback affected newer sender: %+v", snap)
 	}
-	if conns := hub.Conns(60); conns[1].CloseCount() != 0 {
+	if conns := hub.Conns(60); conns[2].CloseCount() != 0 {
 		t.Fatalf("stale watcher callback closed active VoiceConn")
 	}
 	hub.AssertZeroWritesAfterClose(t)
@@ -864,8 +929,7 @@ func assertPending[T any](t *testing.T, ch <-chan T, label string) {
 }
 
 func TestSessionTeardownWaitsForWatcherBeforeClosingResources(t *testing.T) {
-	runPath := func(t *testing.T, action string, trigger func(s *GuildSession) error) {
-		t.Helper()
+	t.Run("Close", func(t *testing.T) {
 		hub := newFakeConnHub()
 		var orderMu sync.Mutex
 		var order []string
@@ -911,6 +975,7 @@ func TestSessionTeardownWaitsForWatcherBeforeClosingResources(t *testing.T) {
 		watcherEntered := make(chan struct{})
 		releaseWatcher := make(chan struct{})
 		var watcherCount atomic.Int32
+		sess.mu.Lock()
 		sess.onWatcherExit = func() {
 			if watcherCount.Add(1) == 1 {
 				close(watcherEntered)
@@ -918,6 +983,97 @@ func TestSessionTeardownWaitsForWatcherBeforeClosingResources(t *testing.T) {
 				record("watcher")
 			}
 		}
+		sess.mu.Unlock()
+
+		if err := sess.Join(context.Background(), 200); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		c1 := hub.Conns(100)[0]
+		c1.WaitWrites(t, 2, time.Second)
+
+		triggerErr := make(chan error, 1)
+		go func() {
+			triggerErr <- sess.Close(context.Background())
+		}()
+
+		waitChan(t, watcherEntered, "Close watcherEntered")
+		if connClosed.Load() {
+			close(releaseWatcher)
+			t.Fatalf("Close closed conn before watcher exited")
+		}
+		assertPending(t, triggerErr, "Close triggerErr")
+
+		close(releaseWatcher)
+		if err := <-triggerErr; err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+
+		orderMu.Lock()
+		got := append([]string(nil), order...)
+		orderMu.Unlock()
+		if len(got) != 3 || !sourceClosed.Load() || !connClosed.Load() || got[len(got)-1] != "conn" {
+			t.Fatalf("Close teardown order = %v, want source and watcher before conn", got)
+		}
+		if c1.CloseCount() != 1 {
+			t.Fatalf("Close conn1 CloseCount = %d, want 1", c1.CloseCount())
+		}
+		hub.AssertZeroWritesAfterClose(t)
+	})
+
+	runTempTeardown := func(t *testing.T, action string, trigger func(s *GuildSession) error) {
+		t.Helper()
+		hub := newFakeConnHub()
+		var orderMu sync.Mutex
+		var order []string
+		record := func(step string) {
+			orderMu.Lock()
+			order = append(order, step)
+			orderMu.Unlock()
+		}
+
+		var sourceClosed atomic.Bool
+		var connClosed atomic.Bool
+		srcClosing := make(chan struct{})
+		allowSrcClose := make(chan struct{})
+		opts := SessionOptions{
+			SourceFactory: func(freq float64) (SessionSource, error) {
+				base, err := audio.NewToneSource(audio.ToneOptions{FrequencyHz: freq})
+				if err != nil {
+					return nil, err
+				}
+				return &hookedSource{
+					SessionSource: base,
+					onClose: func() error {
+						close(srcClosing)
+						<-allowSrcClose
+						sourceClosed.Store(true)
+						record("source")
+						return nil
+					},
+				}, nil
+			},
+		}
+
+		var firstConn atomic.Pointer[fakeVoiceConn]
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if firstConn.CompareAndSwap(nil, c) {
+				c.closeFn = func(context.Context) {
+					connClosed.Store(true)
+					record("conn")
+				}
+			}
+		}
+
+		sess, err := NewGuildSession(100, hub.Factory(), opts)
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		var watcherExited atomic.Bool
+		sess.mu.Lock()
+		sess.onWatcherExit = func() {
+			watcherExited.Store(true)
+		}
+		sess.mu.Unlock()
 
 		if err := sess.Join(context.Background(), 200); err != nil {
 			t.Fatalf("Join: %v", err)
@@ -930,24 +1086,26 @@ func TestSessionTeardownWaitsForWatcherBeforeClosingResources(t *testing.T) {
 			triggerErr <- trigger(sess)
 		}()
 
-		waitChan(t, watcherEntered, action+" watcherEntered")
-		if sourceClosed.Load() || connClosed.Load() {
-			close(releaseWatcher)
-			t.Fatalf("%s closed source (%v) or conn (%v) before watcher exited", action, sourceClosed.Load(), connClosed.Load())
+		waitChan(t, srcClosing, action+" srcClosing")
+		if connClosed.Load() {
+			close(allowSrcClose)
+			t.Fatalf("%s closed conn before source retirement completed", action)
 		}
 		assertPending(t, triggerErr, action+" triggerErr")
 
-		close(releaseWatcher)
+		close(allowSrcClose)
 		if err := <-triggerErr; err != nil {
 			t.Fatalf("%s error: %v", action, err)
+		}
+		if watcherExited.Load() {
+			t.Fatalf("%s unexpectedly exited persistent sender watcher", action)
 		}
 
 		orderMu.Lock()
 		got := append([]string(nil), order...)
 		orderMu.Unlock()
-		want := []string{"watcher", "source", "conn"}
-		if len(got) < 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
-			t.Fatalf("%s teardown order = %v, want %v", action, got, want)
+		if len(got) != 2 || got[0] != "source" || got[1] != "conn" {
+			t.Fatalf("%s teardown order = %v, want [source conn]", action, got)
 		}
 		if c1.CloseCount() != 1 {
 			t.Fatalf("%s conn1 CloseCount = %d, want 1", action, c1.CloseCount())
@@ -959,19 +1117,61 @@ func TestSessionTeardownWaitsForWatcherBeforeClosingResources(t *testing.T) {
 	}
 
 	t.Run("Leave", func(t *testing.T) {
-		runPath(t, "Leave", func(s *GuildSession) error { return s.Leave(context.Background()) })
-	})
-	t.Run("Close", func(t *testing.T) {
-		runPath(t, "Close", func(s *GuildSession) error { return s.Close(context.Background()) })
-	})
-	t.Run("Move", func(t *testing.T) {
-		runPath(t, "Move", func(s *GuildSession) error { return s.Move(context.Background(), 300) })
+		runTempTeardown(t, "Leave", func(s *GuildSession) error { return s.Leave(context.Background()) })
 	})
 	t.Run("ExternalDisconnect", func(t *testing.T) {
-		runPath(t, "ExternalDisconnect", func(s *GuildSession) error {
+		runTempTeardown(t, "ExternalDisconnect", func(s *GuildSession) error {
 			s.OnVoiceStateUpdate(nil)
 			return nil
 		})
+	})
+
+	t.Run("Move", func(t *testing.T) {
+		hub := newFakeConnHub()
+		var sourceClosed atomic.Bool
+		opts := SessionOptions{
+			SourceFactory: func(freq float64) (SessionSource, error) {
+				base, err := audio.NewToneSource(audio.ToneOptions{FrequencyHz: freq})
+				if err != nil {
+					return nil, err
+				}
+				return &hookedSource{
+					SessionSource: base,
+					onClose: func() error {
+						sourceClosed.Store(true)
+						return nil
+					},
+				}, nil
+			},
+		}
+		sess, err := NewGuildSession(100, hub.Factory(), opts)
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		var watcherExited atomic.Bool
+		sess.mu.Lock()
+		sess.onWatcherExit = func() {
+			watcherExited.Store(true)
+		}
+		sess.mu.Unlock()
+		if err := sess.Join(context.Background(), 200); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		c1 := hub.Conns(100)[0]
+		c1.WaitWrites(t, 2, time.Second)
+		if err := sess.Move(context.Background(), 300); err != nil {
+			t.Fatalf("Move: %v", err)
+		}
+		if sourceClosed.Load() || watcherExited.Load() {
+			t.Fatalf("Move unexpectedly closed source (%v) or exited watcher (%v)", sourceClosed.Load(), watcherExited.Load())
+		}
+		if c1.CloseCount() != 1 {
+			t.Fatalf("Move old conn CloseCount = %d, want 1", c1.CloseCount())
+		}
+		if err := sess.Close(context.Background()); err != nil {
+			t.Fatalf("cleanup Close: %v", err)
+		}
+		hub.AssertZeroWritesAfterClose(t)
 	})
 }
 
@@ -1271,6 +1471,13 @@ func TestSessionTerminalWatcherRacingWithLeave(t *testing.T) {
 	}
 
 	waitChan(t, srcClosing, "terminal watcher srcClosing")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.State() != StateDisconnected {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sess.State() != StateDisconnected {
+		t.Fatalf("expected StateDisconnected before Leave race, got %s", sess.State())
+	}
 
 	leaveWaiting := make(chan struct{})
 	var leaveWaitOnce sync.Once
@@ -1359,9 +1566,6 @@ func TestSessionCleanEOFRacingWithLeave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGuildSession: %v", err)
 	}
-	sess.onWatcherExit = func() {
-		record("watcher_exit")
-	}
 
 	if err := sess.Join(context.Background(), 205); err != nil {
 		t.Fatalf("Join: %v", err)
@@ -1398,8 +1602,8 @@ func TestSessionCleanEOFRacingWithLeave(t *testing.T) {
 	eventsMu.Lock()
 	got := append([]string(nil), events...)
 	eventsMu.Unlock()
-	if len(got) != 3 || got[0] != "source_close" || got[1] != "watcher_exit" || got[2] != "conn_close" {
-		t.Fatalf("EOF + Leave event order = %v, want [source_close watcher_exit conn_close]", got)
+	if len(got) != 2 || got[0] != "source_close" || got[1] != "conn_close" {
+		t.Fatalf("EOF + Leave event order = %v, want [source_close conn_close]", got)
 	}
 	if c := hub.Conns(105)[0]; c.CloseCount() != 1 || src.closeCount.Load() != 1 {
 		t.Fatalf("expected single close for conn (%d) and src (%d)", c.CloseCount(), src.closeCount.Load())
@@ -2505,6 +2709,1433 @@ func TestSessionMoveDisconnectAckSynchronization(t *testing.T) {
 		}
 		if snap := sess.Snapshot(); snap.State != StateDisconnected || !errors.Is(snap.LastErr, ErrOldConnStillRegistered) {
 			t.Fatalf("unexpected snapshot: %+v", snap)
+		}
+	})
+}
+
+func TestSessionPersistentMovePreservesIdentityTrackAndZeroFalseEvents(t *testing.T) {
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	hub := newFakeConnHub()
+
+	trackFrames := make([][]byte, 8)
+	for i := range trackFrames {
+		trackFrames[i] = []byte{0x77, byte(i + 1)}
+	}
+	src, readyCh, releaseEOF := newGatedFakeTrackSource(t, trackFrames...)
+	defer releaseEOF()
+
+	prov := newFakeTrackProvider(func(context.Context, TrackDescriptor) (audio.TrackSource, error) {
+		return src, nil
+	})
+	obsEnded := make(chan struct{}, 4)
+	obs := newRecordingObserver(func(_ context.Context, ev PlaybackEvent) {
+		if ev.Type == PlaybackEventTrackEnded {
+			obsEnded <- struct{}{}
+		}
+	})
+	completionHandled := make(chan struct{}, 1)
+
+	sess, err := NewGuildSession(701, hub.Factory(), SessionOptions{
+		MoveStrategy:  config.MoveStrategyRejoin,
+		TrackProvider: prov,
+		Sender: SenderOptions{
+			clock: clk,
+		},
+		Controller: ControllerOptions{
+			Observer: obs,
+			clock:    clk,
+			hooks: &controllerTestHooks{
+				afterCompletionHandled: func() {
+					completionHandled <- struct{}{}
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGuildSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	// Explicit track mode: Join connects without auto-playing a tone.
+	if err := sess.Join(context.Background(), 7001); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if ps := sess.PlaybackSnapshot(); ps.State != PlaybackIdle {
+		t.Fatalf("expected PlaybackIdle before explicit Play, got %+v", ps)
+	}
+
+	if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "persistent-track"}); err != nil {
+		t.Fatalf("Controller.Play: %v", err)
+	}
+	waitForSignal(t, readyCh, "gated track frames buffered")
+
+	conns := hub.Conns(701)
+	if len(conns) != 1 {
+		t.Fatalf("expected 1 conn after Join, got %d", len(conns))
+	}
+	sess.mu.Lock()
+	origTransport := sess.transport
+	origSender := sess.sender
+	origRetirer := sess.retirer
+	origCtrl := sess.controller
+	sess.mu.Unlock()
+
+	conn1 := conns[0]
+	clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+	for conn1.WriteCount() < 3 {
+		clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+		before := conn1.WriteCount()
+		clk.Advance(DefaultFrameInterval)
+		conn1.WaitWrites(t, before+1, 2*time.Second)
+	}
+	clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+
+	origStreamID := sess.PlaybackSnapshot().ActiveStreamID
+	if origStreamID == 0 {
+		t.Fatal("expected non-zero ActiveStreamID during playback")
+	}
+
+	if err := sess.Move(context.Background(), 7002); err != nil {
+		t.Fatalf("Move: %v", err)
+	}
+
+	sess.mu.Lock()
+	sameIdentity := sess.transport == origTransport && sess.sender == origSender && sess.retirer == origRetirer && sess.controller == origCtrl
+	sess.mu.Unlock()
+	if !sameIdentity {
+		t.Fatal("Move replaced one or more persistent pipeline components")
+	}
+	if gotStreamID := sess.PlaybackSnapshot().ActiveStreamID; gotStreamID != origStreamID {
+		t.Fatalf("ActiveStreamID changed across Move: %d -> %d", origStreamID, gotStreamID)
+	}
+
+	conns = hub.Conns(701)
+	if len(conns) != 2 {
+		t.Fatalf("expected 2 conns after Move, got %d", len(conns))
+	}
+	conn2 := conns[1]
+
+	// Finish remaining frames and let finite source hit EOF (including 5 silence frames + SpeakingFlagNone).
+	wantTotalWrites := len(trackFrames) + DefaultSilenceTrailFrames
+	for conn1.WriteCount()+conn2.WriteCount() < len(trackFrames) {
+		clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+		before := conn2.WriteCount()
+		clk.Advance(DefaultFrameInterval)
+		conn2.WaitWrites(t, before+1, 2*time.Second)
+	}
+	releaseEOF()
+	waitForSignal(t, src.closeCh, "TrackStream closed Frames() at EOF")
+	for conn1.WriteCount()+conn2.WriteCount() < wantTotalWrites {
+		clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+		before := conn2.WriteCount()
+		clk.Advance(DefaultFrameInterval)
+		conn2.WaitWrites(t, before+1, 2*time.Second)
+	}
+	if err := origSender.Pause(context.Background()); err != nil {
+		t.Fatalf("sync Pause barrier error: %v", err)
+	}
+	waitForSignal(t, completionHandled, "controller completion handled")
+	waitForSignal(t, obsEnded, "observer TrackEnded delivered")
+
+	if conn1.CloseCount() != 1 || conn1.writesAfterClose.Load() != 0 {
+		t.Fatalf("conn1 close=%d postCloseWrites=%d, want 1/0", conn1.CloseCount(), conn1.writesAfterClose.Load())
+	}
+	if hist := conn2.SpeakingHistory(); len(hist) < 2 || hist[0] != disgovoice.SpeakingFlagMicrophone || hist[1] != disgovoice.SpeakingFlagNone {
+		t.Fatalf("conn2 speaking history = %v, want [Microphone, None]", hist)
+	}
+
+	got1 := conn1.OpusFrames()
+	got2 := conn2.OpusFrames()
+	if len(got1)+len(got2) < len(trackFrames) {
+		t.Fatalf("combined writes=%d < trackFrames=%d", len(got1)+len(got2), len(trackFrames))
+	}
+	combined := append(got1, got2[:len(trackFrames)-len(got1)]...)
+	for i := range trackFrames {
+		if !bytes.Equal(combined[i], trackFrames[i]) {
+			t.Fatalf("combined frame[%d] = %x, want %x", i, combined[i], trackFrames[i])
+		}
+	}
+
+	// Verify pre-Move Pause state is preserved across Move.
+	src2, ready2, rel2 := newGatedFakeTrackSource(t, []byte{0x88, 0x01}, []byte{0x88, 0x02}, []byte{0x88, 0x03})
+	defer rel2()
+	src = src2
+	if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "pause-during-move"}); err != nil {
+		t.Fatalf("Play2: %v", err)
+	}
+	waitForSignal(t, ready2, "src2 buffered")
+	clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+	wantAfterPlay2 := len(trackFrames) + DefaultSilenceTrailFrames + 1 - len(got1)
+	for conn2.WriteCount() < wantAfterPlay2 {
+		clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+		before := conn2.WriteCount()
+		clk.Advance(DefaultFrameInterval)
+		conn2.WaitWrites(t, before+1, 2*time.Second)
+	}
+	clk.waitParkedOrDone(t, origSender.Done(), 2*time.Second)
+	if err := sess.Pause(); err != nil {
+		t.Fatalf("Pause before second Move: %v", err)
+	}
+	if err := sess.Move(context.Background(), 7003); err != nil {
+		t.Fatalf("second Move while paused: %v", err)
+	}
+	if snap := sess.Snapshot(); snap.State != StatePaused || snap.ChannelID != 7003 {
+		t.Fatalf("expected StatePaused ch=7003 after paused Move, got %+v", snap)
+	}
+
+	// First track emitted exactly TrackStarted + TrackEnded(finished); zero false lifecycle events during first Move.
+	events := obs.Events()
+	var startedCount int
+	var finishedCount int
+	for _, ev := range events {
+		if ev.Type == PlaybackEventSenderFailed {
+			t.Fatalf("unexpected SenderFailed event: %+v", ev)
+		}
+		if ev.Track != nil && ev.Track.TrackID == "persistent-track" {
+			switch ev.Type {
+			case PlaybackEventTrackStarted:
+				startedCount++
+			case PlaybackEventTrackEnded:
+				if ev.EndReason != TrackEndFinished {
+					t.Fatalf("unexpected EndReason for persistent-track: %s", ev.EndReason)
+				}
+				finishedCount++
+			case PlaybackEventTrackPaused, PlaybackEventTrackResumed:
+				t.Fatalf("unexpected Pause/Resume event on persistent-track during Move: %+v", ev)
+			}
+		}
+	}
+	if startedCount != 1 || finishedCount != 1 {
+		t.Fatalf("expected 1 TrackStarted and 1 TrackEndFinished for persistent-track, got started=%d finished=%d (%+v)", startedCount, finishedCount, events)
+	}
+	hub.AssertZeroWritesAfterClose(t)
+}
+
+func TestSessionMoveFailureCleanupAndTransportReuse(t *testing.T) {
+	t.Run("OpenFailureClosesNewConnOnceStopsTrackAndAllowsRecoveryJoin", func(t *testing.T) {
+		hub := newFakeConnHub()
+		errOpen := errors.New("replacement open boom")
+		var seq atomic.Int32
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if seq.Add(1) == 2 {
+				c.openFn = func(context.Context, snowflake.ID) error { return errOpen }
+			}
+		}
+
+		sess, err := NewGuildSession(710, hub.Factory(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		sess.mu.Lock()
+		origTransport := sess.transport
+		origSender := sess.sender
+		origCtrl := sess.controller
+		sess.mu.Unlock()
+
+		if err := sess.Join(context.Background(), 7101); err != nil {
+			t.Fatalf("Join1: %v", err)
+		}
+		hub.Conns(710)[0].WaitWrites(t, 2, 2*time.Second)
+
+		if err := sess.Move(context.Background(), 7102); !errors.Is(err, errOpen) {
+			t.Fatalf("Move = %v, want %v", err, errOpen)
+		}
+		if ps := sess.PlaybackSnapshot(); ps.State != PlaybackIdle {
+			t.Fatalf("expected controller stopped to PlaybackIdle after failed Move, got %+v", ps)
+		}
+		if snap := sess.Snapshot(); snap.State != StateDisconnected || !errors.Is(snap.LastErr, errOpen) {
+			t.Fatalf("expected Disconnected with errOpen, got %+v", snap)
+		}
+		if origTransport.Attached() || origTransport.Draining() {
+			t.Fatal("expected SwitchableTransport detached and not draining after failed Move")
+		}
+
+		conns := hub.Conns(710)
+		if len(conns) != 2 || conns[0].CloseCount() != 1 || conns[1].CloseCount() != 1 {
+			t.Fatalf("expected both conns closed once, got len=%d c0=%d c1=%d", len(conns), conns[0].CloseCount(), conns[1].CloseCount())
+		}
+
+		if err := sess.Join(context.Background(), 7103); err != nil {
+			t.Fatalf("recovery Join after failed Move: %v", err)
+		}
+		hub.Conns(710)[2].WaitWrites(t, 2, 2*time.Second)
+
+		sess.mu.Lock()
+		same := sess.transport == origTransport && sess.sender == origSender && sess.controller == origCtrl
+		sess.mu.Unlock()
+		if !same {
+			t.Fatal("expected same persistent pipeline reused after recoverable Move failure")
+		}
+		hub.AssertZeroWritesAfterClose(t)
+	})
+
+	t.Run("AttachFailureClosesNewConnOnce", func(t *testing.T) {
+		hub := newFakeConnHub()
+		var sess *GuildSession
+		var seq atomic.Int32
+		blocker := newFakeVoiceConn(999, 711)
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if seq.Add(1) == 2 {
+				c.openFn = func(context.Context, snowflake.ID) error {
+					// Simulate unexpected occupied slot right before Move's Attach(newConn).
+					return sess.transport.Attach(blocker)
+				}
+			}
+		}
+
+		var err error
+		sess, err = NewGuildSession(711, hub.Factory(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 7111); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		hub.Conns(711)[0].WaitWrites(t, 2, 2*time.Second)
+
+		if err := sess.Move(context.Background(), 7112); !errors.Is(err, ErrTransportAlreadyAttached) {
+			t.Fatalf("Move = %v, want ErrTransportAlreadyAttached", err)
+		}
+		conns := hub.Conns(711)
+		if len(conns) != 2 || conns[1].CloseCount() != 1 {
+			t.Fatalf("expected failed-attach newConn closed once, got conns=%d close1=%d", len(conns), conns[len(conns)-1].CloseCount())
+		}
+		if _, err := sess.transport.Detach(context.Background()); err != nil {
+			t.Fatalf("cleanup Detach: %v", err)
+		}
+		if err := sess.Join(context.Background(), 7113); err != nil {
+			t.Fatalf("recovery Join: %v", err)
+		}
+		hub.Conns(711)[2].WaitWrites(t, 2, 2*time.Second)
+	})
+
+	t.Run("ForcedTeardownAndReDrainContinuesMoveSafely", func(t *testing.T) {
+		hub := newFakeConnHub()
+		writeStuck := make(chan struct{})
+		closeUnblock := make(chan struct{})
+		var closeOnce sync.Once
+		var stuckOnce sync.Once
+		var seq atomic.Int32
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if seq.Add(1) == 1 {
+				c.closeFn = func(context.Context) {
+					closeOnce.Do(func() { close(closeUnblock) })
+				}
+				c.writeFn = func(context.Context, []byte) error {
+					stuckOnce.Do(func() {
+						close(writeStuck)
+					})
+					<-closeUnblock
+					return net.ErrClosed
+				}
+			}
+		}
+
+		sess, err := NewGuildSession(712, hub.Factory(), SessionOptions{
+			DetachTimeout: 25 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		sess.mu.Lock()
+		origTransport := sess.transport
+		origSender := sess.sender
+		origCtrl := sess.controller
+		sess.mu.Unlock()
+
+		if err := sess.Join(context.Background(), 7121); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		waitChan(t, writeStuck, "oldConn WriteOpus stuck ignoring ctx")
+
+		if err := sess.Move(context.Background(), 7122); err != nil {
+			t.Fatalf("Move across forced teardown: %v", err)
+		}
+		conns := hub.Conns(712)
+		if len(conns) != 2 || conns[0].CloseCount() != 1 {
+			t.Fatalf("expected 2 conns with old conn force-closed once, got len=%d close0=%d", len(conns), conns[0].CloseCount())
+		}
+		conns[1].WaitWrites(t, 2, 2*time.Second)
+
+		sess.mu.Lock()
+		same := sess.transport == origTransport && sess.sender == origSender && sess.controller == origCtrl
+		sess.mu.Unlock()
+		if !same || sess.State() != StatePlaying {
+			t.Fatalf("expected same persistent pipeline in StatePlaying after forced-teardown Move, got same=%v state=%s", same, sess.State())
+		}
+	})
+}
+
+func TestSessionTerminalSenderFailureRebuildsPipelineOnRejoin(t *testing.T) {
+	hub := newFakeConnHub()
+	var seq atomic.Int32
+	hub.onCreat = func(c *fakeVoiceConn) {
+		if seq.Add(1) == 1 {
+			c.writeFn = func(context.Context, []byte) error {
+				return disgovoice.ErrGatewayNotConnected
+			}
+		}
+	}
+
+	sess, err := NewGuildSession(720, hub.Factory(), SessionOptions{})
+	if err != nil {
+		t.Fatalf("NewGuildSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	sess.mu.Lock()
+	origTransport := sess.transport
+	origSender := sess.sender
+	origRetirer := sess.retirer
+	origCtrl := sess.controller
+	sess.mu.Unlock()
+
+	if err := sess.Join(context.Background(), 7201); err != nil {
+		t.Fatalf("Join1: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.State() != StateDisconnected {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if snap := sess.Snapshot(); snap.State != StateDisconnected || !errors.Is(snap.LastErr, disgovoice.ErrGatewayNotConnected) {
+		t.Fatalf("expected StateDisconnected with ErrGatewayNotConnected, got %+v", snap)
+	}
+
+	if err := sess.Join(context.Background(), 7202); err != nil {
+		t.Fatalf("re-Join after terminal sender failure: %v", err)
+	}
+	hub.Conns(720)[1].WaitWrites(t, 2, 2*time.Second)
+
+	sess.mu.Lock()
+	newTransport := sess.transport
+	newSender := sess.sender
+	newRetirer := sess.retirer
+	newCtrl := sess.controller
+	sess.mu.Unlock()
+
+	if newTransport != origTransport {
+		t.Fatal("expected SwitchableTransport preserved across terminal sender recovery")
+	}
+	if newSender == origSender || newRetirer == origRetirer || newCtrl == origCtrl {
+		t.Fatal("expected fresh AudioSender, StreamRetirer, and PlaybackController after terminal sender recovery")
+	}
+	if sess.PlaybackSnapshot().State != PlaybackPlaying {
+		t.Fatalf("expected PlaybackPlaying after rebuild, got %+v", sess.PlaybackSnapshot())
+	}
+	hub.AssertZeroWritesAfterClose(t)
+}
+
+func TestSessionCloseBoundedWhenWriteOpusRemainsStuckAfterForceClose(t *testing.T) {
+	t.Run("SessionCloseAndConcurrentCloseBounded", func(t *testing.T) {
+		hub := newFakeConnHub()
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		var writeOnce sync.Once
+		var unblocked atomic.Bool
+
+		hub.onCreat = func(c *fakeVoiceConn) {
+			c.writeFn = func(context.Context, []byte) error {
+				writeOnce.Do(func() { close(writeEntered) })
+				<-releaseWrite
+				unblocked.Store(true)
+				return net.ErrClosed
+			}
+		}
+
+		sess, err := NewGuildSession(801, hub.Factory(), SessionOptions{
+			DetachTimeout: 20 * time.Millisecond,
+			CloseTimeout:  2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+
+		sess.mu.Lock()
+		origSender := sess.sender
+		origWatchDone := sess.watchDone
+		sess.mu.Unlock()
+
+		if err := sess.Join(context.Background(), 8011); err != nil {
+			close(releaseWrite)
+			t.Fatalf("Join: %v", err)
+		}
+		waitChan(t, writeEntered, "wedged WriteOpus entered")
+
+		closeErrCh1 := make(chan error, 1)
+		closeErrCh2 := make(chan error, 1)
+		close1Started := make(chan struct{})
+		closeWait2 := make(chan struct{})
+		var startOnce, wait2Once sync.Once
+		sess.mu.Lock()
+		sess.onWaitCleanup = func(point string) {
+			switch point {
+			case "close_wait_prior":
+				startOnce.Do(func() { close(close1Started) })
+			case "close_wait_done":
+				wait2Once.Do(func() { close(closeWait2) })
+			}
+		}
+		sess.mu.Unlock()
+
+		start := time.Now()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+			defer cancel()
+			closeErrCh1 <- sess.Close(ctx)
+		}()
+		waitChan(t, close1Started, "primary Close started")
+		go func() {
+			closeErrCh2 <- sess.Close(context.Background())
+		}()
+		waitChan(t, closeWait2, "concurrent Close waiting on closeDone")
+
+		var err1, err2 error
+		select {
+		case err1 = <-closeErrCh1:
+		case <-time.After(1 * time.Second):
+			close(releaseWrite)
+			t.Fatalf("primary Close hung beyond bounded budget")
+		}
+		select {
+		case err2 = <-closeErrCh2:
+		case <-time.After(1 * time.Second):
+			close(releaseWrite)
+			t.Fatalf("concurrent Close hung beyond bounded budget")
+		}
+		elapsed := time.Since(start)
+		if elapsed > 600*time.Millisecond {
+			close(releaseWrite)
+			t.Fatalf("Close exceeded expected shared budget: %s", elapsed)
+		}
+
+		if err1 == nil || !errors.Is(err1, ErrWatcherShutdownTimeout) || !errors.Is(err1, ErrTransportDetachTimeout) || !errors.Is(err1, ErrSenderShutdownTimeout) {
+			close(releaseWrite)
+			t.Fatalf("expected incomplete shutdown error wrapping watcher/detach/sender timeout, got %v", err1)
+		}
+		if err2 == nil || err2.Error() != err1.Error() {
+			close(releaseWrite)
+			t.Fatalf("concurrent Close error = %v, want exact cached %v", err2, err1)
+		}
+		if err := sess.waitClosed(context.Background()); err != nil {
+			close(releaseWrite)
+			t.Fatalf("closeDone not published: %v", err)
+		}
+		if conns := hub.Conns(801); len(conns) != 1 || conns[0].CloseCount() != 1 {
+			close(releaseWrite)
+			t.Fatalf("expected single VoiceConn closed once, got %v", len(conns))
+		}
+
+		// Cleanly release the wedged WriteOpus and verify sender + watcher exit cleanly.
+		close(releaseWrite)
+		waitChan(t, origSender.Done(), "sender Done after unblocking WriteOpus")
+		waitChan(t, origWatchDone, "watcher done after unblocking WriteOpus")
+		if !unblocked.Load() {
+			t.Fatal("expected blocked WriteOpus to observe release")
+		}
+	})
+
+	t.Run("ManagerShutdownBounded", func(t *testing.T) {
+		hub := newFakeConnHub()
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		var writeOnce sync.Once
+		hub.onCreat = func(c *fakeVoiceConn) {
+			c.writeFn = func(context.Context, []byte) error {
+				writeOnce.Do(func() { close(writeEntered) })
+				<-releaseWrite
+				return net.ErrClosed
+			}
+		}
+
+		mgr, err := NewSessionManager(hub.Factory(), ManagerOptions{
+			Session: SessionOptions{
+				DetachTimeout: 20 * time.Millisecond,
+				CloseTimeout:  120 * time.Millisecond,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewSessionManager: %v", err)
+		}
+
+		if err := mgr.Join(context.Background(), 802, 8021); err != nil {
+			close(releaseWrite)
+			t.Fatalf("mgr.Join: %v", err)
+		}
+		sess, ok := mgr.Get(802)
+		if !ok {
+			close(releaseWrite)
+			t.Fatal("expected session in manager")
+		}
+		sess.mu.Lock()
+		origWatchDone := sess.watchDone
+		sess.mu.Unlock()
+
+		waitChan(t, writeEntered, "manager wedged WriteOpus entered")
+
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 140*time.Millisecond)
+		defer shutCancel()
+		start := time.Now()
+		shutErr := mgr.Shutdown(shutCtx)
+		elapsed := time.Since(start)
+		if shutErr == nil {
+			close(releaseWrite)
+			t.Fatal("expected non-nil bounded shutdown error")
+		}
+		if elapsed > 600*time.Millisecond {
+			close(releaseWrite)
+			t.Fatalf("mgr.Shutdown exceeded shared budget: %s", elapsed)
+		}
+
+		close(releaseWrite)
+		waitChan(t, origWatchDone, "manager session watcher drained after unblock")
+	})
+}
+
+func TestSessionAtMostOnceVoiceConnClose(t *testing.T) {
+	t.Run("TerminalSenderExitDuringMoveBetweenClaimAndDetach", func(t *testing.T) {
+		hub := newFakeConnHub()
+		var failConn1 atomic.Bool
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if c.id == 1 {
+				c.writeFn = func(context.Context, []byte) error {
+					if failConn1.Load() {
+						return disgovoice.ErrGatewayNotConnected
+					}
+					return nil
+				}
+			}
+		}
+
+		sess, err := NewGuildSession(810, hub.Factory(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8101); err != nil {
+			t.Fatalf("Join1: %v", err)
+		}
+		hub.Conns(810)[0].WaitWrites(t, 2, 2*time.Second)
+
+		beforeDetach := make(chan struct{})
+		releaseDetach := make(chan struct{})
+		watcherExited := make(chan struct{})
+		var exitOnce sync.Once
+		sess.mu.Lock()
+		sess.onMoveBeforeDetach = func() {
+			close(beforeDetach)
+			<-releaseDetach
+		}
+		sess.onWatcherExit = func() {
+			exitOnce.Do(func() { close(watcherExited) })
+		}
+		sess.mu.Unlock()
+
+		moveErrCh := make(chan error, 1)
+		go func() {
+			moveErrCh <- sess.Move(context.Background(), 8102)
+		}()
+
+		waitChan(t, beforeDetach, "Move paused between claim and Detach")
+		failConn1.Store(true)
+		waitChan(t, watcherExited, "terminal sender watcher exited during Move")
+		close(releaseDetach)
+
+		moveErr := <-moveErrCh
+		if !errors.Is(moveErr, disgovoice.ErrGatewayNotConnected) {
+			t.Fatalf("Move err = %v, want ErrGatewayNotConnected", moveErr)
+		}
+
+		conns := hub.Conns(810)
+		if len(conns) != 1 || conns[0].CloseCount() != 1 {
+			t.Fatalf("expected exactly 1 conn closed once, got len=%d close0=%d", len(conns), conns[0].CloseCount())
+		}
+		if snap := sess.Snapshot(); snap.State != StateDisconnected || !errors.Is(snap.LastErr, disgovoice.ErrGatewayNotConnected) {
+			t.Fatalf("expected Disconnected with ErrGatewayNotConnected, got %+v", snap)
+		}
+
+		sess.mu.Lock()
+		sess.onMoveBeforeDetach = nil
+		sess.mu.Unlock()
+
+		if err := sess.Join(context.Background(), 8103); err != nil {
+			t.Fatalf("recovery Join after Move terminal failure: %v", err)
+		}
+		hub.Conns(810)[1].WaitWrites(t, 2, 2*time.Second)
+		hub.AssertZeroWritesAfterClose(t)
+	})
+
+	runForcedReDrainFail := func(t *testing.T, name string, action func(s *GuildSession)) {
+		t.Helper()
+		hub := newFakeConnHub()
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		var enterOnce sync.Once
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if c.id == 1 {
+				c.writeFn = func(context.Context, []byte) error {
+					enterOnce.Do(func() { close(writeEntered) })
+					<-releaseWrite
+					return net.ErrClosed
+				}
+			}
+		}
+
+		sess, err := NewGuildSession(811, hub.Factory(), SessionOptions{
+			DetachTimeout: 20 * time.Millisecond,
+			CloseTimeout:  120 * time.Millisecond,
+		})
+		if err != nil {
+			close(releaseWrite)
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+
+		sess.mu.Lock()
+		origWatchDone := sess.watchDone
+		sess.mu.Unlock()
+
+		if err := sess.Join(context.Background(), 8111); err != nil {
+			close(releaseWrite)
+			t.Fatalf("Join: %v", err)
+		}
+		waitChan(t, writeEntered, name+" stuck WriteOpus")
+
+		moveErr := sess.Move(context.Background(), 8112)
+		if !errors.Is(moveErr, ErrTransportDetachTimeout) {
+			close(releaseWrite)
+			t.Fatalf("%s Move err = %v, want ErrTransportDetachTimeout", name, moveErr)
+		}
+
+		action(sess)
+
+		conns := hub.Conns(811)
+		if len(conns) != 1 || conns[0].CloseCount() != 1 {
+			close(releaseWrite)
+			t.Fatalf("%s expected single old conn CloseCount == 1, got len=%d close0=%d", name, len(conns), conns[0].CloseCount())
+		}
+
+		close(releaseWrite)
+		_ = sess.Close(context.Background())
+		waitChan(t, origWatchDone, name+" watcher exited")
+		if conns[0].CloseCount() != 1 {
+			t.Fatalf("%s expected CloseCount == 1 after final cleanup, got %d", name, conns[0].CloseCount())
+		}
+	}
+
+	t.Run("ForcedCloseFailedReDrainThenLeave", func(t *testing.T) {
+		runForcedReDrainFail(t, "Leave", func(s *GuildSession) {
+			_ = s.Leave(context.Background())
+		})
+	})
+
+	t.Run("ForcedCloseFailedReDrainThenClose", func(t *testing.T) {
+		runForcedReDrainFail(t, "Close", func(s *GuildSession) {
+			_ = s.Close(context.Background())
+		})
+	})
+
+	t.Run("ForcedCloseFailedReDrainThenExternalDisconnect", func(t *testing.T) {
+		runForcedReDrainFail(t, "ExternalDisconnect", func(s *GuildSession) {
+			s.OnVoiceStateUpdate(nil)
+		})
+	})
+
+	t.Run("ConcurrentCleanupAttemptsOnOwnedVoiceConn", func(t *testing.T) {
+		raw := newFakeVoiceConn(1, 812)
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		var enterOnce sync.Once
+		raw.closeFn = func(context.Context) {
+			enterOnce.Do(func() { close(closeEntered) })
+			<-releaseClose
+		}
+		owned := newOwnedVoiceConn(raw)
+
+		const workers = 16
+		var wg sync.WaitGroup
+		unblockedEarly := atomic.Bool{}
+		var released atomic.Bool
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				owned.Close(context.Background())
+				if !released.Load() {
+					unblockedEarly.Store(true)
+				}
+			}()
+		}
+
+		waitChan(t, closeEntered, "ownedVoiceConn Close entered")
+		released.Store(true)
+		close(releaseClose)
+		wg.Wait()
+
+		if unblockedEarly.Load() {
+			t.Fatal("concurrent Close caller returned before single Close finished")
+		}
+		if raw.CloseCount() != 1 {
+			t.Fatalf("expected raw CloseCount == 1, got %d", raw.CloseCount())
+		}
+	})
+}
+
+type failingToneSource struct {
+	*audio.ToneSource
+	failAfter int
+	err       error
+	calls     atomic.Int32
+}
+
+func (s *failingToneSource) NextFrame() ([]byte, error) {
+	if int(s.calls.Add(1)) > s.failAfter {
+		return nil, s.err
+	}
+	return s.ToneSource.NextFrame()
+}
+
+func TestSessionAuthoritativeStateIndependentOfObserver(t *testing.T) {
+	t.Run("DownstreamObserverPanics", func(t *testing.T) {
+		panicObs := PlaybackObserverFunc(func(_ context.Context, _ PlaybackEvent) {
+			panic("boom downstream observer")
+		})
+
+		// Tone mode: finite EOF still updates GuildSession even when observer panics on every event.
+		hubTone := newFakeConnHub()
+		sessTone, err := NewGuildSession(820, hubTone.Factory(), SessionOptions{
+			Tone: audio.ToneOptions{MaxFrames: 3},
+			Controller: ControllerOptions{
+				Observer: panicObs,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession tone: %v", err)
+		}
+		defer func() { _ = sessTone.Close(context.Background()) }()
+
+		if err := sessTone.Join(context.Background(), 8201); err != nil {
+			t.Fatalf("Join tone: %v", err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := sessTone.Snapshot()
+			if snap.State == StatePaused && snap.SourceEOF && snap.Stats.SilenceFramesSent == DefaultSilenceTrailFrames {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if snap := sessTone.Snapshot(); snap.State != StatePaused || !snap.SourceEOF {
+			t.Fatalf("tone EOF drifted under panicking observer: %+v", snap)
+		}
+		if err := sessTone.Resume(); !errors.Is(err, ErrSourceExhausted) {
+			t.Fatalf("Resume after EOF = %v, want ErrSourceExhausted", err)
+		}
+		if err := sessTone.Skip(550); !errors.Is(err, ErrSourceExhausted) {
+			t.Fatalf("Skip after EOF = %v, want ErrSourceExhausted", err)
+		}
+
+		// Explicit mode: Pause/Resume keep GuildSession authoritative even when observer panics.
+		hubExp := newFakeConnHub()
+		prov := newFakeTrackProvider(func(context.Context, TrackDescriptor) (audio.TrackSource, error) {
+			src, _, rel := newGatedFakeTrackSource(t, []byte{0x11}, []byte{0x12}, []byte{0x13})
+			t.Cleanup(rel)
+			return src, nil
+		})
+		sessExp, err := NewGuildSession(821, hubExp.Factory(), SessionOptions{
+			TrackProvider: prov,
+			Controller: ControllerOptions{
+				Observer: panicObs,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession explicit: %v", err)
+		}
+		defer func() { _ = sessExp.Close(context.Background()) }()
+
+		if err := sessExp.Join(context.Background(), 8211); err != nil {
+			t.Fatalf("Join explicit: %v", err)
+		}
+		if err := sessExp.Controller().Play(context.Background(), TrackDescriptor{TrackID: "obs-panic-explicit"}); err != nil {
+			t.Fatalf("Play explicit: %v", err)
+		}
+		if err := sessExp.Pause(); err != nil {
+			t.Fatalf("Pause explicit: %v", err)
+		}
+		if sessExp.State() != StatePaused || sessExp.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected StatePaused/PlaybackPaused, got %s/%s", sessExp.State(), sessExp.PlaybackSnapshot().State)
+		}
+		if err := sessExp.Resume(); err != nil {
+			t.Fatalf("Resume explicit: %v", err)
+		}
+		if sessExp.State() != StatePlaying || sessExp.PlaybackSnapshot().State != PlaybackPlaying {
+			t.Fatalf("expected StatePlaying/PlaybackPlaying, got %s/%s", sessExp.State(), sessExp.PlaybackSnapshot().State)
+		}
+	})
+
+	t.Run("ExplicitModePausePlayPause", func(t *testing.T) {
+		hub := newFakeConnHub()
+		prov := newFakeTrackProvider(func(context.Context, TrackDescriptor) (audio.TrackSource, error) {
+			src, _, rel := newGatedFakeTrackSource(t, []byte{0x21}, []byte{0x22}, []byte{0x23})
+			t.Cleanup(rel)
+			return src, nil
+		})
+		sess, err := NewGuildSession(822, hub.Factory(), SessionOptions{TrackProvider: prov})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8221); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "track-A"}); err != nil {
+			t.Fatalf("Play A: %v", err)
+		}
+		if err := sess.Pause(); err != nil {
+			t.Fatalf("Pause A: %v", err)
+		}
+		if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "track-B"}); err != nil {
+			t.Fatalf("Play B: %v", err)
+		}
+		if sess.State() != StatePlaying || sess.PlaybackSnapshot().State != PlaybackPlaying {
+			t.Fatalf("expected StatePlaying/PlaybackPlaying after Play B, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+		if err := sess.Pause(); err != nil {
+			t.Fatalf("Pause B must not no-op: %v", err)
+		}
+		if sess.State() != StatePaused || sess.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected StatePaused/PlaybackPaused after Pause B, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+	})
+
+	t.Run("ExplicitModeStopPlayPause", func(t *testing.T) {
+		hub := newFakeConnHub()
+		prov := newFakeTrackProvider(func(context.Context, TrackDescriptor) (audio.TrackSource, error) {
+			src, _, rel := newGatedFakeTrackSource(t, []byte{0x31}, []byte{0x32}, []byte{0x33})
+			t.Cleanup(rel)
+			return src, nil
+		})
+		sess, err := NewGuildSession(823, hub.Factory(), SessionOptions{TrackProvider: prov})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8231); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "track-A"}); err != nil {
+			t.Fatalf("Play A: %v", err)
+		}
+		if err := sess.Pause(); err != nil {
+			t.Fatalf("Pause A: %v", err)
+		}
+		if err := sess.Controller().Stop(context.Background()); err != nil {
+			t.Fatalf("Controller.Stop: %v", err)
+		}
+		if sess.State() != StatePlaying || sess.PlaybackSnapshot().State != PlaybackIdle {
+			t.Fatalf("expected connected StatePlaying & PlaybackIdle after Stop, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+		if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "track-B"}); err != nil {
+			t.Fatalf("Play B: %v", err)
+		}
+		if err := sess.Pause(); err != nil {
+			t.Fatalf("Pause B after Stop: %v", err)
+		}
+		if sess.State() != StatePaused || sess.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected StatePaused/PlaybackPaused after Pause B, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+	})
+
+	t.Run("DelayedToneEOFDeliveredAfterLeaveAndRejoin", func(t *testing.T) {
+		hub := newFakeConnHub()
+		eofObsEntered := make(chan struct{})
+		releaseObs := make(chan struct{})
+		obsReleased := make(chan struct{})
+		var enterOnce, doneOnce sync.Once
+		var maxFrames atomic.Int32
+		maxFrames.Store(2)
+
+		obs := PlaybackObserverFunc(func(_ context.Context, ev PlaybackEvent) {
+			if ev.Type == PlaybackEventTrackEnded && ev.EndReason == TrackEndFinished {
+				enterOnce.Do(func() { close(eofObsEntered) })
+				<-releaseObs
+				doneOnce.Do(func() { close(obsReleased) })
+			}
+		})
+
+		sess, err := NewGuildSession(824, hub.Factory(), SessionOptions{
+			SourceFactory: func(freq float64) (SessionSource, error) {
+				return audio.NewToneSource(audio.ToneOptions{
+					FrequencyHz: freq,
+					MaxFrames:   int(maxFrames.Load()),
+				})
+			},
+			Controller: ControllerOptions{
+				Observer: obs,
+			},
+		})
+		if err != nil {
+			close(releaseObs)
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8241); err != nil {
+			close(releaseObs)
+			t.Fatalf("Join1: %v", err)
+		}
+		waitChan(t, eofObsEntered, "observer entered on tone1 EOF")
+		if err := sess.Leave(context.Background()); err != nil {
+			close(releaseObs)
+			t.Fatalf("Leave: %v", err)
+		}
+
+		maxFrames.Store(0) // infinite tone for Join2
+		if err := sess.Join(context.Background(), 8242); err != nil {
+			close(releaseObs)
+			t.Fatalf("Join2: %v", err)
+		}
+		hub.Conns(824)[1].WaitWrites(t, 2, 2*time.Second)
+
+		close(releaseObs)
+		waitChan(t, obsReleased, "delayed observer finished")
+
+		snap := sess.Snapshot()
+		if snap.State != StatePlaying || snap.SourceEOF {
+			t.Fatalf("delayed tone1 EOF corrupted tone2: %+v", snap)
+		}
+		if err := sess.Skip(550); err != nil {
+			t.Fatalf("Skip after delayed tone1 EOF: %v", err)
+		}
+	})
+
+	t.Run("DelayedPauseEventFromEarlierTrack", func(t *testing.T) {
+		hub := newFakeConnHub()
+		pauseObsEntered := make(chan struct{})
+		releasePauseObs := make(chan struct{})
+		pauseObsDone := make(chan struct{})
+		var enterOnce, doneOnce sync.Once
+
+		obs := PlaybackObserverFunc(func(_ context.Context, ev PlaybackEvent) {
+			if ev.Type == PlaybackEventTrackPaused {
+				enterOnce.Do(func() { close(pauseObsEntered) })
+				<-releasePauseObs
+				doneOnce.Do(func() { close(pauseObsDone) })
+			}
+		})
+		prov := newFakeTrackProvider(func(context.Context, TrackDescriptor) (audio.TrackSource, error) {
+			src, _, rel := newGatedFakeTrackSource(t, []byte{0x41}, []byte{0x42}, []byte{0x43})
+			t.Cleanup(rel)
+			return src, nil
+		})
+		sess, err := NewGuildSession(825, hub.Factory(), SessionOptions{
+			TrackProvider: prov,
+			Controller: ControllerOptions{
+				Observer: obs,
+			},
+		})
+		if err != nil {
+			close(releasePauseObs)
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8251); err != nil {
+			close(releasePauseObs)
+			t.Fatalf("Join: %v", err)
+		}
+		if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "track-A"}); err != nil {
+			close(releasePauseObs)
+			t.Fatalf("Play A: %v", err)
+		}
+		if err := sess.Pause(); err != nil {
+			close(releasePauseObs)
+			t.Fatalf("Pause A: %v", err)
+		}
+		waitChan(t, pauseObsEntered, "observer entered on TrackPaused A")
+
+		if err := sess.Controller().Play(context.Background(), TrackDescriptor{TrackID: "track-B"}); err != nil {
+			close(releasePauseObs)
+			t.Fatalf("Play B: %v", err)
+		}
+		close(releasePauseObs)
+		waitChan(t, pauseObsDone, "delayed TrackPaused observer exited")
+
+		if sess.State() != StatePlaying || sess.PlaybackSnapshot().State != PlaybackPlaying {
+			t.Fatalf("expected StatePlaying/PlaybackPlaying after delayed TrackPaused, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+		if err := sess.Pause(); err != nil {
+			t.Fatalf("Pause B failed: %v", err)
+		}
+		if sess.State() != StatePaused || sess.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected StatePaused/PlaybackPaused after Pause B, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+	})
+
+	t.Run("ToneSourceNonEOFFailure", func(t *testing.T) {
+		hub := newFakeConnHub()
+		errRead := errors.New("tone frame read failed")
+		var seq atomic.Int32
+		sess, err := NewGuildSession(826, hub.Factory(), SessionOptions{
+			SourceFactory: func(freq float64) (SessionSource, error) {
+				base, err := audio.NewToneSource(audio.ToneOptions{FrequencyHz: freq})
+				if err != nil {
+					return nil, err
+				}
+				if seq.Add(1) == 1 {
+					return &failingToneSource{ToneSource: base, failAfter: 2, err: errRead}, nil
+				}
+				return base, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8261); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := sess.Snapshot()
+			ps := sess.PlaybackSnapshot()
+			if ps.State == PlaybackIdle && snap.State == StatePaused && snap.LastErr != nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		snap := sess.Snapshot()
+		if snap.State != StatePaused || snap.SourceEOF || !errors.Is(snap.LastErr, errRead) {
+			t.Fatalf("unexpected non-EOF tone failure snapshot: %+v", snap)
+		}
+		if ps := sess.PlaybackSnapshot(); ps.State != PlaybackIdle || !errors.Is(ps.LastErr, errRead) {
+			t.Fatalf("unexpected controller snapshot after non-EOF tone failure: %+v", ps)
+		}
+		if err := sess.Pause(); !errors.Is(err, ErrNothingPlaying) {
+			t.Fatalf("Pause = %v, want ErrNothingPlaying", err)
+		}
+		if err := sess.Resume(); !errors.Is(err, ErrNothingPlaying) {
+			t.Fatalf("Resume = %v, want ErrNothingPlaying", err)
+		}
+		if err := sess.Skip(550); !errors.Is(err, ErrNothingPlaying) {
+			t.Fatalf("Skip = %v, want ErrNothingPlaying", err)
+		}
+
+		if err := sess.Leave(context.Background()); err != nil {
+			t.Fatalf("Leave after tone failure: %v", err)
+		}
+		if err := sess.Join(context.Background(), 8262); err != nil {
+			t.Fatalf("recovery Join after tone failure: %v", err)
+		}
+		hub.Conns(826)[1].WaitWrites(t, 2, 2*time.Second)
+		if snap := sess.Snapshot(); snap.State != StatePlaying || snap.LastErr != nil {
+			t.Fatalf("unexpected snapshot after recovery Join: %+v", snap)
+		}
+	})
+
+	t.Run("FailedToneJoinCleanup", func(t *testing.T) {
+		hub := newFakeConnHub()
+		errSrc := errors.New("source factory boom")
+		var fail atomic.Bool
+		fail.Store(true)
+
+		sess, err := NewGuildSession(827, hub.Factory(), SessionOptions{
+			SourceFactory: func(freq float64) (SessionSource, error) {
+				if fail.Load() {
+					return nil, errSrc
+				}
+				return audio.NewToneSource(audio.ToneOptions{FrequencyHz: freq})
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8271); !errors.Is(err, errSrc) {
+			t.Fatalf("Join err = %v, want %v", err, errSrc)
+		}
+		sess.mu.Lock()
+		toneSrc := sess.activeToneSrc
+		trackID := sess.activeToneTrackID
+		sess.mu.Unlock()
+		if toneSrc != nil || trackID != "" {
+			t.Fatalf("expected cleared tone references after failed Join, got src=%v id=%q", toneSrc, trackID)
+		}
+		if conns := hub.Conns(827); len(conns) != 1 || conns[0].CloseCount() != 1 || sess.State() != StateIdle {
+			t.Fatalf("unexpected state/conn after failed tone Join: state=%s conns=%d", sess.State(), len(conns))
+		}
+
+		fail.Store(false)
+		if err := sess.Join(context.Background(), 8272); err != nil {
+			t.Fatalf("recovery Join after failed tone Join: %v", err)
+		}
+		hub.Conns(827)[1].WaitWrites(t, 2, 2*time.Second)
+	})
+
+	t.Run("FailedMoveWithCloseErrSource", func(t *testing.T) {
+		hub := newFakeConnHub()
+		errClose := errors.New("stale close boom")
+		errOpen := errors.New("move open fail")
+		var connSeq atomic.Int32
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if connSeq.Add(1) == 2 {
+				c.openFn = func(context.Context, snowflake.ID) error { return errOpen }
+			}
+		}
+
+		sess, err := NewGuildSession(828, hub.Factory(), SessionOptions{
+			SourceFactory: func(freq float64) (SessionSource, error) {
+				base, err := audio.NewToneSource(audio.ToneOptions{FrequencyHz: freq})
+				if err != nil {
+					return nil, err
+				}
+				return &closeErrSource{ToneSource: base, closeErr: errClose}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+
+		if err := sess.Join(context.Background(), 8281); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		hub.Conns(828)[0].WaitWrites(t, 2, 2*time.Second)
+
+		if err := sess.Move(context.Background(), 8282); !errors.Is(err, errOpen) {
+			t.Fatalf("Move = %v, want %v", err, errOpen)
+		}
+		sess.mu.Lock()
+		toneSrc := sess.activeToneSrc
+		trackID := sess.activeToneTrackID
+		sess.mu.Unlock()
+		if toneSrc != nil || trackID != "" {
+			t.Fatalf("expected activeToneSrc cleared after failed Move, got src=%v id=%q", toneSrc, trackID)
+		}
+		if ps := sess.PlaybackSnapshot(); ps.State != PlaybackIdle {
+			t.Fatalf("expected PlaybackIdle after failed Move, got %+v", ps)
+		}
+		if err := sess.Leave(context.Background()); err != nil {
+			t.Fatalf("Leave must not surface stale closeErr: %v", err)
+		}
+		if err := sess.Close(context.Background()); err != nil {
+			t.Fatalf("Close must not surface stale closeErr: %v", err)
+		}
+	})
+}
+
+func TestSessionConcurrentPauseResumeDuringMove(t *testing.T) {
+	t.Run("PauseDuringMoveThenResumeAfterMove", func(t *testing.T) {
+		hub := newFakeConnHub()
+		open2Entered := make(chan struct{})
+		releaseOpen2 := make(chan struct{})
+		var openOnce sync.Once
+		var seq atomic.Int32
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if seq.Add(1) == 2 {
+				c.openFn = func(context.Context, snowflake.ID) error {
+					openOnce.Do(func() { close(open2Entered) })
+					<-releaseOpen2
+					return nil
+				}
+			}
+		}
+
+		sess, err := NewGuildSession(830, hub.Factory(), SessionOptions{})
+		if err != nil {
+			close(releaseOpen2)
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8301); err != nil {
+			close(releaseOpen2)
+			t.Fatalf("Join: %v", err)
+		}
+		hub.Conns(830)[0].WaitWrites(t, 2, 2*time.Second)
+
+		moveErr := make(chan error, 1)
+		go func() {
+			moveErr <- sess.Move(context.Background(), 8302)
+		}()
+
+		waitChan(t, open2Entered, "Move held in conn2.Open")
+		if err := sess.Pause(); err != nil {
+			close(releaseOpen2)
+			t.Fatalf("Pause during Move: %v", err)
+		}
+		if ps := sess.PlaybackSnapshot(); ps.State != PlaybackPaused {
+			close(releaseOpen2)
+			t.Fatalf("expected PlaybackPaused during Move, got %+v", ps)
+		}
+
+		close(releaseOpen2)
+		if err := <-moveErr; err != nil {
+			t.Fatalf("Move: %v", err)
+		}
+		if sess.State() != StatePaused || sess.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected StatePaused/PlaybackPaused after Move, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+
+		if err := sess.Resume(); err != nil {
+			t.Fatalf("Resume after Move: %v", err)
+		}
+		if sess.State() != StatePlaying || sess.PlaybackSnapshot().State != PlaybackPlaying {
+			t.Fatalf("expected StatePlaying/PlaybackPlaying after Resume, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+	})
+
+	t.Run("ResumeDuringMoveThenPauseAfterMove", func(t *testing.T) {
+		hub := newFakeConnHub()
+		open2Entered := make(chan struct{})
+		releaseOpen2 := make(chan struct{})
+		var openOnce sync.Once
+		var seq atomic.Int32
+		hub.onCreat = func(c *fakeVoiceConn) {
+			if seq.Add(1) == 2 {
+				c.openFn = func(context.Context, snowflake.ID) error {
+					openOnce.Do(func() { close(open2Entered) })
+					<-releaseOpen2
+					return nil
+				}
+			}
+		}
+
+		sess, err := NewGuildSession(831, hub.Factory(), SessionOptions{})
+		if err != nil {
+			close(releaseOpen2)
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8311); err != nil {
+			close(releaseOpen2)
+			t.Fatalf("Join: %v", err)
+		}
+		hub.Conns(831)[0].WaitWrites(t, 2, 2*time.Second)
+
+		if err := sess.Pause(); err != nil {
+			close(releaseOpen2)
+			t.Fatalf("pre-Move Pause: %v", err)
+		}
+
+		moveErr := make(chan error, 1)
+		go func() {
+			moveErr <- sess.Move(context.Background(), 8312)
+		}()
+
+		waitChan(t, open2Entered, "Move held in conn2.Open")
+		if err := sess.Resume(); err != nil {
+			close(releaseOpen2)
+			t.Fatalf("Resume during Move: %v", err)
+		}
+		if ps := sess.PlaybackSnapshot(); ps.State != PlaybackPlaying {
+			close(releaseOpen2)
+			t.Fatalf("expected PlaybackPlaying during Move, got %+v", ps)
+		}
+
+		close(releaseOpen2)
+		if err := <-moveErr; err != nil {
+			t.Fatalf("Move: %v", err)
+		}
+		if sess.State() != StatePlaying || sess.PlaybackSnapshot().State != PlaybackPlaying {
+			t.Fatalf("expected StatePlaying/PlaybackPlaying after Move, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+
+		if err := sess.Pause(); err != nil {
+			t.Fatalf("Pause after Move: %v", err)
+		}
+		if sess.State() != StatePaused || sess.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected StatePaused/PlaybackPaused after Pause, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+	})
+
+	t.Run("PauseAndResumeRacingMoveAttach", func(t *testing.T) {
+		hub := newFakeConnHub()
+		sess, err := NewGuildSession(832, hub.Factory(), SessionOptions{})
+		if err != nil {
+			t.Fatalf("NewGuildSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if err := sess.Join(context.Background(), 8321); err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+		hub.Conns(832)[0].WaitWrites(t, 2, 2*time.Second)
+
+		// Race Pause directly against Move Step 5 Attach.
+		attachEntered := make(chan struct{})
+		releaseAttach := make(chan struct{})
+		var attachOnce sync.Once
+		sess.mu.Lock()
+		sess.onMoveBeforeAttach = func() {
+			attachOnce.Do(func() { close(attachEntered) })
+			<-releaseAttach
+		}
+		sess.mu.Unlock()
+
+		moveErr := make(chan error, 1)
+		go func() {
+			moveErr <- sess.Move(context.Background(), 8322)
+		}()
+		waitChan(t, attachEntered, "Move held before Attach")
+
+		pauseErr := make(chan error, 1)
+		go func() {
+			pauseErr <- sess.Pause()
+		}()
+		close(releaseAttach)
+		if err := <-moveErr; err != nil {
+			t.Fatalf("Move 1: %v", err)
+		}
+		if err := <-pauseErr; err != nil {
+			t.Fatalf("Pause racing Attach: %v", err)
+		}
+		if sess.State() != StatePaused || sess.PlaybackSnapshot().State != PlaybackPaused {
+			t.Fatalf("expected agreed paused state after Pause vs Move race, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
+		}
+
+		// Race Resume directly against a second Move Step 5 Attach.
+		attach2Entered := make(chan struct{})
+		releaseAttach2 := make(chan struct{})
+		var attach2Once sync.Once
+		sess.mu.Lock()
+		sess.onMoveBeforeAttach = func() {
+			attach2Once.Do(func() { close(attach2Entered) })
+			<-releaseAttach2
+		}
+		sess.mu.Unlock()
+
+		move2Err := make(chan error, 1)
+		go func() {
+			move2Err <- sess.Move(context.Background(), 8323)
+		}()
+		waitChan(t, attach2Entered, "Move 2 held before Attach")
+
+		resumeErr := make(chan error, 1)
+		go func() {
+			resumeErr <- sess.Resume()
+		}()
+		close(releaseAttach2)
+		if err := <-move2Err; err != nil {
+			t.Fatalf("Move 2: %v", err)
+		}
+		if err := <-resumeErr; err != nil {
+			t.Fatalf("Resume racing Attach: %v", err)
+		}
+		if sess.State() != StatePlaying || sess.PlaybackSnapshot().State != PlaybackPlaying {
+			t.Fatalf("expected agreed playing state after Resume vs Move race, got %s/%s", sess.State(), sess.PlaybackSnapshot().State)
 		}
 	})
 }

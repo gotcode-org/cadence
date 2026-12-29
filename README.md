@@ -108,6 +108,21 @@ Cadence is under active development. It is not yet a stable, general-use
 release, and the roadmap describes intended capabilities rather than a
 promise that every feature is currently available.
 
+### Implemented in 6.0.0 Foundation
+
+- `cmd/cadence`: Application entrypoint with signal-aware bounded shutdown.
+- `internal/config`: Typed YAML (`configs/cadence.example.yaml`), `CADENCE_*`
+  environment overrides, non-secret CLI flags, validation, and `Secret` redaction.
+- `internal/observe`: Redacting `slog` logging, isolated Prometheus `/metrics`,
+  and `/healthz` / `/readyz` HTTP endpoints.
+
+Build and verify without CGO:
+
+```sh
+CGO_ENABLED=0 go build ./cmd/cadence
+make check
+```
+
 The repository will document implementation status, development
 practices, architecture, and future plans as those materials are
 established.

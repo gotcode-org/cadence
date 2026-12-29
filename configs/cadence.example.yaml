@@ -1,0 +1,23 @@
+# Cadence example configuration.
+# Copy to a local untracked file (for example, cadence.yaml) and supply
+# credentials via environment variables (CADENCE_DISCORD_TOKEN).
+# Never commit real tokens or secrets.
+
+app:
+  shutdown_timeout: 10s
+
+discord:
+  # Prefer setting CADENCE_DISCORD_TOKEN in the environment rather than in a file.
+  token: ""
+
+logging:
+  level: info
+  format: json
+
+observability:
+  enabled: true
+  listen_addr: 127.0.0.1:9090
+  health_path: /healthz
+  ready_path: /readyz
+  metrics_path: /metrics
+  read_header_timeout: 5s

@@ -19,7 +19,8 @@ file synchronized with those records.
 
 ## Completed
 
-*No items currently listed.*
+- [x] **Cadence 6.0.0 — Production Foundation** — `01MAZR3H1G859RPGPQZ289ZT20`
+  [Work item](../../gotcode-org/project-planning/cadence/planning/items/2026/12/01MAZR3H1G859RPGPQZ289ZT20.md)
 
 <!--
 Entry format:

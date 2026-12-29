@@ -1,0 +1,23 @@
+# Binaries and build artifacts
+/cadence
+*.exe
+*.out
+*.test
+
+# Local environment and secret files
+.env
+.env.*
+!.env.example
+
+# Local configuration overrides
+cadence.yaml
+cadence.yml
+config.local.yaml
+config.local.yml
+
+# Local runtime/database files
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm

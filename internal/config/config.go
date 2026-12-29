@@ -1,0 +1,451 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+// Package config loads, validates, and redacts Cadence application configuration.
+//
+// Description:
+//
+// Configuration is resolved deterministically in ascending precedence:
+// built-in defaults, optional YAML file, CADENCE_* environment variables,
+// and non-secret command-line flags. Sensitive credentials use Secret so
+// tokens are never emitted in formatting, logs, or error messages.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Redacted is the placeholder emitted whenever a non-empty Secret is formatted or logged.
+const Redacted = "[REDACTED]"
+
+const (
+	defaultShutdownTimeout   = 10 * time.Second
+	defaultLogLevel          = "info"
+	defaultLogFormat         = "json"
+	defaultObsListenAddr     = "127.0.0.1:9090"
+	defaultObsHealthPath     = "/healthz"
+	defaultObsReadyPath      = "/readyz"
+	defaultObsMetricsPath    = "/metrics"
+	defaultReadHeaderTimeout = 5 * time.Second
+)
+
+// ErrInvalidConfig indicates that configuration loading or validation failed.
+var ErrInvalidConfig = errors.New("invalid configuration")
+
+// Secret wraps a sensitive credential string and redacts it across formatting,
+// text marshaling, and structured logging.
+type Secret string
+
+// ======================================================================================
+// Secret.Value
+// ======================================================================================
+// Value returns the underlying secret string for runtime authentication only.
+func (s Secret) Value() string {
+	return string(s)
+}
+
+// ======================================================================================
+// Secret.IsEmpty
+// ======================================================================================
+// IsEmpty reports whether the secret is empty or whitespace-only.
+func (s Secret) IsEmpty() bool {
+	return strings.TrimSpace(string(s)) == ""
+}
+
+// ======================================================================================
+// Secret.String
+// ======================================================================================
+// String implements fmt.Stringer without exposing the underlying secret.
+func (s Secret) String() string {
+	if s.IsEmpty() {
+		return ""
+	}
+	return Redacted
+}
+
+// ======================================================================================
+// Secret.GoString
+// ======================================================================================
+// GoString implements fmt.GoStringer without exposing the underlying secret.
+func (s Secret) GoString() string {
+	if s.IsEmpty() {
+		return `config.Secret("")`
+	}
+	return `config.Secret("` + Redacted + `")`
+}
+
+// ======================================================================================
+// Secret.LogValue
+// ======================================================================================
+// LogValue implements slog.LogValuer without exposing the underlying secret.
+func (s Secret) LogValue() slog.Value {
+	if s.IsEmpty() {
+		return slog.StringValue("")
+	}
+	return slog.StringValue(Redacted)
+}
+
+// ======================================================================================
+// Secret.MarshalText
+// ======================================================================================
+// MarshalText implements encoding.TextMarshaler without exposing the secret.
+func (s Secret) MarshalText() ([]byte, error) {
+	if s.IsEmpty() {
+		return nil, nil
+	}
+	return []byte(Redacted), nil
+}
+
+// AppConfig holds process-level application lifecycle settings.
+type AppConfig struct {
+	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
+}
+
+// DiscordConfig holds Discord authentication settings.
+type DiscordConfig struct {
+	Token Secret `yaml:"token"`
+}
+
+// LoggingConfig holds structured logging configuration.
+type LoggingConfig struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
+}
+
+// ======================================================================================
+// LoggingConfig.SlogLevel
+// ======================================================================================
+// SlogLevel parses LoggingConfig.Level into a slog.Level value.
+func (c LoggingConfig) SlogLevel() (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(c.Level)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("%w: logging.level %q must be one of debug, info, warn, error", ErrInvalidConfig, c.Level)
+	}
+}
+
+// ObservabilityConfig holds HTTP health, readiness, and Prometheus metrics settings.
+type ObservabilityConfig struct {
+	Enabled           bool          `yaml:"enabled"`
+	ListenAddr        string        `yaml:"listen_addr"`
+	HealthPath        string        `yaml:"health_path"`
+	ReadyPath         string        `yaml:"ready_path"`
+	MetricsPath       string        `yaml:"metrics_path"`
+	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
+}
+
+// Config is the validated top-level Cadence application configuration.
+type Config struct {
+	App           AppConfig           `yaml:"app"`
+	Discord       DiscordConfig       `yaml:"discord"`
+	Logging       LoggingConfig       `yaml:"logging"`
+	Observability ObservabilityConfig `yaml:"observability"`
+}
+
+// ======================================================================================
+// Default
+// ======================================================================================
+// Default returns a Config populated with safe built-in default values.
+//
+// Description:
+//
+// Built-in defaults leave Discord.Token empty so callers must supply a valid
+// credential via environment variable or configuration file before Validate succeeds.
+func Default() Config {
+	return Config{
+		App: AppConfig{
+			ShutdownTimeout: defaultShutdownTimeout,
+		},
+		Logging: LoggingConfig{
+			Level:  defaultLogLevel,
+			Format: defaultLogFormat,
+		},
+		Observability: ObservabilityConfig{
+			Enabled:           true,
+			ListenAddr:        defaultObsListenAddr,
+			HealthPath:        defaultObsHealthPath,
+			ReadyPath:         defaultObsReadyPath,
+			MetricsPath:       defaultObsMetricsPath,
+			ReadHeaderTimeout: defaultReadHeaderTimeout,
+		},
+	}
+}
+
+// ======================================================================================
+// Config.LogValue
+// ======================================================================================
+// LogValue implements slog.LogValuer with Discord.Token redacted.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Group("app",
+			slog.Duration("shutdown_timeout", c.App.ShutdownTimeout),
+		),
+		slog.Group("discord",
+			slog.Any("token", c.Discord.Token),
+		),
+		slog.Group("logging",
+			slog.String("level", strings.ToLower(strings.TrimSpace(c.Logging.Level))),
+			slog.String("format", strings.ToLower(strings.TrimSpace(c.Logging.Format))),
+		),
+		slog.Group("observability",
+			slog.Bool("enabled", c.Observability.Enabled),
+			slog.String("listen_addr", c.Observability.ListenAddr),
+			slog.String("health_path", c.Observability.HealthPath),
+			slog.String("ready_path", c.Observability.ReadyPath),
+			slog.String("metrics_path", c.Observability.MetricsPath),
+			slog.Duration("read_header_timeout", c.Observability.ReadHeaderTimeout),
+		),
+	)
+}
+
+// ======================================================================================
+// Load
+// ======================================================================================
+// Load resolves Config using precedence: flags > CADENCE_* env > YAML > defaults.
+//
+// Description:
+//
+// Non-secret CLI flags are parsed from args without mutating os.Args. Environment
+// lookups use getenv (defaulting to os.Getenv when nil). Secrets are never accepted
+// on the command line so credentials do not leak via process arguments.
+//
+// Inputs:
+//
+//   - args: CLI argument slice (typically os.Args[1:]).
+//   - getenv: Environment lookup function (defaults to os.Getenv when nil).
+//
+// Outputs:
+//
+//   - Config: Validated configuration snapshot.
+//   - error: Wrapped ErrInvalidConfig or flag parse error if loading fails.
+func Load(args []string, getenv func(string) string) (Config, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	fs := flag.NewFlagSet("cadence", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var (
+		configPath      string
+		listenAddr      string
+		logLevel        string
+		logFormat       string
+		shutdownTimeout time.Duration
+	)
+	fs.StringVar(&configPath, "config", "", "path to YAML configuration file")
+	fs.StringVar(&listenAddr, "listen-addr", "", "observability HTTP listen address")
+	fs.StringVar(&logLevel, "log-level", "", "log level (debug, info, warn, error)")
+	fs.StringVar(&logFormat, "log-format", "", "log format (json, text)")
+	fs.DurationVar(&shutdownTimeout, "shutdown-timeout", 0, "graceful shutdown timeout")
+
+	if err := fs.Parse(args); err != nil {
+		return Config{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if fs.NArg() > 0 {
+		return Config{}, fmt.Errorf("%w: unexpected positional arguments: %v", ErrInvalidConfig, fs.Args())
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	cfg := Default()
+
+	resolvedPath := strings.TrimSpace(getenv("CADENCE_CONFIG"))
+	if visited["config"] {
+		resolvedPath = strings.TrimSpace(configPath)
+	}
+	if resolvedPath != "" {
+		data, err := os.ReadFile(resolvedPath)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: read config file %q: %w", ErrInvalidConfig, resolvedPath, err)
+		}
+		if err := decodeYAML(data, &cfg); err != nil {
+			return Config{}, err
+		}
+	}
+
+	if err := applyEnv(&cfg, getenv); err != nil {
+		return Config{}, err
+	}
+
+	if visited["listen-addr"] {
+		cfg.Observability.ListenAddr = listenAddr
+	}
+	if visited["log-level"] {
+		cfg.Logging.Level = logLevel
+	}
+	if visited["log-format"] {
+		cfg.Logging.Format = logFormat
+	}
+	if visited["shutdown-timeout"] {
+		cfg.App.ShutdownTimeout = shutdownTimeout
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// ======================================================================================
+// decodeYAML
+// ======================================================================================
+// decodeYAML decodes strict YAML bytes into cfg, rejecting unknown keys or trailing docs.
+func decodeYAML(data []byte, cfg *Config) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return fmt.Errorf("%w: parse yaml: %w", ErrInvalidConfig, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: multiple YAML documents are not supported", ErrInvalidConfig)
+	}
+	return nil
+}
+
+// ======================================================================================
+// applyEnv
+// ======================================================================================
+// applyEnv applies CADENCE_* environment variable overrides onto cfg.
+func applyEnv(cfg *Config, getenv func(string) string) error {
+	if v := getenv("CADENCE_DISCORD_TOKEN"); v != "" {
+		cfg.Discord.Token = Secret(strings.TrimSpace(v))
+	}
+	if v := getenv("CADENCE_SHUTDOWN_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_SHUTDOWN_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.App.ShutdownTimeout = d
+	}
+	if v := getenv("CADENCE_LOG_LEVEL"); v != "" {
+		cfg.Logging.Level = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_LOG_FORMAT"); v != "" {
+		cfg.Logging.Format = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_OBS_ENABLED"); v != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_OBS_ENABLED: %w", ErrInvalidConfig, err)
+		}
+		cfg.Observability.Enabled = b
+	}
+	if v := getenv("CADENCE_OBS_LISTEN_ADDR"); v != "" {
+		cfg.Observability.ListenAddr = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_OBS_HEALTH_PATH"); v != "" {
+		cfg.Observability.HealthPath = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_OBS_READY_PATH"); v != "" {
+		cfg.Observability.ReadyPath = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_OBS_METRICS_PATH"); v != "" {
+		cfg.Observability.MetricsPath = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_OBS_READ_HEADER_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_OBS_READ_HEADER_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Observability.ReadHeaderTimeout = d
+	}
+	return nil
+}
+
+// ======================================================================================
+// Config.Validate
+// ======================================================================================
+// Validate checks all configuration invariants and normalizes canonical field values.
+//
+// Outputs:
+//
+//   - error: Wrapped ErrInvalidConfig if any setting is missing or malformed.
+func (c *Config) Validate() error {
+	if c.App.ShutdownTimeout <= 0 {
+		return fmt.Errorf("%w: app.shutdown_timeout must be positive, got %s", ErrInvalidConfig, c.App.ShutdownTimeout)
+	}
+	if c.Discord.Token.IsEmpty() {
+		return fmt.Errorf("%w: discord.token is required", ErrInvalidConfig)
+	}
+	c.Discord.Token = Secret(strings.TrimSpace(c.Discord.Token.Value()))
+
+	if _, err := c.Logging.SlogLevel(); err != nil {
+		return err
+	}
+	c.Logging.Level = strings.ToLower(strings.TrimSpace(c.Logging.Level))
+	c.Logging.Format = strings.ToLower(strings.TrimSpace(c.Logging.Format))
+	if c.Logging.Format != "json" && c.Logging.Format != "text" {
+		return fmt.Errorf("%w: logging.format %q must be json or text", ErrInvalidConfig, c.Logging.Format)
+	}
+
+	if c.Observability.Enabled {
+		if strings.TrimSpace(c.Observability.ListenAddr) == "" {
+			return fmt.Errorf("%w: observability.listen_addr is required when observability is enabled", ErrInvalidConfig)
+		}
+		if _, _, err := net.SplitHostPort(c.Observability.ListenAddr); err != nil {
+			return fmt.Errorf("%w: observability.listen_addr %q: %w", ErrInvalidConfig, c.Observability.ListenAddr, err)
+		}
+		if c.Observability.ReadHeaderTimeout <= 0 {
+			return fmt.Errorf("%w: observability.read_header_timeout must be positive, got %s", ErrInvalidConfig, c.Observability.ReadHeaderTimeout)
+		}
+		for _, p := range []struct {
+			name string
+			val  string
+		}{
+			{"health_path", c.Observability.HealthPath},
+			{"ready_path", c.Observability.ReadyPath},
+			{"metrics_path", c.Observability.MetricsPath},
+		} {
+			if !strings.HasPrefix(p.val, "/") {
+				return fmt.Errorf("%w: observability.%s %q must start with '/'", ErrInvalidConfig, p.name, p.val)
+			}
+		}
+		if c.Observability.HealthPath == c.Observability.ReadyPath ||
+			c.Observability.HealthPath == c.Observability.MetricsPath ||
+			c.Observability.ReadyPath == c.Observability.MetricsPath {
+			return fmt.Errorf("%w: observability endpoint paths must be distinct", ErrInvalidConfig)
+		}
+	}
+	return nil
+}

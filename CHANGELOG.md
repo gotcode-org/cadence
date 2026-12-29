@@ -9,7 +9,11 @@ tasks. Each entry references the work item that motivated the change.
 
 ### Added
 
-- Nothing yet.
+- Established the `gotcode.org/gotcode/cadence` 6.0.0 production Go module,
+  `cmd/cadence` entrypoint, YAML/environment/flag configuration (`internal/config`)
+  with `Secret` redaction, redacted `slog` logging, Prometheus `/metrics`, and
+  `/healthz`/`/readyz` HTTP endpoints (`internal/observe`) with bounded signal
+  shutdown. (`01MAZR3H1G859RPGPQZ289ZT20`)
 
 ### Changed
 

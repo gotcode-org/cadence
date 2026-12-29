@@ -280,6 +280,26 @@ func TestLoadValidationErrors(t *testing.T) {
 			name: "NonDirMediaRoot",
 			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_MEDIA_ROOT_DIR": unknownPath},
 		},
+		{
+			name: "MixedSingleAndMultiIdentity",
+			env: map[string]string{
+				"CADENCE_DISCORD_TOKEN":                    "tok",
+				"CADENCE_DISCORD_IDENTITIES":               "primary",
+				"CADENCE_DISCORD_IDENTITIES_PRIMARY_TOKEN": "tok1",
+			},
+		},
+		{
+			name: "InvalidIdentityID",
+			env: map[string]string{
+				"CADENCE_DISCORD_IDENTITIES": "bad id!",
+			},
+		},
+		{
+			name: "MissingIdentityToken",
+			env: map[string]string{
+				"CADENCE_DISCORD_IDENTITIES": "primary",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -290,5 +310,60 @@ func TestLoadValidationErrors(t *testing.T) {
 				t.Fatalf("Load() err = %v, want ErrInvalidConfig", err)
 			}
 		})
+	}
+}
+
+func TestMultiIdentityConfigAndRedaction(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "multi.yaml")
+	yamlBody := `
+discord:
+  identities:
+    - id: primary
+      token: "yaml-tok-1"
+    - id: secondary
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	env := map[string]string{
+		"CADENCE_CONFIG": yamlPath,
+		"CADENCE_DISCORD_IDENTITIES_PRIMARY_TOKEN":   "env-secret-alpha",
+		"CADENCE_DISCORD_IDENTITIES_SECONDARY_TOKEN": "env-secret-beta",
+	}
+	cfg, err := Load(nil, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load(multi) error: %v", err)
+	}
+	ids := cfg.Discord.ResolvedIdentities()
+	if len(ids) != 2 {
+		t.Fatalf("len(ResolvedIdentities) = %d, want 2", len(ids))
+	}
+	if ids[0].ID != "primary" || ids[0].Token.Value() != "env-secret-alpha" {
+		t.Fatalf("identity[0] = (%q, redacted), want primary/env-secret-alpha", ids[0].ID)
+	}
+	if ids[1].ID != "secondary" || ids[1].Token.Value() != "env-secret-beta" {
+		t.Fatalf("identity[1] = (%q, redacted), want secondary/env-secret-beta", ids[1].ID)
+	}
+
+	// Duplicate identity IDs in YAML must be rejected.
+	dupPath := filepath.Join(dir, "dup.yaml")
+	if err := os.WriteFile(dupPath, []byte("discord:\n  identities:\n    - id: bot1\n      token: t1\n    - id: bot1\n      token: t2\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(dup): %v", err)
+	}
+	if _, err := Load([]string{"-config=" + dupPath}, func(string) string { return "" }); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Load(dup) = %v, want ErrInvalidConfig", err)
+	}
+
+	// Verify slog redacts all identity tokens.
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	logger.Info("multi config", slog.Any("config", cfg), slog.Any("identities", cfg.Discord.ResolvedIdentities()))
+	logged := buf.String()
+	for _, secret := range []string{"env-secret-alpha", "env-secret-beta"} {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("slog output leaked identity token: %s", logged)
+		}
 	}
 }

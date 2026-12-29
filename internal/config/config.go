@@ -34,6 +34,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -64,6 +65,8 @@ const (
 
 // ErrInvalidConfig indicates that configuration loading or validation failed.
 var ErrInvalidConfig = errors.New("invalid configuration")
+
+var identityIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // Secret wraps a sensitive credential string and redacts it across formatting,
 // text marshaling, and structured logging.
@@ -134,10 +137,30 @@ type AppConfig struct {
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 }
 
+// IdentityConfig holds one independently authenticated Discord bot identity.
+type IdentityConfig struct {
+	ID    string `yaml:"id"`
+	Token Secret `yaml:"token"`
+}
+
 // DiscordConfig holds Discord authentication and connection settings.
 type DiscordConfig struct {
-	Token          Secret        `yaml:"token"`
-	ConnectTimeout time.Duration `yaml:"connect_timeout"`
+	Token          Secret           `yaml:"token"`
+	Identities     []IdentityConfig `yaml:"identities"`
+	ConnectTimeout time.Duration    `yaml:"connect_timeout"`
+}
+
+// ResolvedIdentities returns the effective bot identities for runtime startup.
+func (c DiscordConfig) ResolvedIdentities() []IdentityConfig {
+	if len(c.Identities) > 0 {
+		out := make([]IdentityConfig, len(c.Identities))
+		copy(out, c.Identities)
+		return out
+	}
+	if !c.Token.IsEmpty() {
+		return []IdentityConfig{{ID: "default", Token: c.Token}}
+	}
+	return nil
 }
 
 // ======================================================================================
@@ -256,6 +279,7 @@ func (c Config) LogValue() slog.Value {
 		),
 		slog.Group("discord",
 			slog.Any("token", c.Discord.Token),
+			slog.Int("identities_count", len(c.Discord.ResolvedIdentities())),
 			slog.Duration("connect_timeout", c.Discord.ConnectTimeout),
 		),
 		slog.Group("voice",
@@ -404,6 +428,34 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	if v := getenv("CADENCE_DISCORD_TOKEN"); v != "" {
 		cfg.Discord.Token = Secret(strings.TrimSpace(v))
 	}
+	if v := getenv("CADENCE_DISCORD_IDENTITIES"); v != "" {
+		for _, rawID := range strings.Split(v, ",") {
+			id := strings.ToLower(strings.TrimSpace(rawID))
+			if id == "" {
+				continue
+			}
+			found := false
+			for _, existing := range cfg.Discord.Identities {
+				if strings.ToLower(strings.TrimSpace(existing.ID)) == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				cfg.Discord.Identities = append(cfg.Discord.Identities, IdentityConfig{ID: id})
+			}
+		}
+	}
+	for i := range cfg.Discord.Identities {
+		id := strings.ToLower(strings.TrimSpace(cfg.Discord.Identities[i].ID))
+		if id == "" {
+			continue
+		}
+		envKey := "CADENCE_DISCORD_IDENTITIES_" + strings.ReplaceAll(strings.ToUpper(id), "-", "_") + "_TOKEN"
+		if v := getenv(envKey); v != "" {
+			cfg.Discord.Identities[i].Token = Secret(strings.TrimSpace(v))
+		}
+	}
 	if v := getenv("CADENCE_SHUTDOWN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(v))
 		if err != nil {
@@ -506,10 +558,32 @@ func (c *Config) Validate() error {
 	if c.App.ShutdownTimeout <= 0 {
 		return fmt.Errorf("%w: app.shutdown_timeout must be positive, got %s", ErrInvalidConfig, c.App.ShutdownTimeout)
 	}
-	if c.Discord.Token.IsEmpty() {
-		return fmt.Errorf("%w: discord.token is required", ErrInvalidConfig)
+	if len(c.Discord.Identities) > 0 {
+		if !c.Discord.Token.IsEmpty() {
+			return fmt.Errorf("%w: cannot set both discord.token and discord.identities", ErrInvalidConfig)
+		}
+		seen := make(map[string]struct{}, len(c.Discord.Identities))
+		for i := range c.Discord.Identities {
+			id := strings.ToLower(strings.TrimSpace(c.Discord.Identities[i].ID))
+			if !identityIDPattern.MatchString(id) {
+				return fmt.Errorf("%w: discord.identities[%d].id %q must match ^[a-z0-9][a-z0-9_-]{0,31}$", ErrInvalidConfig, i, c.Discord.Identities[i].ID)
+			}
+			if _, dup := seen[id]; dup {
+				return fmt.Errorf("%w: duplicate discord identity id %q", ErrInvalidConfig, id)
+			}
+			seen[id] = struct{}{}
+			if c.Discord.Identities[i].Token.IsEmpty() {
+				return fmt.Errorf("%w: discord.identities[%d] (%q) token is required", ErrInvalidConfig, i, id)
+			}
+			c.Discord.Identities[i].ID = id
+			c.Discord.Identities[i].Token = Secret(strings.TrimSpace(c.Discord.Identities[i].Token.Value()))
+		}
+	} else {
+		if c.Discord.Token.IsEmpty() {
+			return fmt.Errorf("%w: discord.token is required", ErrInvalidConfig)
+		}
+		c.Discord.Token = Secret(strings.TrimSpace(c.Discord.Token.Value()))
 	}
-	c.Discord.Token = Secret(strings.TrimSpace(c.Discord.Token.Value()))
 	if c.Discord.ConnectTimeout <= 0 {
 		return fmt.Errorf("%w: discord.connect_timeout must be positive, got %s", ErrInvalidConfig, c.Discord.ConnectTimeout)
 	}

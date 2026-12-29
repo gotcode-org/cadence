@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -419,5 +420,59 @@ func TestClientCommandIntentsAndSourceHelpers(t *testing.T) {
 	}
 	if err := c.ClearSource(context.Background(), 42); !errors.Is(err, ErrClientClosed) {
 		t.Fatalf("ClearSource(closed) = %v, want ErrClientClosed", err)
+	}
+}
+
+func TestClientIdentityOptionsAndExternalDisconnectHook(t *testing.T) {
+	stub := newStubGateway()
+	metrics := observe.NewMetrics("6.0.4-test")
+	var sentinelCalled atomic.Bool
+	metrics.SetGatewayStatusChecks(func() bool {
+		sentinelCalled.Store(true)
+		return true
+	}, nil)
+
+	discCh := make(chan snowflake.ID, 1)
+	c, err := NewClient(ClientOptions{
+		IdentityID:              "primary",
+		Token:                   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+		Gateway:                 stub,
+		Metrics:                 metrics,
+		DisableMetricsCallbacks: true,
+		OnExternalDisconnect: func(guildID snowflake.ID) {
+			discCh <- guildID
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error: %v", err)
+	}
+	defer func() { _ = c.Shutdown(context.Background()) }()
+
+	if c.IdentityID() != "primary" {
+		t.Fatalf("IdentityID() = %q, want primary", c.IdentityID())
+	}
+	// DisableMetricsCallbacks must not overwrite the existing gateway callback on metrics.
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	c.mu.Lock()
+	c.readyUserID = 999
+	c.mu.Unlock()
+	c.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
+		GenericGuildVoiceState: &events.GenericGuildVoiceState{
+			VoiceState: disgodiscord.VoiceState{
+				GuildID: 777,
+				UserID:  999,
+			},
+		},
+	})
+	select {
+	case gid := <-discCh:
+		if gid != 777 {
+			t.Fatalf("OnExternalDisconnect guildID = %d, want 777", gid)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnExternalDisconnect")
 	}
 }

@@ -571,4 +571,71 @@ func TestRunStartupFailuresAndShutdownTimeoutPropagation(t *testing.T) {
 			t.Fatalf("wired media opts = (%q, %q), want (%q, /usr/local/bin/ffmpeg)", gotRoot, gotFFmpeg, mediaDir)
 		}
 	})
+
+	t.Run("MultiIdentityLifecycleAndSecretRedaction", func(t *testing.T) {
+		env := baseEnv()
+		delete(env, "CADENCE_DISCORD_TOKEN")
+		env["CADENCE_DISCORD_IDENTITIES"] = "primary,secondary"
+		env["CADENCE_DISCORD_IDENTITIES_PRIMARY_TOKEN"] = "MTIzNDU2Nzg5MDEyMzQ1Njc4.multi.primarySecret"
+		env["CADENCE_DISCORD_IDENTITIES_SECONDARY_TOKEN"] = "MTIzNDU2Nzg5MDEyMzQ1Njc4.multi.secondarySecret"
+
+		var stderr syncBuffer
+		var mu sync.Mutex
+		seenIDs := make([]string, 0, 2)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		readyCh := make(chan string, 1)
+		codeCh := make(chan int, 1)
+		go func() {
+			codeCh <- runWithFactories(
+				ctx,
+				nil,
+				func(k string) string { return env[k] },
+				&stderr,
+				func(addr string) { readyCh <- addr },
+				nil,
+				func(opts discord.ClientOptions) (*discord.Client, error) {
+					mu.Lock()
+					seenIDs = append(seenIDs, opts.IdentityID)
+					mu.Unlock()
+					stub := &stubGateway{status: gateway.StatusUnconnected}
+					opts.Gateway = stub
+					c, err := discord.NewClient(opts)
+					if err != nil {
+						return nil, err
+					}
+					stub.openFn = func(context.Context) error {
+						stub.mu.Lock()
+						stub.status = gateway.StatusReady
+						stub.mu.Unlock()
+						go func() {
+							c.Raw().EventManager.HandleGatewayEvent(stub, gateway.EventTypeReady, 1, gateway.EventReady{
+								User: disgodiscord.OAuth2User{ID: snowflake.ID(600)},
+							})
+						}()
+						return nil
+					}
+					return c, nil
+				},
+			)
+		}()
+
+		<-readyCh
+		cancel()
+		if code := <-codeCh; code != 0 {
+			t.Fatalf("run() exit code = %d, want 0", code)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenIDs) != 2 {
+			t.Fatalf("initialized %d identities, want 2 (%v)", len(seenIDs), seenIDs)
+		}
+		logs := stderr.String()
+		for _, secret := range []string{"primarySecret", "secondarySecret"} {
+			if strings.Contains(logs, secret) {
+				t.Fatalf("logs leaked secret %q", secret)
+			}
+		}
+	})
 }

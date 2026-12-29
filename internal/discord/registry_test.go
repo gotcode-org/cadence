@@ -1,0 +1,536 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package discord
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
+	"gotcode.org/gotcode/cadence/internal/config"
+	"gotcode.org/gotcode/cadence/internal/observe"
+	"gotcode.org/gotcode/cadence/internal/voice"
+)
+
+func makeReadyRegistry(t *testing.T, mediaRoot string, ids ...string) (*BotRegistry, []*stubGateway) {
+	t.Helper()
+	gws := make([]*stubGateway, len(ids))
+	specs := make([]IdentitySpec, len(ids))
+	for i, id := range ids {
+		gw := newStubGateway()
+		gw.SetLatency(time.Duration(i+1) * 10 * time.Millisecond)
+		gws[i] = gw
+		specs[i] = IdentitySpec{
+			ID:      id,
+			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic." + id),
+			Gateway: gw,
+		}
+	}
+
+	metrics := observe.NewMetrics("6.0.4-test")
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities:   specs,
+		Metrics:      metrics,
+		MediaRootDir: mediaRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("reg.Open() error: %v", err)
+	}
+	for i, bi := range reg.Identities() {
+		bi.Client.Raw().EventManager.HandleGatewayEvent(gws[i], gateway.EventTypeReady, 1, gateway.EventReady{
+			User: disgodiscord.OAuth2User{ID: snowflake.ID(1000 + i)},
+		})
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := reg.WaitReady(waitCtx); err != nil {
+		t.Fatalf("reg.WaitReady() error: %v", err)
+	}
+	return reg, gws
+}
+
+func TestBotRegistryLifecycleAndAggregateReadiness(t *testing.T) {
+	reg, gws := makeReadyRegistry(t, "", "primary", "secondary")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	if !reg.IsReady() {
+		ready, reason := reg.ReadyStatus()
+		t.Fatalf("ReadyStatus() = (%v, %q), want (true, ready)", ready, reason)
+	}
+	if lat := reg.Latency(); lat != 20*time.Millisecond {
+		t.Fatalf("Latency() = %s, want 20ms", lat)
+	}
+
+	// One identity reconnecting makes aggregate readiness false.
+	gws[1].SetStatus(gateway.StatusResuming)
+	if ready, reason := reg.ReadyStatus(); ready || !strings.Contains(reason, "secondary") {
+		t.Fatalf("ReadyStatus(reconnecting) = (%v, %q), want (false, contains secondary)", ready, reason)
+	}
+	gws[1].SetStatus(gateway.StatusReady)
+	if !reg.IsReady() {
+		t.Fatalf("expected IsReady() == true after recovery")
+	}
+
+	if err := reg.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown(1) error: %v", err)
+	}
+	if err := reg.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown(2) error: %v", err)
+	}
+	if ready, reason := reg.ReadyStatus(); ready || reason != "shutting down" {
+		t.Fatalf("ReadyStatus(after shutdown) = (%v, %q), want (false, shutting down)", ready, reason)
+	}
+}
+
+func TestBotRegistryStartupFailureCleansUpStartedIdentities(t *testing.T) {
+	gw1 := newStubGateway()
+	gw2 := newStubGateway()
+	gw2.openFn = func(context.Context) error {
+		return errors.New("gateway 2 failed")
+	}
+
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "bot1", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.b1"), Gateway: gw1},
+			{ID: "bot2", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.b2"), Gateway: gw2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+
+	if err := reg.Open(context.Background()); err == nil {
+		t.Fatal("expected Open() error when bot2 fails")
+	}
+	if err := reg.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() after partial startup error: %v", err)
+	}
+	if gw1.Status() != gateway.StatusDisconnected {
+		t.Fatalf("bot1 gateway status = %v, want disconnected", gw1.Status())
+	}
+}
+
+func TestIdentityAllocatorConcurrentMultiChannelAndMultiGuild(t *testing.T) {
+	reg, gws := makeReadyRegistry(t, "", "bot1", "bot2")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	alloc := reg.Allocator()
+	cands := reg.Identities()
+
+	// Concurrent reservations for two channels in guild 10 must yield distinct identities.
+	type res struct {
+		ch  snowflake.ID
+		id  *BotIdentity
+		err error
+	}
+	resCh := make(chan res, 2)
+	var wg sync.WaitGroup
+	for _, chID := range []snowflake.ID{101, 102} {
+		wg.Add(1)
+		go func(ch snowflake.ID) {
+			defer wg.Done()
+			id, _, err := alloc.Reserve(10, ch, cands)
+			resCh <- res{ch: ch, id: id, err: err}
+		}(chID)
+	}
+	wg.Wait()
+	close(resCh)
+
+	assignedByID := make(map[string]snowflake.ID)
+	assignedByCh := make(map[snowflake.ID]string)
+	for r := range resCh {
+		if r.err != nil {
+			t.Fatalf("concurrent Reserve() error: %v", r.err)
+		}
+		if _, dup := assignedByID[r.id.ID]; dup {
+			t.Fatalf("identity %q allocated twice in same guild", r.id.ID)
+		}
+		assignedByID[r.id.ID] = r.ch
+		assignedByCh[r.ch] = r.id.ID
+		if err := alloc.Confirm(10, r.ch, r.id.ID); err != nil {
+			t.Fatalf("Confirm(%d, %s) error: %v", r.ch, r.id.ID, err)
+		}
+	}
+
+	// Third channel in guild 10 must fail with ErrNoAvailableIdentity.
+	if _, _, err := alloc.Reserve(10, 103, cands); !errors.Is(err, ErrNoAvailableIdentity) {
+		t.Fatalf("Reserve(exhausted) = %v, want ErrNoAvailableIdentity", err)
+	}
+
+	// Same identities remain available in guild 20.
+	idG2, _, err := alloc.Reserve(20, 201, cands)
+	if err != nil {
+		t.Fatalf("Reserve(guild 20) error: %v", err)
+	}
+	if err := alloc.Confirm(20, 201, idG2.ID); err != nil {
+		t.Fatalf("Confirm(201) error: %v", err)
+	}
+
+	// Releasing the identity in channel 101 frees it for channel 103 while channel 102 stays busy.
+	releasedID := assignedByCh[101]
+	releasedIdx := 0
+	if releasedID == "bot2" {
+		releasedIdx = 1
+	}
+	alloc.Release(10, releasedID)
+	// Make released identity unready briefly; unready identity must not be allocated.
+	gws[releasedIdx].SetStatus(gateway.StatusResuming)
+	if _, _, err := alloc.Reserve(10, 103, cands); !errors.Is(err, ErrNoAvailableIdentity) {
+		t.Fatalf("Reserve(unready %s) = %v, want ErrNoAvailableIdentity", releasedID, err)
+	}
+	gws[releasedIdx].SetStatus(gateway.StatusReady)
+
+	id103, _, err := alloc.Reserve(10, 103, cands)
+	if err != nil || id103.ID != releasedID {
+		t.Fatalf("Reserve(103) = (%v, %v), want %s", id103, err, releasedID)
+	}
+}
+
+func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
+	root := t.TempDir()
+	f1 := filepath.Join(root, "alpha.wav")
+	f2 := filepath.Join(root, "beta.wav")
+	for _, p := range []string{f1, f2} {
+		if err := os.WriteFile(p, []byte("stub"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	reg, _ := makeReadyRegistry(t, root, "bot1", "bot2")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	router := reg.router
+	var mu sync.Mutex
+	userCh := map[snowflake.ID]snowflake.ID{
+		11: 1001, // User 11 in Voice Channel A
+		22: 1002, // User 22 in Voice Channel B
+	}
+	router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+		mu.Lock()
+		ch, ok := userCh[userID]
+		mu.Unlock()
+		if !ok {
+			return disgodiscord.VoiceState{}, false
+		}
+		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &ch}, true
+	}
+
+	replies := make(chan string, 16)
+	router.replyFn = func(_ *Client, _ context.Context, _ snowflake.ID, content string) {
+		replies <- content
+	}
+
+	var joinCalls atomic.Int32
+	var joinFail atomic.Bool
+	joinedByID := make(map[string]snowflake.ID)
+	router.joinFn = func(id *BotIdentity, _ context.Context, _ snowflake.ID, chID snowflake.ID) error {
+		joinCalls.Add(1)
+		if joinFail.Load() {
+			return errors.New("join failed")
+		}
+		mu.Lock()
+		joinedByID[id.ID] = chID
+		mu.Unlock()
+		return nil
+	}
+	router.leaveFn = func(id *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		mu.Lock()
+		delete(joinedByID, id.ID)
+		mu.Unlock()
+		return nil
+	}
+	router.sessionStateFn = func(id *BotIdentity, _ snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+		mu.Lock()
+		ch, ok := joinedByID[id.ID]
+		mu.Unlock()
+		if !ok {
+			return voice.StateIdle, 0, false
+		}
+		return voice.StateConnected, ch, true
+	}
+
+	srcsByID := make(map[string]*stubPCMFrameSource)
+	activeTrackByID := make(map[string]audio.TrackSource)
+	router.newPCMFn = func(_ context.Context, _ string, _ audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+		return &stubPCMFrameSource{}, nil
+	}
+	router.setSourceFn = func(id *BotIdentity, _ context.Context, _ snowflake.ID, src audio.TrackSource) error {
+		mu.Lock()
+		if old := activeTrackByID[id.ID]; old != nil {
+			_ = old.Close()
+		}
+		activeTrackByID[id.ID] = src
+		if s, ok := srcsByID[id.ID]; ok && s != nil {
+			_ = s
+		}
+		mu.Unlock()
+		return nil
+	}
+	router.clearSrcFn = func(id *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		mu.Lock()
+		defer mu.Unlock()
+		cur := activeTrackByID[id.ID]
+		if cur == nil {
+			return voice.ErrSessionNotFound
+		}
+		delete(activeTrackByID, id.ID)
+		return cur.Close()
+	}
+
+	bot1, _ := reg.Identity("bot1")
+	bot2, _ := reg.Identity("bot2")
+
+	// Both bots receive the exact same MessageID for User 11's !join; it must execute once.
+	evJoinA := newTestMessageEvent(500, 900, 11, false, false, "!join")
+	evJoinA.MessageID = 70001
+	bot1.Client.onGuildMessageCreate(evJoinA)
+	bot2.Client.onGuildMessageCreate(evJoinA)
+
+	r := <-replies
+	if !strings.Contains(r, "Joined voice channel (bot1)") {
+		t.Fatalf("join A reply = %q, want bot1", r)
+	}
+	if joinCalls.Load() != 1 {
+		t.Fatalf("joinCalls after deduplicated event = %d, want 1", joinCalls.Load())
+	}
+
+	// User 22 in Channel B issues !join -> allocates bot2.
+	evJoinB := newTestMessageEvent(500, 900, 22, false, false, "!join")
+	evJoinB.MessageID = 70002
+	bot1.Client.onGuildMessageCreate(evJoinB)
+	if r = <-replies; !strings.Contains(r, "Joined voice channel (bot2)") {
+		t.Fatalf("join B reply = %q, want bot2", r)
+	}
+
+	// Both channels play independently.
+	evPlayA := newTestMessageEvent(500, 900, 11, false, false, "!play alpha.wav")
+	evPlayA.MessageID = 70003
+	bot2.Client.onGuildMessageCreate(evPlayA)
+	if r = <-replies; !strings.Contains(r, "Playback queued (bot1): alpha.wav") {
+		t.Fatalf("play A reply = %q", r)
+	}
+
+	evPlayB := newTestMessageEvent(500, 900, 22, false, false, "!play beta.wav")
+	evPlayB.MessageID = 70004
+	bot1.Client.onGuildMessageCreate(evPlayB)
+	if r = <-replies; !strings.Contains(r, "Playback queued (bot2): beta.wav") {
+		t.Fatalf("play B reply = %q", r)
+	}
+
+	// !stop in Channel A stops only bot1; bot2 remains active.
+	evStopA := newTestMessageEvent(500, 900, 11, false, false, "!stop")
+	evStopA.MessageID = 70005
+	bot1.Client.onGuildMessageCreate(evStopA)
+	if r = <-replies; r != "Playback stopped (bot1)." {
+		t.Fatalf("stop A reply = %q", r)
+	}
+	mu.Lock()
+	bot2StillPlaying := activeTrackByID["bot2"] != nil
+	mu.Unlock()
+	if !bot2StillPlaying {
+		t.Fatal("stopping channel A unexpectedly stopped channel B")
+	}
+
+	// !leave in Channel A releases bot1 while bot2 remains connected in Channel B.
+	evLeaveA := newTestMessageEvent(500, 900, 11, false, false, "!leave")
+	evLeaveA.MessageID = 70006
+	bot1.Client.onGuildMessageCreate(evLeaveA)
+	if r = <-replies; r != "Left voice channel (bot1)." {
+		t.Fatalf("leave A reply = %q", r)
+	}
+	if _, busy := reg.Allocator().LookupIdentity(500, "bot1"); busy {
+		t.Fatal("bot1 was not released after !leave")
+	}
+	if chB, busy := reg.Allocator().LookupIdentity(500, "bot2"); !busy || chB != 1002 {
+		t.Fatalf("bot2 allocation = (%v, %v), want (1002, true)", chB, busy)
+	}
+
+	// Failed !join in Channel C (user 33) must release the reservation.
+	mu.Lock()
+	userCh[33] = 1003
+	mu.Unlock()
+	joinFail.Store(true)
+	evJoinFail := newTestMessageEvent(500, 900, 33, false, false, "!join")
+	evJoinFail.MessageID = 70007
+	bot1.Client.onGuildMessageCreate(evJoinFail)
+	if r = <-replies; !strings.Contains(r, "join (bot1): join failed") {
+		t.Fatalf("failed join reply = %q", r)
+	}
+	if _, busy := reg.Allocator().LookupIdentity(500, "bot1"); busy {
+		t.Fatal("failed !join leaked reservation for bot1")
+	}
+
+	// External disconnect of bot2 in guild 500 releases its allocation.
+	reg.Allocator().Release(500, "bot2")
+	if _, busy := reg.Allocator().LookupIdentity(500, "bot2"); busy {
+		t.Fatal("Release did not clear bot2")
+	}
+}
+
+func TestIdentityAllocatorConfirmAfterReleaseAndMismatch(t *testing.T) {
+	reg, _ := makeReadyRegistry(t, "", "bot1", "bot2")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	alloc := reg.Allocator()
+	cands := reg.Identities()
+
+	// Reserve -> Release -> Confirm must return ErrReservationLost and not recreate.
+	id, existing, err := alloc.Reserve(10, 101, cands)
+	if err != nil || existing {
+		t.Fatalf("Reserve(101) = (%v, %v, %v), want bot1/false/nil", id, existing, err)
+	}
+	alloc.Release(10, id.ID)
+	if err := alloc.Confirm(10, 101, id.ID); !errors.Is(err, ErrReservationLost) {
+		t.Fatalf("Confirm after Release = %v, want ErrReservationLost", err)
+	}
+	if _, ok := alloc.LookupChannel(10, 101); ok {
+		t.Fatal("Confirm recreated released channel allocation")
+	}
+	if _, ok := alloc.LookupIdentity(10, id.ID); ok {
+		t.Fatal("Confirm recreated released identity allocation")
+	}
+
+	// Subsequent reservation and confirmation must succeed cleanly.
+	id2, existing, err := alloc.Reserve(10, 101, cands)
+	if err != nil || existing || id2.ID != id.ID {
+		t.Fatalf("re-Reserve(101) = (%v, %v, %v), want %s/false/nil", id2, existing, err, id.ID)
+	}
+	if err := alloc.Confirm(10, 101, id2.ID); err != nil {
+		t.Fatalf("Confirm(101) error: %v", err)
+	}
+
+	// Mismatched channel Confirm must fail without corrupting the valid reservation.
+	idB, _, err := alloc.Reserve(10, 102, cands)
+	if err != nil {
+		t.Fatalf("Reserve(102) error: %v", err)
+	}
+	if err := alloc.Confirm(10, 999, idB.ID); !errors.Is(err, ErrReservationLost) {
+		t.Fatalf("Confirm(mismatched channel) = %v, want ErrReservationLost", err)
+	}
+	if ch, ok := alloc.LookupIdentity(10, idB.ID); !ok || ch != 102 {
+		t.Fatalf("mismatched Confirm altered allocation: (%d, %v), want (102, true)", ch, ok)
+	}
+	if err := alloc.Confirm(10, 102, idB.ID); err != nil {
+		t.Fatalf("Confirm(102) after mismatch error: %v", err)
+	}
+}
+
+func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
+	root := t.TempDir()
+	trackPath := filepath.Join(root, "track.wav")
+	if err := os.WriteFile(trackPath, []byte("stub"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	reg, _ := makeReadyRegistry(t, root, "bot1")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	router := reg.router
+	chA := snowflake.ID(2001)
+	router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &chA}, true
+	}
+
+	replies := make(chan string, 8)
+	router.replyFn = func(_ *Client, _ context.Context, _ snowflake.ID, content string) {
+		replies <- content
+	}
+
+	var srcClosed atomic.Int32
+	router.newPCMFn = func(_ context.Context, _ string, _ audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+		return &stubPCMFrameSource{}, nil
+	}
+
+	// Simulate an external disconnect releasing the reservation right after Join returns, before Confirm.
+	bot1, _ := reg.Identity("bot1")
+	router.joinFn = func(id *BotIdentity, _ context.Context, guildID, _ snowflake.ID) error {
+		reg.Allocator().Release(guildID, id.ID)
+		return nil
+	}
+	router.leaveFn = func(*BotIdentity, context.Context, snowflake.ID) error {
+		return nil
+	}
+	router.setSourceFn = func(*BotIdentity, context.Context, snowflake.ID, audio.TrackSource) error {
+		t.Fatal("SetSource must not be called when Confirm fails")
+		return nil
+	}
+
+	ev := newTestMessageEvent(600, 900, 11, false, false, "!play track.wav")
+	ev.MessageID = 80001
+	bot1.Client.onGuildMessageCreate(ev)
+
+	if r := <-replies; !strings.Contains(r, "interrupted before confirmation") {
+		t.Fatalf("reply on lost reservation = %q", r)
+	}
+	if _, busy := reg.Allocator().LookupIdentity(600, "bot1"); busy {
+		t.Fatal("allocator still held bot1 after Confirm failed")
+	}
+
+	// Simulate an existing confirmed allocation whose GuildSession became disconnected.
+	if _, _, err := reg.Allocator().Reserve(600, chA, reg.Identities()); err != nil {
+		t.Fatalf("Reserve(stale setup) error: %v", err)
+	}
+	if err := reg.Allocator().Confirm(600, chA, "bot1"); err != nil {
+		t.Fatalf("Confirm(stale setup) error: %v", err)
+	}
+
+	var connected atomic.Bool
+	var rejoinCount atomic.Int32
+	router.sessionStateFn = func(*BotIdentity, snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+		if connected.Load() {
+			return voice.StateConnected, chA, true
+		}
+		return voice.StateDisconnected, 0, true
+	}
+	router.joinFn = func(*BotIdentity, context.Context, snowflake.ID, snowflake.ID) error {
+		rejoinCount.Add(1)
+		connected.Store(true)
+		return nil
+	}
+	router.setSourceFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, src audio.TrackSource) error {
+		_ = src.Close()
+		srcClosed.Add(1)
+		return nil
+	}
+
+	ev2 := newTestMessageEvent(600, 900, 11, false, false, "!play track.wav")
+	ev2.MessageID = 80002
+	bot1.Client.onGuildMessageCreate(ev2)
+
+	if r := <-replies; !strings.Contains(r, "Playback queued (bot1): track.wav") {
+		t.Fatalf("reply on stale-session recovery = %q", r)
+	}
+	if rejoinCount.Load() != 1 || srcClosed.Load() != 1 {
+		t.Fatalf("rejoinCount=%d srcClosed=%d, want 1/1", rejoinCount.Load(), srcClosed.Load())
+	}
+}

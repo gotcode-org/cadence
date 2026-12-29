@@ -30,8 +30,10 @@ import (
 	"github.com/disgoorg/disgo"
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
+	disgodiscord "github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/rest"
 	disgovoice "github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 
@@ -68,15 +70,19 @@ var (
 // ======================================================================================
 // ClientOptions configures a Discord gateway and voice Client.
 type ClientOptions struct {
-	Token            config.Secret
-	Logger           *slog.Logger
-	Metrics          *observe.Metrics
-	DAVE             *dave.Factory
-	Voice            voice.ManagerOptions
-	Gateway          gateway.Gateway
-	VoiceConnFactory voice.ConnFactory
-	MediaRootDir     string
-	FFmpegPath       string
+	IdentityID              string
+	Token                   config.Secret
+	Logger                  *slog.Logger
+	Metrics                 *observe.Metrics
+	DAVE                    *dave.Factory
+	Voice                   voice.ManagerOptions
+	Gateway                 gateway.Gateway
+	VoiceConnFactory        voice.ConnFactory
+	MediaRootDir            string
+	FFmpegPath              string
+	DisableMetricsCallbacks bool
+	OnExternalDisconnect    func(guildID snowflake.ID)
+	CommandHandler          func(source *Client, e *events.GuildMessageCreate)
 }
 
 // ======================================================================================
@@ -85,14 +91,17 @@ type ClientOptions struct {
 // Client wraps a DisGo *bot.Client with redacted logging, gateway readiness tracking,
 // per-guild voice session management, DAVE factory ownership, and bounded shutdown.
 type Client struct {
-	raw         *bot.Client
-	logger      *slog.Logger
-	metrics     *observe.Metrics
-	daveFactory *dave.Factory
-	sessions    *voice.SessionManager
-	listeners   []bot.EventListener
-	intents     gateway.Intents
-	commands    *commandHandler
+	identityID           string
+	raw                  *bot.Client
+	logger               *slog.Logger
+	metrics              *observe.Metrics
+	daveFactory          *dave.Factory
+	sessions             *voice.SessionManager
+	listeners            []bot.EventListener
+	intents              gateway.Intents
+	commands             *commandHandler
+	commandHandler       func(source *Client, e *events.GuildMessageCreate)
+	onExternalDisconnect func(guildID snowflake.ID)
 
 	readyOnce sync.Once
 	readyCh   chan struct{}
@@ -127,6 +136,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	rawToken := opts.Token.Value()
 	logger := redactLogger(opts.Logger, rawToken)
 	disgoLogger := clampDisGoLogger(opts.Logger, rawToken)
+	if id := stringsTrimSpace(opts.IdentityID); id != "" {
+		logger = logger.With(slog.String("identity_id", id))
+		disgoLogger = disgoLogger.With(slog.String("identity_id", id))
+	}
 
 	daveFactory := opts.DAVE
 	if daveFactory == nil {
@@ -142,19 +155,23 @@ func NewClient(opts ClientOptions) (*Client, error) {
 
 	intents := RequiredIntents
 	mediaRoot := stringsTrimSpace(opts.MediaRootDir)
-	if mediaRoot != "" {
+	commandsEnabled := mediaRoot != "" || opts.CommandHandler != nil
+	if commandsEnabled {
 		intents = CommandIntents
 	}
 
 	c := &Client{
-		logger:      logger,
-		metrics:     opts.Metrics,
-		daveFactory: daveFactory,
-		intents:     intents,
-		readyCh:     make(chan struct{}),
-		closingCh:   make(chan struct{}),
-		openCancels: make(map[uint64]context.CancelFunc),
-		joinCancels: make(map[uint64]context.CancelFunc),
+		identityID:           stringsTrimSpace(opts.IdentityID),
+		logger:               logger,
+		metrics:              opts.Metrics,
+		daveFactory:          daveFactory,
+		intents:              intents,
+		commandHandler:       opts.CommandHandler,
+		onExternalDisconnect: opts.OnExternalDisconnect,
+		readyCh:              make(chan struct{}),
+		closingCh:            make(chan struct{}),
+		openCancels:          make(map[uint64]context.CancelFunc),
+		joinCancels:          make(map[uint64]context.CancelFunc),
 	}
 
 	botOpts := make([]bot.ConfigOpt, 0, 6)
@@ -169,7 +186,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			),
 		),
 	)
-	if mediaRoot != "" {
+	if commandsEnabled {
 		botOpts = append(botOpts, bot.WithCacheConfigOpts(
 			cache.WithCaches(cache.FlagVoiceStates),
 		))
@@ -214,16 +231,18 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		bot.NewListenerFunc(c.onVoiceServerUpdate),
 		bot.NewListenerFunc(c.onGuildVoiceStateUpdate),
 	}
-	if mediaRoot != "" {
+	if opts.CommandHandler != nil {
+		c.listeners = append(c.listeners, bot.NewListenerFunc(c.onGuildMessageCreate))
+	} else if mediaRoot != "" {
 		c.commands = newCommandHandler(c, mediaRoot, opts.FFmpegPath)
 		c.listeners = append(c.listeners, bot.NewListenerFunc(c.onGuildMessageCreate))
-		logger.Info("discord playback commands enabled (!play, !stop); ensure MESSAGE CONTENT INTENT is enabled",
+		logger.Info("discord playback commands enabled (!join, !leave, !play, !stop); ensure MESSAGE CONTENT INTENT is enabled",
 			slog.String("media_root_dir", mediaRoot),
 		)
 	}
 	rawClient.AddEventListeners(c.listeners...)
 
-	if opts.Metrics != nil {
+	if opts.Metrics != nil && !opts.DisableMetricsCallbacks {
 		opts.Metrics.SetGatewayStatusChecks(c.IsReady, c.Latency)
 		opts.Metrics.SetVoiceSessionsCheck(c.activeVoiceSessions)
 	}
@@ -578,6 +597,41 @@ func (c *Client) admitVoiceOp(ctx context.Context) (context.Context, func(), err
 	return opCtx, done, nil
 }
 
+// ActiveVoiceSessions returns the count of active voice sessions owned by this client.
+func (c *Client) ActiveVoiceSessions() int {
+	return c.activeVoiceSessions()
+}
+
+// IdentityID returns the configured identity identifier for this client, if any.
+func (c *Client) IdentityID() string {
+	return c.identityID
+}
+
+// VoiceState returns the cached voice state for userID in guildID.
+func (c *Client) VoiceState(guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+	if c == nil || c.raw == nil {
+		return disgodiscord.VoiceState{}, false
+	}
+	return c.raw.Caches.VoiceState(guildID, userID)
+}
+
+// Reply sends a text message to channelID using this client's REST client.
+func (c *Client) Reply(ctx context.Context, channelID snowflake.ID, content string) {
+	if c == nil || c.raw == nil || c.raw.Rest == nil || channelID == 0 {
+		return
+	}
+	if _, err := c.raw.Rest.CreateMessage(
+		channelID,
+		disgodiscord.MessageCreate{Content: content},
+		rest.WithCtx(ctx),
+	); err != nil && c.logger != nil {
+		c.logger.Warn("failed to send command reply",
+			slog.Int64("channel_id", int64(channelID)),
+			slog.Any("err", err),
+		)
+	}
+}
+
 func (c *Client) activeVoiceSessions() int {
 	if c.sessions == nil {
 		return 0
@@ -794,6 +848,9 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		c.sessions.HandleVoiceStateUpdate(guildID, nil)
 		if wasActive {
 			c.metrics.RecordVoiceDisconnect("external")
+		}
+		if c.onExternalDisconnect != nil {
+			c.onExternalDisconnect(guildID)
 		}
 	}()
 }

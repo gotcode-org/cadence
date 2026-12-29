@@ -78,11 +78,14 @@ func TestParsePlaybackCommand(t *testing.T) {
 		wantArg string
 		wantOK  bool
 	}{
+		{"!join", "join", "", true},
+		{"  !leave  ", "leave", "", true},
 		{"!play song.mp3", "play", "song.mp3", true},
 		{"  !play   sub/track 1.flac  ", "play", "sub/track 1.flac", true},
 		{"!play", "play", "", true},
 		{"!stop", "stop", "", true},
 		{"  !stop  ", "stop", "", true},
+		{"!joinme", "", "", false},
 		{"!player foo", "", "", false},
 		{"!stopnow", "", "", false},
 		{"hello", "", "", false},

@@ -7,8 +7,17 @@ app:
   shutdown_timeout: 10s
 
 discord:
-  # Prefer setting CADENCE_DISCORD_TOKEN in the environment rather than in a file.
+  # Prefer setting CADENCE_DISCORD_TOKEN (single bot) or
+  # CADENCE_DISCORD_IDENTITIES_<ID>_TOKEN (multi-bot) in the environment.
   token: ""
+  # Optional multi-identity configuration (mutually exclusive with discord.token):
+  # identities:
+  #   - id: primary
+  #     token: ""
+  #   - id: secondary
+  #     token: ""
+  #   - id: tertiary
+  #     token: ""
   connect_timeout: 15s
 
 voice:

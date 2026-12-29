@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,10 @@ import (
 	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
 
+	"gotcode.org/gotcode/cadence/experiments/discord-voice-poc/internal/audio"
+	"gotcode.org/gotcode/cadence/experiments/discord-voice-poc/internal/config"
 	"gotcode.org/gotcode/cadence/experiments/discord-voice-poc/internal/dave"
+	"gotcode.org/gotcode/cadence/experiments/discord-voice-poc/internal/observe"
 	"gotcode.org/gotcode/cadence/experiments/discord-voice-poc/internal/voice"
 )
 
@@ -1616,4 +1620,352 @@ func TestIntegrationMoveRejoinMissingAckTimeoutAndShutdown(t *testing.T) {
 		}
 		harness.AssertZeroWritesAfterClose(t)
 	})
+}
+
+type integrationTrackSource struct {
+	prefix byte
+	seq    atomic.Uint64
+}
+
+func (s *integrationTrackSource) NextFrame(ctx context.Context) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	n := s.seq.Add(1)
+	return []byte{0xF8, s.prefix, byte(n), byte(n >> 8)}, nil
+}
+
+func (s *integrationTrackSource) Close() error { return nil }
+
+type integrationTrackProvider struct {
+	prefix byte
+}
+
+func (p *integrationTrackProvider) Open(ctx context.Context, _ voice.TrackDescriptor) (audio.TrackSource, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return &integrationTrackSource{prefix: p.prefix}, nil
+}
+
+func newIntegrationMultiGuildManagerOptions(t *testing.T) (voice.ManagerOptions, func(snowflake.ID) []voice.PlaybackEvent) {
+	t.Helper()
+	var obsMu sync.Mutex
+	eventsByGuild := make(map[snowflake.ID][]voice.PlaybackEvent)
+
+	opts := voice.ManagerOptions{
+		SessionOptionsForGuild: func(guildID snowflake.ID) (voice.SessionOptions, error) {
+			pm := observe.NewPlaybackMetrics()
+			gid := guildID
+			obs := voice.PlaybackObserverFunc(func(_ context.Context, ev voice.PlaybackEvent) {
+				obsMu.Lock()
+				eventsByGuild[gid] = append(eventsByGuild[gid], ev)
+				obsMu.Unlock()
+			})
+			return voice.SessionOptions{
+				MoveStrategy:  config.MoveStrategyRejoin,
+				TrackProvider: &integrationTrackProvider{prefix: byte(guildID)},
+				Sender:        voice.SenderOptions{FrameInterval: 5 * time.Millisecond},
+				Controller: voice.ControllerOptions{
+					Observer: obs,
+					Metrics:  pm,
+				},
+				Retirer: voice.RetirerOptions{Metrics: pm},
+			}, nil
+		},
+	}
+
+	snapshotEvents := func(guildID snowflake.ID) []voice.PlaybackEvent {
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		return append([]voice.PlaybackEvent(nil), eventsByGuild[guildID]...)
+	}
+	return opts, snapshotEvents
+}
+
+func joinAndPlayIntegrationGuild(
+	t *testing.T,
+	c *Client,
+	mg *integrationMainGateway,
+	guildID, channelID snowflake.ID,
+	sessionID, token, endpoint, trackID string,
+) (*voice.GuildSession, uint64) {
+	t.Helper()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- c.Join(context.Background(), guildID, channelID) }()
+	mg.WaitVoiceState(t, guildID, channelID)
+	driveVoiceHandshake(c, mg, guildID, channelID, sessionID, token, endpoint, true)
+	if err := <-joinErr; err != nil {
+		t.Fatalf("Join(%s, %s): %v", guildID, channelID, err)
+	}
+	sess, ok := c.Sessions().Get(guildID)
+	if !ok {
+		t.Fatalf("expected session for guild %s", guildID)
+	}
+	if err := sess.Controller().Play(context.Background(), voice.TrackDescriptor{TrackID: trackID}); err != nil {
+		t.Fatalf("Play(%s, %s): %v", guildID, trackID, err)
+	}
+	snap := sess.PlaybackSnapshot()
+	if snap.ActiveStreamID == 0 {
+		t.Fatalf("expected non-zero ActiveStreamID for guild %s", guildID)
+	}
+	return sess, snap.ActiveStreamID
+}
+
+func TestIntegrationMultiGuildMoveRejoinContinuity(t *testing.T) {
+	// MG-9: Prove active playback stream & controller survive DisGo MoveStrategyRejoin across DAVE-backed
+	// sessions while unaffected guilds remain isolated and undisturbed.
+	harness := newIntegrationVoiceHarness(0)
+	mgrOpts, eventsFor := newIntegrationMultiGuildManagerOptions(t)
+	c, mg, _ := newIntegrationClient(t, harness, ClientOptions{Manager: mgrOpts})
+	defer func() {
+		if err := c.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if got := c.DAVEFactory().TrackedCount(); got != 0 {
+			t.Fatalf("TrackedCount after Shutdown = %d, want 0", got)
+		}
+		harness.AssertZeroWritesAfterClose(t)
+	}()
+	dispatchReady(t, c, mg)
+
+	const (
+		guildA = snowflake.ID(9501)
+		chA1   = snowflake.ID(9511)
+		chA2   = snowflake.ID(9512)
+		guildB = snowflake.ID(9601)
+		chB1   = snowflake.ID(9611)
+	)
+
+	sessA, streamA := joinAndPlayIntegrationGuild(t, c, mg, guildA, chA1, "sess-mg9-a1", "tok-mg9-a1", "voice-a1.discord.media", "mg9-a-t1")
+	ctrlA := sessA.Controller()
+	udpA1 := harness.UDPs()[0]
+	udpA1.WaitWrites(t, 3)
+
+	sessB, streamB := joinAndPlayIntegrationGuild(t, c, mg, guildB, chB1, "sess-mg9-b1", "tok-mg9-b1", "voice-b1.discord.media", "mg9-b-t1")
+	ctrlB := sessB.Controller()
+	udpB1 := harness.UDPs()[1]
+	udpB1.WaitWrites(t, 3)
+
+	if got := c.DAVEFactory().TrackedCount(); got != 2 {
+		t.Fatalf("TrackedCount with 2 active guilds = %d, want 2", got)
+	}
+
+	// Move guildA to chA2 using real DisGo MoveStrategyRejoin + disconnect echo.
+	moveErr := make(chan error, 1)
+	go func() { moveErr <- c.Sessions().Move(context.Background(), guildA, chA2) }()
+	mg.WaitVoiceStateNil(t, guildA)
+	dispatchBotVoiceDisconnect(c, mg, guildA)
+	mg.WaitVoiceState(t, guildA, chA2)
+	driveVoiceHandshake(c, mg, guildA, chA2, "sess-mg9-a2", "tok-mg9-a2", "voice-a2.discord.media", true)
+	if err := <-moveErr; err != nil {
+		t.Fatalf("Move(guildA -> chA2): %v", err)
+	}
+
+	if sessA.Controller() != ctrlA {
+		t.Fatalf("guildA Controller pointer changed across MoveStrategyRejoin")
+	}
+	if gotStream := sessA.PlaybackSnapshot().ActiveStreamID; gotStream != streamA {
+		t.Fatalf("guildA ActiveStreamID = %d, want continuous %d", gotStream, streamA)
+	}
+	if snapA := sessA.Snapshot(); snapA.State != voice.StatePlaying || snapA.ChannelID != chA2 {
+		t.Fatalf("guildA post-move snapshot = %+v, want StatePlaying in %s", snapA, chA2)
+	}
+
+	udps := harness.UDPs()
+	if len(udps) != 3 {
+		t.Fatalf("expected 3 UDP conns (2 initial + 1 replacement), got %d", len(udps))
+	}
+	udpA2 := udps[2]
+	udpA2.WaitWrites(t, 3)
+
+	// Confirm post-move playback replacement works on the same persistent controller.
+	if err := sessA.Controller().Play(context.Background(), voice.TrackDescriptor{TrackID: "mg9-a-t2"}); err != nil {
+		t.Fatalf("post-move Play(guildA): %v", err)
+	}
+	afterPlayWrites, _ := udpA2.Counts()
+	udpA2.WaitWrites(t, afterPlayWrites+3)
+
+	// GuildB stayed completely undisturbed throughout GuildA's move and track replacement.
+	if sessB.Controller() != ctrlB {
+		t.Fatalf("guildB Controller pointer changed during guildA move")
+	}
+	if gotStreamB := sessB.PlaybackSnapshot().ActiveStreamID; gotStreamB != streamB {
+		t.Fatalf("guildB ActiveStreamID = %d, want continuous %d", gotStreamB, streamB)
+	}
+	if snapB := sessB.Snapshot(); snapB.State != voice.StatePlaying || snapB.ChannelID != chB1 {
+		t.Fatalf("guildB snapshot disturbed: %+v", snapB)
+	}
+	beforeB, _ := udpB1.Counts()
+	udpB1.WaitWrites(t, beforeB+3)
+
+	if got := c.DAVEFactory().TrackedCount(); got != 2 {
+		t.Fatalf("TrackedCount after MoveStrategyRejoin = %d, want 2", got)
+	}
+	stats := c.Sessions().PlaybackStats()
+	if stats[guildA.String()].TracksStarted != 2 || stats[guildB.String()].TracksStarted != 1 {
+		t.Fatalf("unexpected PlaybackStats after MG-9: %+v", stats)
+	}
+	for _, ev := range eventsFor(guildB) {
+		if ev.Track != nil && !strings.HasPrefix(ev.Track.TrackID, "mg9-b-") {
+			t.Fatalf("guildB observer leaked guildA track %q", ev.Track.TrackID)
+		}
+	}
+}
+
+func TestIntegrationMultiGuildMoveFailureAndRecoveryIsolation(t *testing.T) {
+	// MG-10: Prove dial failure during Move, recovery Join+Play, and external disconnect+rejoin
+	// on GuildA leave GuildB's session, controller, transport, and ActiveStreamID isolated.
+	harness := newIntegrationVoiceHarness(0)
+	mgrOpts, _ := newIntegrationMultiGuildManagerOptions(t)
+	c, mg, _ := newIntegrationClient(t, harness, ClientOptions{Manager: mgrOpts})
+	defer func() {
+		if err := c.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if got := c.DAVEFactory().TrackedCount(); got != 0 {
+			t.Fatalf("TrackedCount after Shutdown = %d, want 0", got)
+		}
+		harness.AssertZeroWritesAfterClose(t)
+	}()
+	dispatchReady(t, c, mg)
+
+	const (
+		guildA = snowflake.ID(9701)
+		chA1   = snowflake.ID(9711)
+		chA2   = snowflake.ID(9712)
+		chA3   = snowflake.ID(9713)
+		chA4   = snowflake.ID(9714)
+		guildB = snowflake.ID(9801)
+		chB1   = snowflake.ID(9811)
+	)
+
+	sessA, _ := joinAndPlayIntegrationGuild(t, c, mg, guildA, chA1, "sess-mg10-a1", "tok-mg10-a1", "voice-10a1.discord.media", "mg10-a-t1")
+	ctrlA := sessA.Controller()
+	harness.UDPs()[0].WaitWrites(t, 3)
+
+	sessB, streamB := joinAndPlayIntegrationGuild(t, c, mg, guildB, chB1, "sess-mg10-b1", "tok-mg10-b1", "voice-10b1.discord.media", "mg10-b-t1")
+	ctrlB := sessB.Controller()
+	udpB := harness.UDPs()[1]
+	udpB.WaitWrites(t, 3)
+
+	// Step 1: Inject dial failure on GuildA's replacement gateway during Move(guildA -> chA2).
+	errDial := errors.New("voice gateway dial failed")
+	openFailed := make(chan struct{})
+	harness.mu.Lock()
+	harness.onCreateGW = func(g *fakeVoiceGateway) {
+		g.openErr = errDial
+		g.openFailedCh = openFailed
+	}
+	harness.mu.Unlock()
+
+	moveCtx, moveCancel := context.WithCancel(context.Background())
+	defer moveCancel()
+	moveErr := make(chan error, 1)
+	go func() { moveErr <- c.Sessions().Move(moveCtx, guildA, chA2) }()
+	mg.WaitVoiceStateNil(t, guildA)
+	dispatchBotVoiceDisconnect(c, mg, guildA)
+	mg.WaitVoiceState(t, guildA, chA2)
+	driveVoiceHandshake(c, mg, guildA, chA2, "sess-mg10-a2", "tok-mg10-a2", "voice-10a2.discord.media", true)
+	waitChan(t, openFailed, "guildA replacement gateway Open failure")
+	moveCancel()
+
+	if err := <-moveErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Move(guildA) after dial failure + cancel = %v, want context.Canceled", err)
+	}
+	harness.mu.Lock()
+	harness.onCreateGW = nil
+	harness.mu.Unlock()
+
+	if snapA := sessA.Snapshot(); snapA.State != voice.StateDisconnected || !errors.Is(snapA.LastErr, context.Canceled) {
+		t.Fatalf("guildA post-dial-fail snapshot = %+v, want StateDisconnected with context.Canceled", snapA)
+	}
+	if c.VoiceManager().GetConn(guildA) != nil {
+		t.Fatalf("expected nil VoiceManager conn for guildA after failed Move")
+	}
+	if got := c.DAVEFactory().TrackedCount(); got != 1 {
+		t.Fatalf("TrackedCount after guildA failed Move = %d, want 1 (guildB only)", got)
+	}
+
+	// GuildB remains completely unaffected.
+	if sessB.Controller() != ctrlB || sessB.PlaybackSnapshot().ActiveStreamID != streamB || sessB.Snapshot().State != voice.StatePlaying {
+		t.Fatalf("guildB disturbed by guildA failed Move")
+	}
+	beforeB, _ := udpB.Counts()
+	udpB.WaitWrites(t, beforeB+3)
+
+	// Step 2: Recover GuildA into chA3 and start fresh playback.
+	join3Err := make(chan error, 1)
+	go func() { join3Err <- c.Join(context.Background(), guildA, chA3) }()
+	mg.WaitVoiceState(t, guildA, chA3)
+	driveVoiceHandshake(c, mg, guildA, chA3, "sess-mg10-a3", "tok-mg10-a3", "voice-10a3.discord.media", true)
+	if err := <-join3Err; err != nil {
+		t.Fatalf("recovery Join(guildA -> chA3): %v", err)
+	}
+	if sessA.Controller() != ctrlA {
+		t.Fatalf("guildA Controller pointer changed on recovery Join")
+	}
+	if err := sessA.Controller().Play(context.Background(), voice.TrackDescriptor{TrackID: "mg10-a-t3"}); err != nil {
+		t.Fatalf("recovery Play(guildA): %v", err)
+	}
+	udpsAfterRecover := harness.UDPs()
+	udpsAfterRecover[len(udpsAfterRecover)-1].WaitWrites(t, 3)
+	if got := c.DAVEFactory().TrackedCount(); got != 2 {
+		t.Fatalf("TrackedCount after guildA recovery = %d, want 2", got)
+	}
+
+	// Step 3: External disconnect on GuildA followed by rejoin into chA4 while GuildB plays undisturbed.
+	dispatchBotVoiceDisconnect(c, mg, guildA)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sessA.State() != voice.StateDisconnected {
+		timer := time.NewTimer(2 * time.Millisecond)
+		<-timer.C
+	}
+	if snapA := sessA.Snapshot(); snapA.State != voice.StateDisconnected || !errors.Is(snapA.LastErr, voice.ErrExternalDisconnect) {
+		t.Fatalf("guildA snapshot after external disconnect = %+v, want StateDisconnected with ErrExternalDisconnect", snapA)
+	}
+	if got := c.DAVEFactory().TrackedCount(); got != 1 {
+		t.Fatalf("TrackedCount after guildA external disconnect = %d, want 1", got)
+	}
+
+	// GuildB still untouched.
+	if sessB.Controller() != ctrlB || sessB.PlaybackSnapshot().ActiveStreamID != streamB || sessB.Snapshot().State != voice.StatePlaying {
+		t.Fatalf("guildB disturbed by guildA external disconnect")
+	}
+	beforeB2, _ := udpB.Counts()
+	udpB.WaitWrites(t, beforeB2+3)
+
+	join4Err := make(chan error, 1)
+	go func() { join4Err <- c.Join(context.Background(), guildA, chA4) }()
+	mg.WaitVoiceState(t, guildA, chA4)
+	driveVoiceHandshake(c, mg, guildA, chA4, "sess-mg10-a4", "tok-mg10-a4", "voice-10a4.discord.media", true)
+	if err := <-join4Err; err != nil {
+		t.Fatalf("rejoin Join(guildA -> chA4): %v", err)
+	}
+	if err := sessA.Controller().Play(context.Background(), voice.TrackDescriptor{TrackID: "mg10-a-t4"}); err != nil {
+		t.Fatalf("rejoin Play(guildA): %v", err)
+	}
+	udpsFinal := harness.UDPs()
+	udpsFinal[len(udpsFinal)-1].WaitWrites(t, 3)
+
+	if snapA := sessA.Snapshot(); snapA.State != voice.StatePlaying || snapA.ChannelID != chA4 {
+		t.Fatalf("guildA final snapshot = %+v, want StatePlaying in %s", snapA, chA4)
+	}
+	if sessB.Controller() != ctrlB || sessB.PlaybackSnapshot().ActiveStreamID != streamB {
+		t.Fatalf("guildB resources replaced during guildA rejoin")
+	}
+	if got := c.DAVEFactory().TrackedCount(); got != 2 {
+		t.Fatalf("TrackedCount final = %d, want 2", got)
+	}
+	stats := c.Sessions().PlaybackStats()
+	if len(stats) != 2 || stats[guildA.String()] != sessA.PlaybackSnapshot().Metrics || stats[guildB.String()] != sessB.PlaybackSnapshot().Metrics {
+		t.Fatalf("unexpected multi-guild PlaybackStats: %+v", stats)
+	}
+	if stats[guildA.String()].TracksStarted != 3 || stats[guildB.String()].TracksStarted != 1 {
+		t.Fatalf("unexpected TracksStarted counts: guildA=%d guildB=%d", stats[guildA.String()].TracksStarted, stats[guildB.String()].TracksStarted)
+	}
 }

@@ -19,6 +19,7 @@ type SenderStatsSnapshot struct {
 	FramesSent        uint64
 	SilenceFramesSent uint64
 	DAVEHeldTicks     uint64
+	UnderrunTicks     uint64
 	DroppedFrames     uint64
 	ResyncCount       uint64
 	EncodeErrors      uint64
@@ -36,6 +37,7 @@ type SenderMetrics struct {
 	framesSent        uint64
 	silenceFramesSent uint64
 	daveHeldTicks     uint64
+	underrunTicks     uint64
 	droppedFrames     uint64
 	resyncCount       uint64
 	encodeErrors      uint64
@@ -84,6 +86,13 @@ func (m *SenderMetrics) RecordDAVEHeld() {
 	m.mu.Unlock()
 }
 
+// RecordUnderrun increments the counter for pacing ticks where no active track frame was ready.
+func (m *SenderMetrics) RecordUnderrun() {
+	m.mu.Lock()
+	m.underrunTicks++
+	m.mu.Unlock()
+}
+
 // RecordDroppedFrame increments the dropped frame counter.
 func (m *SenderMetrics) RecordDroppedFrame() {
 	m.mu.Lock()
@@ -119,6 +128,7 @@ func (m *SenderMetrics) Snapshot() SenderStatsSnapshot {
 		FramesSent:        m.framesSent,
 		SilenceFramesSent: m.silenceFramesSent,
 		DAVEHeldTicks:     m.daveHeldTicks,
+		UnderrunTicks:     m.underrunTicks,
 		DroppedFrames:     m.droppedFrames,
 		ResyncCount:       m.resyncCount,
 		EncodeErrors:      m.encodeErrors,
@@ -145,6 +155,7 @@ func (m *SenderMetrics) Reset() {
 	m.framesSent = 0
 	m.silenceFramesSent = 0
 	m.daveHeldTicks = 0
+	m.underrunTicks = 0
 	m.droppedFrames = 0
 	m.resyncCount = 0
 	m.encodeErrors = 0

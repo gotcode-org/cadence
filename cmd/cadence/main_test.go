@@ -20,13 +20,76 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/dave"
+	"gotcode.org/gotcode/cadence/internal/discord"
+	"gotcode.org/gotcode/cadence/internal/voice"
 )
+
+type stubGateway struct {
+	mu      sync.Mutex
+	status  gateway.Status
+	openFn  func(context.Context) error
+	closeFn func(context.Context)
+}
+
+func (g *stubGateway) ShardID() int                                 { return 0 }
+func (g *stubGateway) ShardCount() int                              { return 1 }
+func (g *stubGateway) SessionID() *string                           { return nil }
+func (g *stubGateway) LastSequenceReceived() *int                   { return nil }
+func (g *stubGateway) ResumeURL() *string                           { return nil }
+func (g *stubGateway) Intents() gateway.Intents                     { return discord.RequiredIntents }
+func (g *stubGateway) Presence() *gateway.MessageDataPresenceUpdate { return nil }
+func (g *stubGateway) Latency() time.Duration                       { return 15 * time.Millisecond }
+func (g *stubGateway) Send(_ context.Context, _ gateway.Opcode, _ gateway.MessageData) error {
+	return nil
+}
+
+func (g *stubGateway) Status() gateway.Status {
+	g.mu.Lock()
+	s := g.status
+	g.mu.Unlock()
+	return s
+}
+
+func (g *stubGateway) Open(ctx context.Context) error {
+	g.mu.Lock()
+	fn := g.openFn
+	g.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	g.mu.Lock()
+	g.status = gateway.StatusReady
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *stubGateway) Close(ctx context.Context) {
+	g.mu.Lock()
+	g.status = gateway.StatusDisconnected
+	fn := g.closeFn
+	g.mu.Unlock()
+	if fn != nil {
+		fn(ctx)
+	}
+}
+
+func (g *stubGateway) CloseWithCode(ctx context.Context, _ int, _ string) {
+	g.Close(ctx)
+}
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -86,21 +149,73 @@ func TestRunLifecycleHealthMetricsAndBoundedShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	secret := "cadence-integration-synthetic-secret"
+	secret := "MTIzNDU2Nzg5MDEyMzQ1Njc4.cadence.synthetic"
 	env := map[string]string{
-		"CADENCE_DISCORD_TOKEN":    secret,
-		"CADENCE_OBS_LISTEN_ADDR":  "127.0.0.1:0",
-		"CADENCE_SHUTDOWN_TIMEOUT": "2s",
+		"CADENCE_DISCORD_TOKEN":                 secret,
+		"CADENCE_OBS_LISTEN_ADDR":               "127.0.0.1:0",
+		"CADENCE_SHUTDOWN_TIMEOUT":              "2s",
+		"CADENCE_VOICE_CLOSE_TIMEOUT":           "4s",
+		"CADENCE_VOICE_DETACH_TIMEOUT":          "350ms",
+		"CADENCE_VOICE_MOVE_DISCONNECT_TIMEOUT": "5s",
+		"CADENCE_VOICE_DAVE_READY_TIMEOUT":      "12s",
+		"CADENCE_VOICE_DAVE_RECOVERY_TIMEOUT":   "7s",
 	}
 
 	var stderr syncBuffer
 	readyCh := make(chan string, 1)
 	codeCh := make(chan int, 1)
 
+	var (
+		capturedDAVEOpts    dave.FactoryOptions
+		capturedClientOpts  discord.ClientOptions
+		gwClosed            atomic.Bool
+		voiceClosedBeforeGW atomic.Bool
+	)
+	daveBuilder := func(opts dave.FactoryOptions) (*dave.Factory, error) {
+		capturedDAVEOpts = opts
+		return dave.NewFactory(opts)
+	}
+
+	stub := &stubGateway{
+		status: gateway.StatusUnconnected,
+		closeFn: func(_ context.Context) {
+			gwClosed.Store(true)
+		},
+	}
+	var clientRef *discord.Client
+	factory := func(opts discord.ClientOptions) (*discord.Client, error) {
+		capturedClientOpts = opts
+		opts.Gateway = stub
+		opts.VoiceConnFactory = func(snowflake.ID) (voice.VoiceConn, error) {
+			return &fakeCmdVoiceConn{
+				onClose: func() {
+					voiceClosedBeforeGW.Store(!gwClosed.Load())
+				},
+			}, nil
+		}
+		c, err := discord.NewClient(opts)
+		if err != nil {
+			return nil, err
+		}
+		clientRef = c
+		stub.openFn = func(_ context.Context) error {
+			stub.mu.Lock()
+			stub.status = gateway.StatusReady
+			stub.mu.Unlock()
+			go func() {
+				c.Raw().EventManager.HandleGatewayEvent(stub, gateway.EventTypeReady, 1, gateway.EventReady{
+					User: disgodiscord.OAuth2User{ID: snowflake.ID(555)},
+				})
+			}()
+			return nil
+		}
+		return c, nil
+	}
+
 	go func() {
-		codeCh <- run(ctx, nil, func(k string) string { return env[k] }, &stderr, func(addr string) {
+		codeCh <- runWithFactories(ctx, nil, func(k string) string { return env[k] }, &stderr, func(addr string) {
 			readyCh <- addr
-		})
+		}, daveBuilder, factory)
 	}()
 
 	var addr string
@@ -133,6 +248,48 @@ func TestRunLifecycleHealthMetricsAndBoundedShutdown(t *testing.T) {
 		}
 	}
 
+	if capturedDAVEOpts.Provider != dave.ProviderDAVEGo ||
+		capturedDAVEOpts.CloseTimeout != 4*time.Second ||
+		capturedDAVEOpts.ReadyTimeout != 12*time.Second ||
+		capturedDAVEOpts.RecoveryTimeout != 7*time.Second {
+		t.Fatalf("unexpected DAVE FactoryOptions propagated: %+v", capturedDAVEOpts)
+	}
+	if capturedClientOpts.Voice.Session.CloseTimeout != 4*time.Second ||
+		capturedClientOpts.Voice.Session.MoveDisconnectTimeout != 5*time.Second ||
+		capturedClientOpts.Voice.Session.DetachTimeout != 350*time.Millisecond {
+		t.Fatalf("unexpected Voice SessionOptions propagated: %+v", capturedClientOpts.Voice.Session)
+	}
+
+	// Join an active voice session and verify voice metrics + gateway disconnect readiness.
+	if err := clientRef.Join(context.Background(), 7001, 8001); err != nil {
+		t.Fatalf("Join() error: %v", err)
+	}
+	resp, err := client.Get("http://" + addr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics (voice): %v", err)
+	}
+	vBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(vBody), "cadence_voice_sessions_active 1") {
+		t.Fatalf("expected cadence_voice_sessions_active 1, got:\n%s", string(vBody))
+	}
+
+	// Gateway disconnect makes /readyz return 503 while /healthz stays 200.
+	stub.mu.Lock()
+	stub.status = gateway.StatusDisconnected
+	stub.mu.Unlock()
+	resp, err = client.Get("http://" + addr + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz (disconnected): %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz while disconnected = %d, want 503", resp.StatusCode)
+	}
+	stub.mu.Lock()
+	stub.status = gateway.StatusReady
+	stub.mu.Unlock()
+
 	cancel()
 	select {
 	case code := <-codeCh:
@@ -143,6 +300,13 @@ func TestRunLifecycleHealthMetricsAndBoundedShutdown(t *testing.T) {
 		t.Fatalf("timed out waiting for clean shutdown; logs:\n%s", stderr.String())
 	}
 
+	if !voiceClosedBeforeGW.Load() {
+		t.Fatal("expected active voice session to be closed before gateway Close")
+	}
+	if clientRef.DAVEFactory().TrackedCount() != 0 {
+		t.Fatalf("DAVE TrackedCount() = %d, want 0", clientRef.DAVEFactory().TrackedCount())
+	}
+
 	logs := stderr.String()
 	if strings.Contains(logs, secret) {
 		t.Fatalf("startup/shutdown logs leaked secret:\n%s", logs)
@@ -150,4 +314,261 @@ func TestRunLifecycleHealthMetricsAndBoundedShutdown(t *testing.T) {
 	if !strings.Contains(logs, "cadence started") || !strings.Contains(logs, "cadence stopped") {
 		t.Fatalf("expected startup and stop log messages, got:\n%s", logs)
 	}
+	if clientRef == nil {
+		t.Fatal("expected discord client to be constructed")
+	}
+	if ready, reason := clientRef.ReadyStatus(); ready || reason != "shutting down" {
+		t.Fatalf("ReadyStatus() after run exit = (%v, %q), want (false, shutting down)", ready, reason)
+	}
+}
+
+// ======================================================================================
+// TestRunStartupTimeoutCleansUpAndRedactsSecret
+// ======================================================================================
+// TestRunStartupTimeoutCleansUpAndRedactsSecret verifies that when Discord gateway
+// readiness times out within ConnectTimeout, run exits 1, shuts down cleanly, and
+// never leaks the configured bot token.
+func TestRunStartupTimeoutCleansUpAndRedactsSecret(t *testing.T) {
+	secret := "MTIzNDU2Nzg5MDEyMzQ1Njc4.timeout.secret"
+	env := map[string]string{
+		"CADENCE_DISCORD_TOKEN":           secret,
+		"CADENCE_DISCORD_CONNECT_TIMEOUT": "30ms",
+		"CADENCE_OBS_LISTEN_ADDR":         "127.0.0.1:0",
+		"CADENCE_SHUTDOWN_TIMEOUT":        "1s",
+	}
+
+	var stderr syncBuffer
+	closeCalled := make(chan struct{}, 1)
+	stub := &stubGateway{
+		status: gateway.StatusUnconnected,
+		closeFn: func(_ context.Context) {
+			select {
+			case closeCalled <- struct{}{}:
+			default:
+			}
+		},
+	}
+	factory := func(opts discord.ClientOptions) (*discord.Client, error) {
+		opts.Gateway = stub
+		return discord.NewClient(opts)
+	}
+
+	code := runWithFactories(context.Background(), nil, func(k string) string { return env[k] }, &stderr, nil, nil, factory)
+	if code != 1 {
+		t.Fatalf("run() exit code = %d, want 1 on connect timeout", code)
+	}
+	select {
+	case <-closeCalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected gateway Close to be called during startup-failure cleanup")
+	}
+	if strings.Contains(stderr.String(), secret) {
+		t.Fatalf("startup failure logs leaked secret:\n%s", stderr.String())
+	}
+}
+
+type fakeCmdVoiceConn struct {
+	onClose func()
+}
+
+func (c *fakeCmdVoiceConn) Open(context.Context, snowflake.ID, bool, bool) error { return nil }
+func (c *fakeCmdVoiceConn) ChannelID() *snowflake.ID                             { return nil }
+func (c *fakeCmdVoiceConn) Close(context.Context) error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return nil
+}
+
+// ======================================================================================
+// TestRunStartupFailuresAndShutdownTimeoutPropagation
+// ======================================================================================
+// TestRunStartupFailuresAndShutdownTimeoutPropagation verifies clean unwinding on
+// DAVE/client/Open startup failures and nonzero exit when Shutdown times out.
+func TestRunStartupFailuresAndShutdownTimeoutPropagation(t *testing.T) {
+	baseEnv := func() map[string]string {
+		return map[string]string{
+			"CADENCE_DISCORD_TOKEN":    "MTIzNDU2Nzg5MDEyMzQ1Njc4.cadence.synthetic",
+			"CADENCE_OBS_LISTEN_ADDR":  "127.0.0.1:0",
+			"CADENCE_SHUTDOWN_TIMEOUT": "40ms",
+		}
+	}
+
+	t.Run("DAVEFactoryInitFailure", func(t *testing.T) {
+		env := baseEnv()
+		var stderr syncBuffer
+		code := runWithFactories(
+			context.Background(),
+			nil,
+			func(k string) string { return env[k] },
+			&stderr,
+			nil,
+			func(dave.FactoryOptions) (*dave.Factory, error) {
+				return nil, errors.New("dave init failed")
+			},
+			nil,
+		)
+		if code != 1 {
+			t.Fatalf("run() = %d, want 1 on DAVE init failure", code)
+		}
+	})
+
+	t.Run("DiscordClientInitFailure", func(t *testing.T) {
+		env := baseEnv()
+		var stderr syncBuffer
+		code := runWithFactories(
+			context.Background(),
+			nil,
+			func(k string) string { return env[k] },
+			&stderr,
+			nil,
+			nil,
+			func(discord.ClientOptions) (*discord.Client, error) {
+				return nil, errors.New("client init failed")
+			},
+		)
+		if code != 1 {
+			t.Fatalf("run() = %d, want 1 on client init failure", code)
+		}
+	})
+
+	t.Run("GatewayOpenFailure", func(t *testing.T) {
+		env := baseEnv()
+		var stderr syncBuffer
+		stub := &stubGateway{
+			status: gateway.StatusUnconnected,
+			openFn: func(context.Context) error { return errors.New("open failed") },
+		}
+		code := runWithFactories(
+			context.Background(),
+			nil,
+			func(k string) string { return env[k] },
+			&stderr,
+			nil,
+			nil,
+			func(opts discord.ClientOptions) (*discord.Client, error) {
+				opts.Gateway = stub
+				return discord.NewClient(opts)
+			},
+		)
+		if code != 1 {
+			t.Fatalf("run() = %d, want 1 on Open failure", code)
+		}
+	})
+
+	t.Run("ShutdownTimeoutReturnsNonzero", func(t *testing.T) {
+		env := baseEnv()
+		var stderr syncBuffer
+		releaseClose := make(chan struct{})
+		defer close(releaseClose)
+
+		stub := &stubGateway{
+			status: gateway.StatusUnconnected,
+			closeFn: func(context.Context) {
+				<-releaseClose
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		readyCh := make(chan string, 1)
+		codeCh := make(chan int, 1)
+		go func() {
+			codeCh <- runWithFactories(
+				ctx,
+				nil,
+				func(k string) string { return env[k] },
+				&stderr,
+				func(addr string) { readyCh <- addr },
+				nil,
+				func(opts discord.ClientOptions) (*discord.Client, error) {
+					opts.Gateway = stub
+					c, err := discord.NewClient(opts)
+					if err != nil {
+						return nil, err
+					}
+					stub.openFn = func(context.Context) error {
+						stub.mu.Lock()
+						stub.status = gateway.StatusReady
+						stub.mu.Unlock()
+						go func() {
+							c.Raw().EventManager.HandleGatewayEvent(stub, gateway.EventTypeReady, 1, gateway.EventReady{
+								User: disgodiscord.OAuth2User{ID: snowflake.ID(555)},
+							})
+						}()
+						return nil
+					}
+					return c, nil
+				},
+			)
+		}()
+
+		<-readyCh
+		cancel()
+
+		select {
+		case code := <-codeCh:
+			if code != 1 {
+				t.Fatalf("run() exit code = %d, want 1 on shutdown timeout", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for bounded shutdown failure")
+		}
+	})
+
+	t.Run("WiresMediaConfigToDiscordClient", func(t *testing.T) {
+		mediaDir := t.TempDir()
+		env := baseEnv()
+		env["CADENCE_MEDIA_ROOT_DIR"] = mediaDir
+		env["CADENCE_MEDIA_FFMPEG_PATH"] = "/usr/local/bin/ffmpeg"
+
+		var gotRoot, gotFFmpeg string
+		var stderr syncBuffer
+		stub := &stubGateway{status: gateway.StatusUnconnected}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		readyCh := make(chan string, 1)
+		codeCh := make(chan int, 1)
+		go func() {
+			codeCh <- runWithFactories(
+				ctx,
+				nil,
+				func(k string) string { return env[k] },
+				&stderr,
+				func(addr string) { readyCh <- addr },
+				nil,
+				func(opts discord.ClientOptions) (*discord.Client, error) {
+					gotRoot = opts.MediaRootDir
+					gotFFmpeg = opts.FFmpegPath
+					opts.Gateway = stub
+					c, err := discord.NewClient(opts)
+					if err != nil {
+						return nil, err
+					}
+					stub.openFn = func(context.Context) error {
+						stub.mu.Lock()
+						stub.status = gateway.StatusReady
+						stub.mu.Unlock()
+						go func() {
+							c.Raw().EventManager.HandleGatewayEvent(stub, gateway.EventTypeReady, 1, gateway.EventReady{
+								User: disgodiscord.OAuth2User{ID: snowflake.ID(555)},
+							})
+						}()
+						return nil
+					}
+					return c, nil
+				},
+			)
+		}()
+
+		<-readyCh
+		cancel()
+		if code := <-codeCh; code != 0 {
+			t.Fatalf("run() exit code = %d, want 0", code)
+		}
+		if gotRoot != mediaDir || gotFFmpeg != "/usr/local/bin/ffmpeg" {
+			t.Fatalf("wired media opts = (%q, %q), want (%q, /usr/local/bin/ffmpeg)", gotRoot, gotFFmpeg, mediaDir)
+		}
+	})
 }

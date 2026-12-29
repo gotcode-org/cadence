@@ -1,0 +1,423 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package discord
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
+	"gotcode.org/gotcode/cadence/internal/config"
+	"gotcode.org/gotcode/cadence/internal/observe"
+	"gotcode.org/gotcode/cadence/internal/voice"
+)
+
+type stubGateway struct {
+	mu      sync.Mutex
+	status  gateway.Status
+	latency time.Duration
+	intents gateway.Intents
+	openFn  func(context.Context) error
+	closeFn func(context.Context)
+}
+
+func newStubGateway() *stubGateway {
+	return &stubGateway{
+		status:  gateway.StatusUnconnected,
+		intents: RequiredIntents,
+	}
+}
+
+func (g *stubGateway) ShardID() int               { return 0 }
+func (g *stubGateway) ShardCount() int            { return 1 }
+func (g *stubGateway) SessionID() *string         { return nil }
+func (g *stubGateway) LastSequenceReceived() *int { return nil }
+func (g *stubGateway) ResumeURL() *string         { return nil }
+func (g *stubGateway) Intents() gateway.Intents   { return g.intents }
+func (g *stubGateway) Presence() *gateway.MessageDataPresenceUpdate {
+	return nil
+}
+
+func (g *stubGateway) SetStatus(s gateway.Status) {
+	g.mu.Lock()
+	g.status = s
+	g.mu.Unlock()
+}
+
+func (g *stubGateway) Status() gateway.Status {
+	g.mu.Lock()
+	s := g.status
+	g.mu.Unlock()
+	return s
+}
+
+func (g *stubGateway) SetLatency(d time.Duration) {
+	g.mu.Lock()
+	g.latency = d
+	g.mu.Unlock()
+}
+
+func (g *stubGateway) Latency() time.Duration {
+	g.mu.Lock()
+	d := g.latency
+	g.mu.Unlock()
+	return d
+}
+
+func (g *stubGateway) Open(ctx context.Context) error {
+	g.mu.Lock()
+	fn := g.openFn
+	g.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	g.SetStatus(gateway.StatusReady)
+	return nil
+}
+
+func (g *stubGateway) Close(ctx context.Context) {
+	g.SetStatus(gateway.StatusDisconnected)
+	g.mu.Lock()
+	fn := g.closeFn
+	g.mu.Unlock()
+	if fn != nil {
+		fn(ctx)
+	}
+}
+
+func (g *stubGateway) CloseWithCode(ctx context.Context, _ int, _ string) {
+	g.Close(ctx)
+}
+
+func (g *stubGateway) Send(_ context.Context, _ gateway.Opcode, _ gateway.MessageData) error {
+	return nil
+}
+
+// ======================================================================================
+// TestNewClientValidationAndLogging
+// ======================================================================================
+// TestNewClientValidationAndLogging verifies empty token rejection, minimal
+// intents, Info-clamped DisGo logging, and token redaction.
+func TestNewClientValidationAndLogging(t *testing.T) {
+	if _, err := NewClient(ClientOptions{}); !errors.Is(err, ErrEmptyToken) {
+		t.Fatalf("NewClient(empty) = %v, want ErrEmptyToken", err)
+	}
+
+	var buf bytes.Buffer
+	secret := "MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.secret"
+	baseLogger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	stub := newStubGateway()
+	c, err := NewClient(ClientOptions{
+		Token:   config.Secret(secret),
+		Logger:  baseLogger,
+		Gateway: stub,
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error: %v", err)
+	}
+	defer func() { _ = c.Shutdown(context.Background()) }()
+
+	if c.Intents() != RequiredIntents || c.Intents() != (gateway.IntentGuilds|gateway.IntentGuildVoiceStates) {
+		t.Fatalf("Intents() = %v, want IntentGuilds|IntentGuildVoiceStates", c.Intents())
+	}
+
+	c.Raw().Logger.Debug("disgo debug secret payload", slog.String("token", secret))
+	c.Raw().Logger.Info("disgo info message", slog.String("token", secret))
+
+	out := buf.String()
+	if strings.Contains(out, "disgo debug secret payload") {
+		t.Fatalf("DisGo debug log was not clamped at Info: %s", out)
+	}
+	if !strings.Contains(out, "disgo info message") {
+		t.Fatalf("DisGo info log missing: %s", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("token leaked in DisGo logger output: %s", out)
+	}
+}
+
+// ======================================================================================
+// TestOpenWaitReadyAndReconnectTransitions
+// ======================================================================================
+// TestOpenWaitReadyAndReconnectTransitions verifies Open, WaitReady, BotUserID,
+// and Ready -> Disconnected/Resuming -> Ready readiness transitions.
+func TestOpenWaitReadyAndReconnectTransitions(t *testing.T) {
+	stub := newStubGateway()
+	stub.SetLatency(25 * time.Millisecond)
+
+	metrics := observe.NewMetrics("6.0.1b-test")
+	var c *Client
+	stub.openFn = func(_ context.Context) error {
+		stub.SetStatus(gateway.StatusReady)
+		return nil
+	}
+
+	var err error
+	c, err = NewClient(ClientOptions{
+		Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+		Metrics: metrics,
+		Gateway: stub,
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error: %v", err)
+	}
+	defer func() { _ = c.Shutdown(context.Background()) }()
+
+	if ready, reason := c.ReadyStatus(); ready || reason != "connecting to discord" {
+		t.Fatalf("initial ReadyStatus() = (%v, %q), want (false, connecting to discord)", ready, reason)
+	}
+
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	// Simulate Ready listener arriving asynchronously after OpenGateway returns.
+	botID := snowflake.ID(987654321)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		c.onReady(&events.Ready{
+			EventReady: gateway.EventReady{
+				User: disgodiscord.OAuth2User{ID: botID},
+			},
+		})
+	}()
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.WaitReady(waitCtx); err != nil {
+		t.Fatalf("WaitReady() error: %v", err)
+	}
+	if got := c.BotUserID(); got != botID {
+		t.Fatalf("BotUserID() = %d, want %d", got, botID)
+	}
+	if ready, reason := c.ReadyStatus(); !ready || reason != "ready" {
+		t.Fatalf("ReadyStatus() after Ready = (%v, %q), want (true, ready)", ready, reason)
+	}
+	if c.Latency() != 25*time.Millisecond {
+		t.Fatalf("Latency() = %s, want 25ms", c.Latency())
+	}
+
+	// Simulate transient disconnect and resume cycle.
+	stub.SetStatus(gateway.StatusDisconnected)
+	if ready, reason := c.ReadyStatus(); ready || reason != "gateway reconnecting" {
+		t.Fatalf("ReadyStatus() during disconnect = (%v, %q), want (false, gateway reconnecting)", ready, reason)
+	}
+	stub.SetStatus(gateway.StatusResuming)
+	if ready, reason := c.ReadyStatus(); ready || reason != "gateway reconnecting" {
+		t.Fatalf("ReadyStatus() during resume = (%v, %q), want (false, gateway reconnecting)", ready, reason)
+	}
+	stub.SetStatus(gateway.StatusReady)
+	c.onResumed(&events.Resumed{})
+	if ready, reason := c.ReadyStatus(); !ready || reason != "ready" {
+		t.Fatalf("ReadyStatus() after Resumed = (%v, %q), want (true, ready)", ready, reason)
+	}
+}
+
+// ======================================================================================
+// TestStartupTimeoutAndFatalClose
+// ======================================================================================
+// TestStartupTimeoutAndFatalClose verifies WaitReady timeout and fatal gateway
+// closure unblocking WaitReady and marking readiness false.
+func TestStartupTimeoutAndFatalClose(t *testing.T) {
+	t.Run("WaitReadyTimeout", func(t *testing.T) {
+		stub := newStubGateway()
+		c, err := NewClient(ClientOptions{
+			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway: stub,
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		defer func() { _ = c.Shutdown(context.Background()) }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := c.WaitReady(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("WaitReady() = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("FatalGatewayClose", func(t *testing.T) {
+		stub := newStubGateway()
+		c, err := NewClient(ClientOptions{
+			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway: stub,
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		defer func() { _ = c.Shutdown(context.Background()) }()
+
+		fatalErr := errors.New("4004 authentication failed")
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			c.onGatewayClosed(stub, fatalErr)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := c.WaitReady(ctx); !errors.Is(err, ErrGatewayClosed) {
+			t.Fatalf("WaitReady() = %v, want ErrGatewayClosed", err)
+		}
+		if ready, reason := c.ReadyStatus(); ready || reason != "gateway closed" {
+			t.Fatalf("ReadyStatus() after fatal close = (%v, %q), want (false, gateway closed)", ready, reason)
+		}
+	})
+}
+
+// ======================================================================================
+// TestShutdownCancelsInFlightOpenAndIsIdempotent
+// ======================================================================================
+// TestShutdownCancelsInFlightOpenAndIsIdempotent verifies that Shutdown cancels an
+// in-flight Open, respects bounded timeouts when Close stalls, and is idempotent
+// across concurrent callers.
+func TestShutdownCancelsInFlightOpenAndIsIdempotent(t *testing.T) {
+	t.Run("CancelsInFlightOpenAndConcurrentShutdown", func(t *testing.T) {
+		stub := newStubGateway()
+		openStarted := make(chan struct{})
+		stub.openFn = func(ctx context.Context) error {
+			close(openStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		c, err := NewClient(ClientOptions{
+			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway: stub,
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+
+		openErrCh := make(chan error, 1)
+		go func() {
+			openErrCh <- c.Open(context.Background())
+		}()
+		<-openStarted
+
+		var wg sync.WaitGroup
+		errs := make([]error, 4)
+		for i := range errs {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				errs[idx] = c.Shutdown(ctx)
+			}(i)
+		}
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("Shutdown[%d] error: %v", i, err)
+			}
+		}
+		if err := <-openErrCh; !errors.Is(err, ErrClientClosed) {
+			t.Fatalf("Open() after Shutdown = %v, want ErrClientClosed", err)
+		}
+		if ready, reason := c.ReadyStatus(); ready || reason != "shutting down" {
+			t.Fatalf("ReadyStatus() after Shutdown = (%v, %q), want (false, shutting down)", ready, reason)
+		}
+		if err := c.Open(context.Background()); !errors.Is(err, ErrClientClosed) {
+			t.Fatalf("post-Shutdown Open() = %v, want ErrClientClosed", err)
+		}
+	})
+
+	t.Run("BoundedShutdownOnStalledClose", func(t *testing.T) {
+		stub := newStubGateway()
+		releaseClose := make(chan struct{})
+		stub.closeFn = func(_ context.Context) {
+			<-releaseClose
+		}
+
+		c, err := NewClient(ClientOptions{
+			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway: stub,
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		defer close(releaseClose)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		if err := c.Shutdown(ctx); !errors.Is(err, ErrShutdownTimeout) {
+			t.Fatalf("Shutdown(stalled) = %v, want ErrShutdownTimeout", err)
+		}
+	})
+}
+
+// ======================================================================================
+// TestClientCommandIntentsAndSourceHelpers
+// ======================================================================================
+// TestClientCommandIntentsAndSourceHelpers verifies conditional command intents and
+// Client.SetSource / ClearSource error handling when no session exists or after Shutdown.
+func TestClientCommandIntentsAndSourceHelpers(t *testing.T) {
+	c, err := NewClient(ClientOptions{
+		Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+		Gateway:      newStubGateway(),
+		MediaRootDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error: %v", err)
+	}
+	if c.Intents() != CommandIntents {
+		t.Fatalf("Intents() = %v, want CommandIntents (%v)", c.Intents(), CommandIntents)
+	}
+
+	tone, err := audio.NewToneSource(audio.ToneOptions{MaxFrames: 1})
+	if err != nil {
+		t.Fatalf("NewToneSource() error: %v", err)
+	}
+	enc, err := audio.NewPCMEncoderSource(tone, audio.PCMEncoderOptions{})
+	if err != nil {
+		_ = tone.Close()
+		t.Fatalf("NewPCMEncoderSource() error: %v", err)
+	}
+	defer func() { _ = enc.Close() }()
+
+	if err := c.SetSource(context.Background(), 42, enc); !errors.Is(err, voice.ErrSessionNotFound) {
+		t.Fatalf("SetSource(missing) = %v, want ErrSessionNotFound", err)
+	}
+	if err := c.ClearSource(context.Background(), 42); !errors.Is(err, voice.ErrSessionNotFound) {
+		t.Fatalf("ClearSource(missing) = %v, want ErrSessionNotFound", err)
+	}
+
+	if err := c.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() error: %v", err)
+	}
+	if err := c.SetSource(context.Background(), 42, enc); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("SetSource(closed) = %v, want ErrClientClosed", err)
+	}
+	if err := c.ClearSource(context.Background(), 42); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("ClearSource(closed) = %v, want ErrClientClosed", err)
+	}
+}

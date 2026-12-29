@@ -9,6 +9,14 @@ app:
 discord:
   # Prefer setting CADENCE_DISCORD_TOKEN in the environment rather than in a file.
   token: ""
+  connect_timeout: 15s
+
+voice:
+  close_timeout: 3s
+  detach_timeout: 250ms
+  move_disconnect_timeout: 3s
+  dave_ready_timeout: 15s
+  dave_recovery_timeout: 10s
 
 logging:
   level: info
@@ -21,3 +29,9 @@ observability:
   ready_path: /readyz
   metrics_path: /metrics
   read_header_timeout: 5s
+
+media:
+  # Optional local media directory for !play <local-file>.
+  # Mount this directory read-only in production deployments.
+  root_dir: ""
+  ffmpeg_path: ffmpeg

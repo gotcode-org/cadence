@@ -20,6 +20,8 @@ package observe
 import (
 	"net/http"
 	"runtime"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -33,10 +35,19 @@ import (
 // All exported methods are safe for concurrent use across HTTP handlers and
 // lifecycle goroutines.
 type Metrics struct {
-	registry     *prometheus.Registry
-	buildInfo    *prometheus.GaugeVec
-	appReady     prometheus.Gauge
-	httpRequests *prometheus.CounterVec
+	registry         *prometheus.Registry
+	buildInfo        *prometheus.GaugeVec
+	httpRequests     *prometheus.CounterVec
+	gatewayEvents    *prometheus.CounterVec
+	voiceOperations  *prometheus.CounterVec
+	voiceDisconnects *prometheus.CounterVec
+
+	mu               sync.RWMutex
+	appReadyVal      bool
+	appReadyCheck    func() bool
+	gatewayReadyFn   func() bool
+	gatewayLatencyFn func() time.Duration
+	voiceActiveCheck func() int
 }
 
 // ======================================================================================
@@ -70,12 +81,6 @@ func NewMetrics(version string) *Metrics {
 		},
 		[]string{"version", "go_version"},
 	)
-	appReady := prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "cadence_app_ready",
-			Help: "Indicates whether the Cadence process is currently ready (1) or not ready (0).",
-		},
-	)
 	httpRequests := prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "cadence_http_requests_total",
@@ -83,32 +88,227 @@ func NewMetrics(version string) *Metrics {
 		},
 		[]string{"path", "status"},
 	)
+	gatewayEvents := prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "cadence_discord_gateway_events_total",
+			Help: "Total number of Discord gateway lifecycle events observed.",
+		},
+		[]string{"event"},
+	)
+	voiceOperations := prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "cadence_voice_operations_total",
+			Help: "Total number of Discord voice lifecycle operations by operation and result.",
+		},
+		[]string{"op", "result"},
+	)
+	voiceDisconnects := prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "cadence_voice_disconnects_total",
+			Help: "Total number of Discord voice disconnects by reason.",
+		},
+		[]string{"reason"},
+	)
 
-	reg.MustRegister(buildInfo, appReady, httpRequests)
-	buildInfo.WithLabelValues(version, runtime.Version()).Set(1)
-	appReady.Set(0)
-
-	return &Metrics{
-		registry:     reg,
-		buildInfo:    buildInfo,
-		appReady:     appReady,
-		httpRequests: httpRequests,
+	m := &Metrics{
+		registry:         reg,
+		buildInfo:        buildInfo,
+		httpRequests:     httpRequests,
+		gatewayEvents:    gatewayEvents,
+		voiceOperations:  voiceOperations,
+		voiceDisconnects: voiceDisconnects,
 	}
+
+	appReady := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_app_ready",
+			Help: "Indicates whether the Cadence process is currently ready (1) or not ready (0).",
+		},
+		func() float64 {
+			if m.isAppReady() {
+				return 1
+			}
+			return 0
+		},
+	)
+	gatewayReady := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_discord_gateway_ready",
+			Help: "Indicates whether the Discord gateway connection is currently ready (1) or not ready (0).",
+		},
+		func() float64 {
+			if m.isGatewayReady() {
+				return 1
+			}
+			return 0
+		},
+	)
+	gatewayLatency := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_discord_gateway_latency_seconds",
+			Help: "Current Discord gateway heartbeat latency in seconds.",
+		},
+		m.gatewayLatencySeconds,
+	)
+	voiceSessionsActive := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_voice_sessions_active",
+			Help: "Current number of active Discord voice guild sessions.",
+		},
+		func() float64 {
+			return float64(m.activeVoiceSessions())
+		},
+	)
+
+	reg.MustRegister(
+		buildInfo,
+		appReady,
+		httpRequests,
+		gatewayReady,
+		gatewayEvents,
+		gatewayLatency,
+		voiceSessionsActive,
+		voiceOperations,
+		voiceDisconnects,
+	)
+	buildInfo.WithLabelValues(version, runtime.Version()).Set(1)
+
+	return m
+}
+
+func (m *Metrics) isAppReady() bool {
+	m.mu.RLock()
+	val := m.appReadyVal
+	fn := m.appReadyCheck
+	m.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return val
+}
+
+func (m *Metrics) isGatewayReady() bool {
+	m.mu.RLock()
+	fn := m.gatewayReadyFn
+	m.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return false
+}
+
+func (m *Metrics) gatewayLatencySeconds() float64 {
+	m.mu.RLock()
+	fn := m.gatewayLatencyFn
+	m.mu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	d := fn()
+	if d < 0 {
+		return 0
+	}
+	return d.Seconds()
 }
 
 // ======================================================================================
 // Metrics.SetReady
 // ======================================================================================
-// SetReady updates the cadence_app_ready gauge to 1 when ready or 0 otherwise.
+// SetReady updates the fallback cadence_app_ready state to ready.
 func (m *Metrics) SetReady(ready bool) {
 	if m == nil {
 		return
 	}
-	if ready {
-		m.appReady.Set(1)
+	m.mu.Lock()
+	m.appReadyVal = ready
+	m.mu.Unlock()
+}
+
+// ======================================================================================
+// Metrics.SetReadyCheck
+// ======================================================================================
+// SetReadyCheck configures a scrape-time readiness callback for cadence_app_ready.
+func (m *Metrics) SetReadyCheck(fn func() bool) {
+	if m == nil {
 		return
 	}
-	m.appReady.Set(0)
+	m.mu.Lock()
+	m.appReadyCheck = fn
+	m.mu.Unlock()
+}
+
+// ======================================================================================
+// Metrics.SetGatewayStatusChecks
+// ======================================================================================
+// SetGatewayStatusChecks registers scrape-time callbacks for gateway readiness and latency.
+func (m *Metrics) SetGatewayStatusChecks(readyFn func() bool, latencyFn func() time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.gatewayReadyFn = readyFn
+	m.gatewayLatencyFn = latencyFn
+	m.mu.Unlock()
+}
+
+func (m *Metrics) activeVoiceSessions() int {
+	m.mu.RLock()
+	fn := m.voiceActiveCheck
+	m.mu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	n := fn()
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// ======================================================================================
+// Metrics.SetVoiceSessionsCheck
+// ======================================================================================
+// SetVoiceSessionsCheck registers a scrape-time callback for cadence_voice_sessions_active.
+func (m *Metrics) SetVoiceSessionsCheck(fn func() int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.voiceActiveCheck = fn
+	m.mu.Unlock()
+}
+
+// ======================================================================================
+// Metrics.RecordVoiceOperation
+// ======================================================================================
+// RecordVoiceOperation increments cadence_voice_operations_total for bounded op and result labels.
+func (m *Metrics) RecordVoiceOperation(op, result string) {
+	if m == nil {
+		return
+	}
+	m.voiceOperations.WithLabelValues(op, result).Inc()
+}
+
+// ======================================================================================
+// Metrics.RecordVoiceDisconnect
+// ======================================================================================
+// RecordVoiceDisconnect increments cadence_voice_disconnects_total for a bounded reason label.
+func (m *Metrics) RecordVoiceDisconnect(reason string) {
+	if m == nil {
+		return
+	}
+	m.voiceDisconnects.WithLabelValues(reason).Inc()
+}
+
+// ======================================================================================
+// Metrics.RecordGatewayEvent
+// ======================================================================================
+// RecordGatewayEvent increments cadence_discord_gateway_events_total for a bounded event label.
+func (m *Metrics) RecordGatewayEvent(event string) {
+	if m == nil {
+		return
+	}
+	m.gatewayEvents.WithLabelValues(event).Inc()
 }
 
 // ======================================================================================

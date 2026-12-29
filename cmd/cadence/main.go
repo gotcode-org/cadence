@@ -32,9 +32,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"gotcode.org/gotcode/cadence/internal/config"
+	"gotcode.org/gotcode/cadence/internal/dave"
+	"gotcode.org/gotcode/cadence/internal/discord"
 	"gotcode.org/gotcode/cadence/internal/observe"
+	"gotcode.org/gotcode/cadence/internal/voice"
 )
 
 var version = "dev"
@@ -74,11 +78,34 @@ func run(
 	stderr io.Writer,
 	onReady func(addr string),
 ) int {
+	return runWithFactories(ctx, args, getenv, stderr, onReady, nil, nil)
+}
+
+type (
+	daveFactoryBuilder   func(dave.FactoryOptions) (*dave.Factory, error)
+	discordClientFactory func(discord.ClientOptions) (*discord.Client, error)
+)
+
+func runWithFactories(
+	ctx context.Context,
+	args []string,
+	getenv func(string) string,
+	stderr io.Writer,
+	onReady func(addr string),
+	newDAVE daveFactoryBuilder,
+	newClient discordClientFactory,
+) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if stderr == nil {
 		stderr = io.Discard
+	}
+	if newDAVE == nil {
+		newDAVE = dave.NewFactory
+	}
+	if newClient == nil {
+		newClient = discord.NewClient
 	}
 
 	cfg, err := config.Load(args, getenv)
@@ -102,6 +129,7 @@ func run(
 
 	metrics := observe.NewMetrics(version)
 	readiness := observe.NewReadiness(metrics)
+	readiness.SetReady(false, "connecting to discord")
 
 	var srv *observe.Server
 	var boundAddr string
@@ -126,10 +154,62 @@ func run(
 		}
 	}
 
+	daveFactory, err := newDAVE(dave.FactoryOptions{
+		Provider:        dave.ProviderDAVEGo,
+		RecoveryTimeout: cfg.Voice.DAVERecoveryTimeout,
+		ReadyTimeout:    cfg.Voice.DAVEReadyTimeout,
+		CloseTimeout:    cfg.Voice.CloseTimeout,
+		Logger:          logger,
+	})
+	if err != nil {
+		logger.Error("failed to initialize DAVE factory", slog.Any("err", err))
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, nil, srv)
+		return 1
+	}
+
+	client, err := newClient(discord.ClientOptions{
+		Token:        cfg.Discord.Token,
+		Logger:       logger,
+		Metrics:      metrics,
+		DAVE:         daveFactory,
+		MediaRootDir: cfg.Media.RootDir,
+		FFmpegPath:   cfg.Media.FFmpegPath,
+		Voice: voice.ManagerOptions{
+			Session: voice.SessionOptions{
+				CloseTimeout:          cfg.Voice.CloseTimeout,
+				MoveDisconnectTimeout: cfg.Voice.MoveDisconnectTimeout,
+				DetachTimeout:         cfg.Voice.DetachTimeout,
+				Logger:                logger,
+			},
+		},
+	})
+	if err != nil {
+		logger.Error("failed to initialize discord client", slog.Any("err", err))
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, nil, srv)
+		return 1
+	}
+
+	connectCtx, connectCancel := context.WithTimeout(ctx, cfg.Discord.ConnectTimeout)
+	if err := client.Open(connectCtx); err != nil {
+		connectCancel()
+		logger.Error("failed to open discord gateway", slog.Any("err", err))
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, client, srv)
+		return 1
+	}
+	if err := client.WaitReady(connectCtx); err != nil {
+		connectCancel()
+		logger.Error("discord gateway did not become ready", slog.Any("err", err))
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, client, srv)
+		return 1
+	}
+	connectCancel()
+
+	readiness.SetCheck(client.ReadyStatus)
 	readiness.SetReady(true, "ready")
 	logger.Info("cadence started",
 		slog.String("version", version),
 		slog.String("observability_addr", boundAddr),
+		slog.Int64("bot_user_id", int64(client.BotUserID())),
 		slog.Any("config", cfg),
 	)
 	if onReady != nil {
@@ -139,19 +219,37 @@ func run(
 	<-ctx.Done()
 	logger.Info("cadence shutting down")
 
-	exitCode := 0
-	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), cfg.App.ShutdownTimeout)
-		err := srv.Shutdown(shutCtx)
-		cancel()
-		if err != nil {
-			logger.Error("observability server shutdown error", slog.Any("err", err))
-			exitCode = 1
-		}
-	} else {
+	exitCode := shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, client, srv)
+	logger.Info("cadence stopped")
+	return exitCode
+}
+
+func shutdownResources(
+	logger *slog.Logger,
+	timeout time.Duration,
+	readiness *observe.Readiness,
+	client *discord.Client,
+	srv *observe.Server,
+) int {
+	if readiness != nil {
 		readiness.SetReady(false, "shutting down")
 	}
 
-	logger.Info("cadence stopped")
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	exitCode := 0
+	if client != nil {
+		if err := client.Shutdown(shutCtx); err != nil {
+			logger.Error("discord gateway shutdown error", slog.Any("err", err))
+			exitCode = 1
+		}
+	}
+	if srv != nil {
+		if err := srv.Shutdown(shutCtx); err != nil {
+			logger.Error("observability server shutdown error", slog.Any("err", err))
+			exitCode = 1
+		}
+	}
 	return exitCode
 }

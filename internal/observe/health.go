@@ -39,6 +39,7 @@ type Readiness struct {
 	mu      sync.RWMutex
 	ready   bool
 	reason  string
+	check   func() (bool, string)
 	metrics *Metrics
 }
 
@@ -53,6 +54,10 @@ func NewReadiness(metrics *Metrics) *Readiness {
 	}
 	if metrics != nil {
 		metrics.SetReady(false)
+		metrics.SetReadyCheck(func() bool {
+			ready, _ := r.Snapshot()
+			return ready
+		})
 	}
 	return r
 }
@@ -73,6 +78,16 @@ func (r *Readiness) SetReady(ready bool, reason string) {
 }
 
 // ======================================================================================
+// Readiness.SetCheck
+// ======================================================================================
+// SetCheck registers a dynamic readiness check evaluated when the base ready flag is true.
+func (r *Readiness) SetCheck(fn func() (bool, string)) {
+	r.mu.Lock()
+	r.check = fn
+	r.mu.Unlock()
+}
+
+// ======================================================================================
 // Readiness.Snapshot
 // ======================================================================================
 // Snapshot returns the current readiness flag and status reason.
@@ -80,8 +95,15 @@ func (r *Readiness) Snapshot() (bool, string) {
 	r.mu.RLock()
 	ready := r.ready
 	reason := r.reason
+	check := r.check
 	r.mu.RUnlock()
-	return ready, reason
+	if !ready {
+		return false, reason
+	}
+	if check != nil {
+		return check()
+	}
+	return true, reason
 }
 
 // ServerConfig configures the HTTP observability server endpoints and timeouts.

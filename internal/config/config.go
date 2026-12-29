@@ -45,14 +45,21 @@ import (
 const Redacted = "[REDACTED]"
 
 const (
-	defaultShutdownTimeout   = 10 * time.Second
-	defaultLogLevel          = "info"
-	defaultLogFormat         = "json"
-	defaultObsListenAddr     = "127.0.0.1:9090"
-	defaultObsHealthPath     = "/healthz"
-	defaultObsReadyPath      = "/readyz"
-	defaultObsMetricsPath    = "/metrics"
-	defaultReadHeaderTimeout = 5 * time.Second
+	defaultShutdownTimeout            = 10 * time.Second
+	defaultDiscordConnectTimeout      = 15 * time.Second
+	defaultVoiceCloseTimeout          = 3 * time.Second
+	defaultVoiceDetachTimeout         = 250 * time.Millisecond
+	defaultVoiceMoveDisconnectTimeout = 3 * time.Second
+	defaultVoiceDAVEReadyTimeout      = 15 * time.Second
+	defaultVoiceDAVERecoveryTimeout   = 10 * time.Second
+	defaultLogLevel                   = "info"
+	defaultLogFormat                  = "json"
+	defaultObsListenAddr              = "127.0.0.1:9090"
+	defaultObsHealthPath              = "/healthz"
+	defaultObsReadyPath               = "/readyz"
+	defaultObsMetricsPath             = "/metrics"
+	defaultReadHeaderTimeout          = 5 * time.Second
+	defaultMediaFFmpegPath            = "ffmpeg"
 )
 
 // ErrInvalidConfig indicates that configuration loading or validation failed.
@@ -127,9 +134,22 @@ type AppConfig struct {
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 }
 
-// DiscordConfig holds Discord authentication settings.
+// DiscordConfig holds Discord authentication and connection settings.
 type DiscordConfig struct {
-	Token Secret `yaml:"token"`
+	Token          Secret        `yaml:"token"`
+	ConnectTimeout time.Duration `yaml:"connect_timeout"`
+}
+
+// ======================================================================================
+// VoiceConfig
+// ======================================================================================
+// VoiceConfig holds Discord voice session and DAVE lifecycle timeout settings.
+type VoiceConfig struct {
+	CloseTimeout          time.Duration `yaml:"close_timeout"`
+	DetachTimeout         time.Duration `yaml:"detach_timeout"`
+	MoveDisconnectTimeout time.Duration `yaml:"move_disconnect_timeout"`
+	DAVEReadyTimeout      time.Duration `yaml:"dave_ready_timeout"`
+	DAVERecoveryTimeout   time.Duration `yaml:"dave_recovery_timeout"`
 }
 
 // LoggingConfig holds structured logging configuration.
@@ -167,12 +187,20 @@ type ObservabilityConfig struct {
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
 }
 
+// MediaConfig holds local media directory and external FFmpeg decoder settings.
+type MediaConfig struct {
+	RootDir    string `yaml:"root_dir"`
+	FFmpegPath string `yaml:"ffmpeg_path"`
+}
+
 // Config is the validated top-level Cadence application configuration.
 type Config struct {
 	App           AppConfig           `yaml:"app"`
 	Discord       DiscordConfig       `yaml:"discord"`
+	Voice         VoiceConfig         `yaml:"voice"`
 	Logging       LoggingConfig       `yaml:"logging"`
 	Observability ObservabilityConfig `yaml:"observability"`
+	Media         MediaConfig         `yaml:"media"`
 }
 
 // ======================================================================================
@@ -189,6 +217,16 @@ func Default() Config {
 		App: AppConfig{
 			ShutdownTimeout: defaultShutdownTimeout,
 		},
+		Discord: DiscordConfig{
+			ConnectTimeout: defaultDiscordConnectTimeout,
+		},
+		Voice: VoiceConfig{
+			CloseTimeout:          defaultVoiceCloseTimeout,
+			DetachTimeout:         defaultVoiceDetachTimeout,
+			MoveDisconnectTimeout: defaultVoiceMoveDisconnectTimeout,
+			DAVEReadyTimeout:      defaultVoiceDAVEReadyTimeout,
+			DAVERecoveryTimeout:   defaultVoiceDAVERecoveryTimeout,
+		},
 		Logging: LoggingConfig{
 			Level:  defaultLogLevel,
 			Format: defaultLogFormat,
@@ -200,6 +238,9 @@ func Default() Config {
 			ReadyPath:         defaultObsReadyPath,
 			MetricsPath:       defaultObsMetricsPath,
 			ReadHeaderTimeout: defaultReadHeaderTimeout,
+		},
+		Media: MediaConfig{
+			FFmpegPath: defaultMediaFFmpegPath,
 		},
 	}
 }
@@ -215,6 +256,14 @@ func (c Config) LogValue() slog.Value {
 		),
 		slog.Group("discord",
 			slog.Any("token", c.Discord.Token),
+			slog.Duration("connect_timeout", c.Discord.ConnectTimeout),
+		),
+		slog.Group("voice",
+			slog.Duration("close_timeout", c.Voice.CloseTimeout),
+			slog.Duration("detach_timeout", c.Voice.DetachTimeout),
+			slog.Duration("move_disconnect_timeout", c.Voice.MoveDisconnectTimeout),
+			slog.Duration("dave_ready_timeout", c.Voice.DAVEReadyTimeout),
+			slog.Duration("dave_recovery_timeout", c.Voice.DAVERecoveryTimeout),
 		),
 		slog.Group("logging",
 			slog.String("level", strings.ToLower(strings.TrimSpace(c.Logging.Level))),
@@ -227,6 +276,10 @@ func (c Config) LogValue() slog.Value {
 			slog.String("ready_path", c.Observability.ReadyPath),
 			slog.String("metrics_path", c.Observability.MetricsPath),
 			slog.Duration("read_header_timeout", c.Observability.ReadHeaderTimeout),
+		),
+		slog.Group("media",
+			slog.String("root_dir", strings.TrimSpace(c.Media.RootDir)),
+			slog.String("ffmpeg_path", strings.TrimSpace(c.Media.FFmpegPath)),
 		),
 	)
 }
@@ -390,6 +443,54 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.Observability.ReadHeaderTimeout = d
 	}
+	if v := getenv("CADENCE_DISCORD_CONNECT_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_DISCORD_CONNECT_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Discord.ConnectTimeout = d
+	}
+	if v := getenv("CADENCE_VOICE_CLOSE_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_CLOSE_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.CloseTimeout = d
+	}
+	if v := getenv("CADENCE_VOICE_DETACH_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_DETACH_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.DetachTimeout = d
+	}
+	if v := getenv("CADENCE_VOICE_MOVE_DISCONNECT_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_MOVE_DISCONNECT_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.MoveDisconnectTimeout = d
+	}
+	if v := getenv("CADENCE_VOICE_DAVE_READY_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_DAVE_READY_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.DAVEReadyTimeout = d
+	}
+	if v := getenv("CADENCE_VOICE_DAVE_RECOVERY_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_DAVE_RECOVERY_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.DAVERecoveryTimeout = d
+	}
+	if v := getenv("CADENCE_MEDIA_ROOT_DIR"); v != "" {
+		cfg.Media.RootDir = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_MEDIA_FFMPEG_PATH"); v != "" {
+		cfg.Media.FFmpegPath = strings.TrimSpace(v)
+	}
 	return nil
 }
 
@@ -409,6 +510,24 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%w: discord.token is required", ErrInvalidConfig)
 	}
 	c.Discord.Token = Secret(strings.TrimSpace(c.Discord.Token.Value()))
+	if c.Discord.ConnectTimeout <= 0 {
+		return fmt.Errorf("%w: discord.connect_timeout must be positive, got %s", ErrInvalidConfig, c.Discord.ConnectTimeout)
+	}
+	if c.Voice.CloseTimeout <= 0 {
+		return fmt.Errorf("%w: voice.close_timeout must be positive, got %s", ErrInvalidConfig, c.Voice.CloseTimeout)
+	}
+	if c.Voice.DetachTimeout <= 0 {
+		return fmt.Errorf("%w: voice.detach_timeout must be positive, got %s", ErrInvalidConfig, c.Voice.DetachTimeout)
+	}
+	if c.Voice.MoveDisconnectTimeout <= 0 {
+		return fmt.Errorf("%w: voice.move_disconnect_timeout must be positive, got %s", ErrInvalidConfig, c.Voice.MoveDisconnectTimeout)
+	}
+	if c.Voice.DAVEReadyTimeout <= 0 {
+		return fmt.Errorf("%w: voice.dave_ready_timeout must be positive, got %s", ErrInvalidConfig, c.Voice.DAVEReadyTimeout)
+	}
+	if c.Voice.DAVERecoveryTimeout < 0 {
+		return fmt.Errorf("%w: voice.dave_recovery_timeout must be non-negative, got %s", ErrInvalidConfig, c.Voice.DAVERecoveryTimeout)
+	}
 
 	if _, err := c.Logging.SlogLevel(); err != nil {
 		return err
@@ -445,6 +564,24 @@ func (c *Config) Validate() error {
 			c.Observability.HealthPath == c.Observability.MetricsPath ||
 			c.Observability.ReadyPath == c.Observability.MetricsPath {
 			return fmt.Errorf("%w: observability endpoint paths must be distinct", ErrInvalidConfig)
+		}
+	}
+
+	c.Media.RootDir = strings.TrimSpace(c.Media.RootDir)
+	c.Media.FFmpegPath = strings.TrimSpace(c.Media.FFmpegPath)
+	if c.Media.RootDir != "" {
+		if strings.ContainsRune(c.Media.RootDir, '\x00') {
+			return fmt.Errorf("%w: media.root_dir contains null byte", ErrInvalidConfig)
+		}
+		info, err := os.Stat(c.Media.RootDir)
+		if err != nil {
+			return fmt.Errorf("%w: media.root_dir %q: %w", ErrInvalidConfig, c.Media.RootDir, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: media.root_dir %q is not a directory", ErrInvalidConfig, c.Media.RootDir)
+		}
+		if c.Media.FFmpegPath == "" {
+			return fmt.Errorf("%w: media.ffmpeg_path must not be empty when media.root_dir is set", ErrInvalidConfig)
 		}
 	}
 	return nil

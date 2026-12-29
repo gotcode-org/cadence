@@ -1,0 +1,26 @@
+# Version control
+.git
+.gitignore
+
+# Secrets and local configuration
+.env
+.env.*
+cadence.yaml
+cadence.yml
+config.local.*
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Operator runtime media (mounted at /media:ro, never baked into image)
+media/
+
+# Local binaries and build/test artifacts
+/cadence
+*.exe
+*.out
+*.test

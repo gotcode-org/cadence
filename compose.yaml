@@ -1,0 +1,22 @@
+services:
+  cadence:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      CADENCE_MEDIA_ROOT_DIR: /media
+      CADENCE_MEDIA_FFMPEG_PATH: /usr/bin/ffmpeg
+    volumes:
+      - ${CADENCE_HOST_MEDIA_DIR:-./media}:/media:ro
+    user: "10001:10001"
+    init: true
+    stop_grace_period: 15s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

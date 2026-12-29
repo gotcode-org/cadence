@@ -123,6 +123,47 @@ CGO_ENABLED=0 go build ./cmd/cadence
 make check
 ```
 
+## Docker Deployment
+
+Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `.dockerignore`, and a minimal `compose.yaml` for self-hosting with FFmpeg included and `CGO_ENABLED=0` preserved.
+
+### Prerequisites
+
+- Docker Engine 24+ with BuildKit enabled (`linux/amd64` or `linux/arm64`) and Docker Compose v2 (`docker compose`).
+- A Discord bot application with **Message Content Intent** enabled in the Discord Developer Portal (required for `!play` and `!stop` prefix commands).
+
+### Setup
+
+1. Copy `env.sample` to `.env` (`.env` is ignored by Git and `.dockerignore`) and edit `.env` to supply your own Discord bot token and host media directory before starting Compose:
+
+   ```sh
+   cp env.sample .env
+   ```
+
+   At minimum, set `CADENCE_DISCORD_TOKEN` and `CADENCE_HOST_MEDIA_DIR` in `.env`.
+
+2. Ensure the host media directory and files are readable and traversable by container UID/GID `10001` (for example, `chmod -R a+rX /path/to/your/media` or `chown -R 10001:10001 /path/to/your/media`). The media directory is mounted read-only at `/media:ro`. Media files are external runtime data (ignored by Git and `.dockerignore`) and are not included in the container image.
+
+### Build, Run, Logs, and Shutdown
+
+```sh
+# Build and start in the background
+docker compose up -d --build
+
+# Follow structured logs
+docker compose logs -f cadence
+
+# Graceful shutdown (sends SIGTERM; stop_grace_period is 15s)
+docker compose down
+```
+
+### Health and Readiness Endpoints
+
+Observability endpoints listen on `127.0.0.1:9090` inside the container and are not published publicly by default:
+
+- `/healthz`: Process liveness (used by the Compose `healthcheck`; returns `200 OK` while the HTTP server is alive).
+- `/readyz`: Discord gateway readiness (returns `200 OK` only when connected and ready on Discord, and `503 Service Unavailable` during startup, reconnects, or shutdown).
+
 The repository will document implementation status, development
 practices, architecture, and future plans as those materials are
 established.

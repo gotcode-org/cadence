@@ -1,0 +1,828 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package voice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+	"time"
+
+	disgovoice "github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
+)
+
+const (
+	// DefaultFrameInterval is the fixed 20 ms Discord voice pacing interval.
+	DefaultFrameInterval = audio.FrameDuration
+	// DefaultResyncThreshold bounds lateness before the pacer resynchronizes without bursting.
+	DefaultResyncThreshold = 3 * DefaultFrameInterval
+	// DefaultSilenceTrailFrames is the number of 20 ms silence frames sent after speech stops.
+	DefaultSilenceTrailFrames = 5
+	// DefaultSpeakTimeout bounds speaking-flag gateway updates.
+	DefaultSpeakTimeout = time.Second
+)
+
+var (
+	// ErrAlreadyStarted indicates Start was called more than once on an AudioSender.
+	ErrAlreadyStarted = errors.New("voice: audio sender already started")
+	// ErrSenderClosed indicates an operation was attempted on a closed AudioSender.
+	ErrSenderClosed = errors.New("voice: audio sender closed")
+	// ErrSenderNotStarted indicates an operation was attempted before Start.
+	ErrSenderNotStarted = errors.New("voice: audio sender not started")
+	// ErrPauseTimeout indicates PauseTransport expired before the sender became quiescent.
+	ErrPauseTimeout = errors.New("voice: pause transport timed out")
+	// ErrSenderNotQuiescent indicates ResumeTransport was attempted before quiescence was verified.
+	ErrSenderNotQuiescent = errors.New("voice: audio sender not quiescent")
+	// ErrSenderShutdownTimeout indicates WaitClosed expired before the sender loop exited.
+	ErrSenderShutdownTimeout = errors.New("voice: audio sender shutdown timed out")
+	// ErrEmptyAudioFrame indicates a TrackSource returned an empty packet without an error.
+	ErrEmptyAudioFrame = errors.New("voice: empty audio frame")
+)
+
+func discordSilenceFrame() []byte {
+	return []byte{0xF8, 0xFF, 0xFE}
+}
+
+// ======================================================================================
+// SenderOptions
+// ======================================================================================
+// SenderOptions configures a persistent per-guild AudioSender.
+type SenderOptions struct {
+	GuildID            snowflake.ID
+	Logger             *slog.Logger
+	FrameInterval      time.Duration
+	ResyncThreshold    time.Duration
+	SilenceTrailFrames int
+	SpeakTimeout       time.Duration
+
+	// Deterministic test hooks.
+	nowFn func() time.Time
+}
+
+type senderCmd interface {
+	isSenderCmd()
+}
+
+type sourceCmd struct {
+	src      audio.TrackSource
+	clear    bool
+	mu       sync.Mutex
+	accepted bool
+	canceled bool
+	done     chan struct{}
+	err      error
+}
+
+func (*sourceCmd) isSenderCmd() {}
+
+type pauseCmd struct {
+	ctx  context.Context
+	done chan struct{}
+	err  error
+}
+
+func (*pauseCmd) isSenderCmd() {}
+
+// ======================================================================================
+// AudioSender
+// ======================================================================================
+// AudioSender owns a single 20 ms pacing goroutine that pulls Opus packets from an
+// owned audio.TrackSource and writes them through a SwitchableTransport.
+type AudioSender struct {
+	tr     *SwitchableTransport
+	opts   SenderOptions
+	logger *slog.Logger
+
+	loopCtx    context.Context
+	loopCancel context.CancelFunc
+	doneCh     chan struct{}
+	cmdCh      chan senderCmd
+	wakeCh     chan struct{}
+
+	mu              sync.Mutex
+	started         bool
+	closing         bool
+	closed          bool
+	transportPaused bool
+	inRead          bool
+	quiescent       bool
+	pauseFaulted    bool
+	resetTick       bool
+	readCancel      context.CancelFunc
+	err             error
+
+	// Loop-private state (accessed solely by the pacing goroutine).
+	source            audio.TrackSource
+	stashedFrame      []byte
+	speaking          bool
+	spokenEpoch       uint64
+	nextTick          time.Time
+	firstFrameLogged  bool
+	daveWaitingLogged bool
+	speakErrLogged    bool
+	writeErrLogged    bool
+}
+
+// NewAudioSender constructs an unstarted AudioSender bound to tr.
+func NewAudioSender(tr *SwitchableTransport, opts SenderOptions) (*AudioSender, error) {
+	if tr == nil {
+		return nil, ErrNilTransport
+	}
+	if opts.FrameInterval < 0 || opts.ResyncThreshold < 0 || opts.SpeakTimeout < 0 {
+		return nil, ErrInvalidTimeout
+	}
+	if opts.FrameInterval == 0 {
+		opts.FrameInterval = DefaultFrameInterval
+	}
+	if opts.ResyncThreshold == 0 {
+		opts.ResyncThreshold = DefaultResyncThreshold
+	}
+	if opts.SilenceTrailFrames == 0 {
+		opts.SilenceTrailFrames = DefaultSilenceTrailFrames
+	}
+	if opts.SpeakTimeout == 0 {
+		opts.SpeakTimeout = DefaultSpeakTimeout
+	}
+	if opts.nowFn == nil {
+		opts.nowFn = time.Now
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	if opts.GuildID != 0 {
+		logger = logger.With(slog.Int64("guild_id", int64(opts.GuildID)))
+	}
+
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	return &AudioSender{
+		tr:              tr,
+		opts:            opts,
+		logger:          logger,
+		loopCtx:         loopCtx,
+		loopCancel:      loopCancel,
+		doneCh:          make(chan struct{}),
+		cmdCh:           make(chan senderCmd),
+		wakeCh:          make(chan struct{}, 1),
+		transportPaused: true,
+		quiescent:       true,
+	}, nil
+}
+
+// Start launches the single AudioSender pacing goroutine.
+func (s *AudioSender) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.closed {
+		return ErrSenderClosed
+	}
+	if s.started {
+		return ErrAlreadyStarted
+	}
+	s.started = true
+	go s.runLoop()
+	return nil
+}
+
+// Done returns a channel closed when the AudioSender pacing goroutine exits.
+func (s *AudioSender) Done() <-chan struct{} {
+	return s.doneCh
+}
+
+// Err returns any terminal error recorded by the AudioSender.
+func (s *AudioSender) Err() error {
+	s.mu.Lock()
+	err := s.err
+	s.mu.Unlock()
+	return err
+}
+
+// SetSource atomically transfers ownership of src to AudioSender.
+//
+// Description:
+//
+// Ownership transfers only when err == nil. If SetSource returns a non-nil error
+// (including context cancellation before acceptance), the caller retains ownership
+// of src and must close it.
+func (s *AudioSender) SetSource(ctx context.Context, src audio.TrackSource) error {
+	if src == nil {
+		return audio.ErrNilSource
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return ErrSenderNotStarted
+	}
+	if s.closing || s.closed {
+		s.mu.Unlock()
+		return ErrSenderClosed
+	}
+	rc := s.readCancel
+	s.mu.Unlock()
+
+	if rc != nil {
+		rc()
+	}
+
+	cmd := &sourceCmd{
+		src:  src,
+		done: make(chan struct{}),
+	}
+
+	select {
+	case s.cmdCh <- cmd:
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case <-cmd.done:
+		return cmd.err
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		cmd.mu.Lock()
+		if !cmd.accepted {
+			cmd.canceled = true
+			cmd.mu.Unlock()
+			return ctx.Err()
+		}
+		cmd.mu.Unlock()
+		return nil
+	}
+}
+
+// ClearSource stops and closes the currently owned TrackSource, if any.
+func (s *AudioSender) ClearSource(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return ErrSenderNotStarted
+	}
+	if s.closing || s.closed {
+		s.mu.Unlock()
+		return ErrSenderClosed
+	}
+	rc := s.readCancel
+	s.mu.Unlock()
+
+	if rc != nil {
+		rc()
+	}
+
+	cmd := &sourceCmd{
+		clear: true,
+		done:  make(chan struct{}),
+	}
+
+	select {
+	case s.cmdCh <- cmd:
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case <-cmd.done:
+		return cmd.err
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		cmd.mu.Lock()
+		if !cmd.accepted {
+			cmd.canceled = true
+			cmd.mu.Unlock()
+			return ctx.Err()
+		}
+		cmd.mu.Unlock()
+		return nil
+	}
+}
+
+// PauseTransport stops frame scheduling, cancels any active source read, flushes
+// a bounded silence trail + speaking disablement if the transport permits, and
+// awaits sender quiescence within ctx.
+func (s *AudioSender) PauseTransport(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return ErrSenderNotStarted
+	}
+	if s.closing || s.closed {
+		s.mu.Unlock()
+		return ErrSenderClosed
+	}
+	s.transportPaused = true
+	if !s.inRead && s.quiescent && !s.pauseFaulted {
+		// Already quiescent before any active read, though we still send pauseCmd
+		// so silence/speaking disablement runs if speaking was active.
+	}
+	rc := s.readCancel
+	s.mu.Unlock()
+
+	if rc != nil {
+		rc()
+	}
+
+	cmd := &pauseCmd{
+		ctx:  ctx,
+		done: make(chan struct{}),
+	}
+
+	select {
+	case s.cmdCh <- cmd:
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		s.mu.Lock()
+		s.pauseFaulted = true
+		s.quiescent = false
+		s.mu.Unlock()
+		return errors.Join(ErrPauseTimeout, ctx.Err())
+	}
+
+	select {
+	case <-cmd.done:
+		return cmd.err
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		s.mu.Lock()
+		s.pauseFaulted = true
+		s.quiescent = false
+		s.mu.Unlock()
+		return errors.Join(ErrPauseTimeout, ctx.Err())
+	}
+}
+
+// ResumeTransport clears transport pause after verifying the sender is quiescent.
+func (s *AudioSender) ResumeTransport() error {
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return ErrSenderNotStarted
+	}
+	if s.closing || s.closed {
+		s.mu.Unlock()
+		return ErrSenderClosed
+	}
+	if !s.quiescent || s.pauseFaulted || s.inRead {
+		s.mu.Unlock()
+		return ErrSenderNotQuiescent
+	}
+	s.transportPaused = false
+	s.quiescent = false
+	s.resetTick = true
+	s.mu.Unlock()
+
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// EnsureQuiescent guarantees the sender is paused and quiescent before attaching
+// a replacement transport.
+func (s *AudioSender) EnsureQuiescent(ctx context.Context) error {
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.closing || s.closed {
+		s.mu.Unlock()
+		return ErrSenderClosed
+	}
+	ready := s.transportPaused && s.quiescent && !s.pauseFaulted && !s.inRead
+	s.mu.Unlock()
+	if ready {
+		return nil
+	}
+	return s.PauseTransport(ctx)
+}
+
+// BeginClose marks the AudioSender closing and cancels its active read and loop
+// contexts without waiting for goroutine exit.
+func (s *AudioSender) BeginClose() {
+	s.mu.Lock()
+	if !s.started {
+		s.closing = true
+		s.closed = true
+		s.transportPaused = true
+		s.mu.Unlock()
+		s.loopCancel()
+		select {
+		case <-s.doneCh:
+		default:
+			close(s.doneCh)
+		}
+		return
+	}
+	s.closing = true
+	s.transportPaused = true
+	rc := s.readCancel
+	s.mu.Unlock()
+
+	if rc != nil {
+		rc()
+	}
+	s.loopCancel()
+}
+
+// WaitClosed waits for the AudioSender pacing goroutine to exit within ctx.
+func (s *AudioSender) WaitClosed(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-s.doneCh:
+		return s.Err()
+	case <-ctx.Done():
+		return errors.Join(ErrSenderShutdownTimeout, ctx.Err())
+	}
+}
+
+// Close initiates shutdown via BeginClose and waits for exit via WaitClosed.
+func (s *AudioSender) Close(ctx context.Context) error {
+	s.BeginClose()
+	return s.WaitClosed(ctx)
+}
+
+func (s *AudioSender) isPaused() bool {
+	s.mu.Lock()
+	p := s.transportPaused || s.closing
+	s.mu.Unlock()
+	return p
+}
+
+func (s *AudioSender) runLoop() {
+	defer func() {
+		if s.source != nil {
+			if closeErr := s.source.Close(); closeErr != nil {
+				s.logger.Warn("audio source close failed during sender shutdown", slog.Any("err", closeErr))
+			}
+			s.source = nil
+		}
+		s.mu.Lock()
+		s.inRead = false
+		s.closed = true
+		s.quiescent = true
+		termErr := s.err
+		s.mu.Unlock()
+		if termErr != nil {
+			s.logger.Warn("audio sender stopped with error", slog.Any("err", termErr))
+		} else {
+			s.logger.Debug("audio sender stopped")
+		}
+		close(s.doneCh)
+	}()
+
+	for {
+		if s.loopCtx.Err() != nil {
+			return
+		}
+
+		// Drain pending commands whenever paused or idle without a source.
+		if s.isPaused() || (s.source == nil && len(s.stashedFrame) == 0) {
+			select {
+			case cmd := <-s.cmdCh:
+				s.handleCmd(cmd)
+			case <-s.wakeCh:
+			case <-s.loopCtx.Done():
+				return
+			}
+			continue
+		}
+
+		// Non-blocking command check before pacing the next frame.
+		select {
+		case cmd := <-s.cmdCh:
+			s.handleCmd(cmd)
+			continue
+		case <-s.loopCtx.Done():
+			return
+		default:
+		}
+
+		s.mu.Lock()
+		if s.resetTick {
+			s.resetTick = false
+			s.nextTick = time.Time{}
+		}
+		s.mu.Unlock()
+
+		now := s.opts.nowFn()
+		if s.nextTick.IsZero() {
+			s.nextTick = now
+		}
+		if wait := s.nextTick.Sub(now); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case cmd := <-s.cmdCh:
+				timer.Stop()
+				s.handleCmd(cmd)
+				continue
+			case <-timer.C:
+			case <-s.loopCtx.Done():
+				timer.Stop()
+				return
+			}
+		}
+
+		// Advance pacing target with bounded resync on overrun (no bursting).
+		now = s.opts.nowFn()
+		if now.Sub(s.nextTick) > s.opts.ResyncThreshold {
+			s.nextTick = now.Add(s.opts.FrameInterval)
+		} else {
+			s.nextTick = s.nextTick.Add(s.opts.FrameInterval)
+		}
+
+		s.stepFrame()
+	}
+}
+
+func (s *AudioSender) handleCmd(cmd senderCmd) {
+	switch c := cmd.(type) {
+	case *sourceCmd:
+		c.mu.Lock()
+		if c.canceled {
+			c.mu.Unlock()
+			close(c.done)
+			return
+		}
+		c.accepted = true
+		c.mu.Unlock()
+
+		var closeErr error
+		if s.source != nil {
+			closeErr = s.source.Close()
+			if closeErr != nil {
+				s.logger.Warn("audio source close failed during replacement", slog.Any("err", closeErr))
+			}
+			s.source = nil
+		}
+		s.stashedFrame = nil
+		s.firstFrameLogged = false
+		s.speakErrLogged = false
+		s.writeErrLogged = false
+		if !c.clear {
+			s.source = c.src
+		} else if s.speaking {
+			ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
+			s.flushSilenceAndStopSpeaking(ctx)
+			cancel()
+		}
+		c.err = closeErr
+		close(c.done)
+
+	case *pauseCmd:
+		var err error
+		if s.speaking {
+			err = s.flushSilenceAndStopSpeaking(c.ctx)
+		}
+		s.mu.Lock()
+		s.transportPaused = true
+		s.inRead = false
+		s.quiescent = true
+		s.pauseFaulted = false
+		s.mu.Unlock()
+		s.nextTick = time.Time{}
+		c.err = err
+		close(c.done)
+	}
+}
+
+func (s *AudioSender) stepFrame() {
+	if s.source == nil && len(s.stashedFrame) == 0 {
+		return
+	}
+	if !s.tr.DAVEReady() {
+		if !s.daveWaitingLogged {
+			s.logger.Info("audio sender waiting for DAVE readiness")
+			s.daveWaitingLogged = true
+		}
+		return
+	}
+	if s.daveWaitingLogged {
+		s.logger.Info("audio sender DAVE readiness active")
+		s.daveWaitingLogged = false
+	}
+
+	var frame []byte
+	if len(s.stashedFrame) > 0 {
+		frame = s.stashedFrame
+		s.stashedFrame = nil
+	} else if s.source != nil {
+		readCtx, readCancel := context.WithCancel(s.loopCtx)
+		s.mu.Lock()
+		if s.transportPaused || s.closing {
+			s.mu.Unlock()
+			readCancel()
+			return
+		}
+		s.readCancel = readCancel
+		s.inRead = true
+		s.quiescent = false
+		s.mu.Unlock()
+
+		pkt, err := s.source.NextFrame(readCtx)
+
+		s.mu.Lock()
+		s.readCancel = nil
+		s.inRead = false
+		pausedNow := s.transportPaused || s.closing
+		s.mu.Unlock()
+		readCancel()
+
+		if err != nil {
+			if errors.Is(err, context.Canceled) && pausedNow {
+				// Paused during active read; preserve s.source for ResumeTransport.
+				return
+			}
+			if closeErr := s.source.Close(); closeErr != nil {
+				s.logger.Warn("audio source close failed after read end", slog.Any("err", closeErr))
+			}
+			s.source = nil
+			if errors.Is(err, io.EOF) {
+				s.logger.Info("audio track reached end of stream")
+			} else {
+				s.logger.Error("audio source read failed", slog.Any("err", err))
+				s.mu.Lock()
+				s.err = err
+				s.mu.Unlock()
+			}
+			if s.speaking {
+				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
+				s.flushSilenceAndStopSpeaking(ctx)
+				cancel()
+			}
+			return
+		}
+		if len(pkt) == 0 {
+			if closeErr := s.source.Close(); closeErr != nil {
+				s.logger.Warn("audio source close failed after empty frame", slog.Any("err", closeErr))
+			}
+			s.source = nil
+			s.logger.Error("audio source returned empty frame", slog.Any("err", ErrEmptyAudioFrame))
+			s.mu.Lock()
+			s.err = ErrEmptyAudioFrame
+			s.mu.Unlock()
+			if s.speaking {
+				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
+				s.flushSilenceAndStopSpeaking(ctx)
+				cancel()
+			}
+			return
+		}
+		if pausedNow {
+			// A frame completed concurrently with PauseTransport: stash for ResumeTransport.
+			s.stashedFrame = pkt
+			return
+		}
+		frame = pkt
+	} else {
+		return
+	}
+
+	ep := s.tr.Epoch()
+	if !s.speaking || s.spokenEpoch != ep {
+		speakCtx, cancel := context.WithTimeout(s.loopCtx, s.opts.SpeakTimeout)
+		newEp, err := s.tr.SetSpeakingEpoch(speakCtx, disgovoice.SpeakingFlagMicrophone)
+		cancel()
+		if err != nil {
+			if !errors.Is(err, ErrTransportDetached) && !errors.Is(err, ErrTransportClosed) {
+				s.stashedFrame = frame
+				if !s.speakErrLogged {
+					s.logger.Error("failed to set Discord speaking state",
+						slog.Uint64("epoch", ep),
+						slog.Any("err", err),
+					)
+					s.speakErrLogged = true
+				}
+			}
+			return
+		}
+		s.speakErrLogged = false
+		s.speaking = true
+		s.spokenEpoch = newEp
+		ep = newEp
+	}
+
+	writeCtx, cancel := context.WithTimeout(s.loopCtx, DefaultWriteTimeout)
+	err := s.tr.WriteOpusEpoch(writeCtx, ep, frame)
+	cancel()
+	if err != nil {
+		if !errors.Is(err, ErrTransportDetached) && !errors.Is(err, ErrStaleTransportEpoch) && !errors.Is(err, ErrTransportClosed) {
+			s.mu.Lock()
+			s.err = fmt.Errorf("write opus frame: %w", err)
+			s.mu.Unlock()
+			if !s.writeErrLogged {
+				s.logger.Error("failed to write Opus frame",
+					slog.Uint64("epoch", ep),
+					slog.Any("err", err),
+				)
+				s.writeErrLogged = true
+			}
+		}
+		return
+	}
+	s.writeErrLogged = false
+	if !s.firstFrameLogged {
+		s.logger.Info("audio sender transmitted first Opus frame",
+			slog.Uint64("epoch", ep),
+			slog.Int("packet_bytes", len(frame)),
+		)
+		s.firstFrameLogged = true
+	}
+}
+
+func (s *AudioSender) flushSilenceAndStopSpeaking(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !s.speaking {
+		return nil
+	}
+	s.speaking = false
+
+	if !s.tr.DAVEReady() {
+		return nil
+	}
+
+	deadline, hasDeadline := ctx.Deadline()
+	silence := discordSilenceFrame()
+	ep := s.spokenEpoch
+
+	for i := 0; i < s.opts.SilenceTrailFrames; i++ {
+		if hasDeadline && time.Until(deadline) < s.opts.FrameInterval {
+			break
+		}
+		writeCtx := ctx
+		var cancel context.CancelFunc
+		if hasDeadline {
+			rem := time.Until(deadline)
+			if rem > DefaultWriteTimeout {
+				rem = DefaultWriteTimeout
+			}
+			writeCtx, cancel = context.WithTimeout(ctx, rem)
+		} else {
+			writeCtx, cancel = context.WithTimeout(ctx, DefaultWriteTimeout)
+		}
+		err := s.tr.WriteOpusEpoch(writeCtx, ep, silence)
+		cancel()
+		if err != nil {
+			if errors.Is(err, ErrTransportDetached) || errors.Is(err, ErrStaleTransportEpoch) || errors.Is(err, ErrTransportClosed) {
+				return nil
+			}
+			return err
+		}
+	}
+
+	if hasDeadline && time.Until(deadline) < 10*time.Millisecond {
+		return nil
+	}
+	speakCtx, cancel := context.WithTimeout(ctx, s.opts.SpeakTimeout)
+	defer cancel()
+	_, err := s.tr.SetSpeakingEpoch(speakCtx, disgovoice.SpeakingFlagNone)
+	if errors.Is(err, ErrTransportDetached) || errors.Is(err, ErrTransportClosed) {
+		return nil
+	}
+	return err
+}

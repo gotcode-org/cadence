@@ -82,28 +82,45 @@ func TestSecretRedaction(t *testing.T) {
 // CLI flags > CADENCE_* environment variables > YAML file > built-in defaults.
 func TestLoadPrecedence(t *testing.T) {
 	dir := t.TempDir()
+	mediaDir := filepath.Join(dir, "media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(media): %v", err)
+	}
 	yamlPath := filepath.Join(dir, "cadence.yaml")
 	yamlBody := `
 app:
   shutdown_timeout: 15s
 discord:
   token: "yaml-synthetic-token"
+  connect_timeout: 12s
+voice:
+  close_timeout: 4s
+  detach_timeout: 300ms
+  move_disconnect_timeout: 5s
+  dave_ready_timeout: 12s
+  dave_recovery_timeout: 8s
 logging:
   level: warn
   format: text
 observability:
   listen_addr: 127.0.0.1:9191
+media:
+  root_dir: "` + mediaDir + `"
+  ffmpeg_path: /usr/bin/ffmpeg
 `
 	if err := os.WriteFile(yamlPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	env := map[string]string{
-		"CADENCE_CONFIG":           yamlPath,
-		"CADENCE_DISCORD_TOKEN":    "env-synthetic-token",
-		"CADENCE_LOG_LEVEL":        "error",
-		"CADENCE_OBS_LISTEN_ADDR":  "127.0.0.1:9292",
-		"CADENCE_SHUTDOWN_TIMEOUT": "20s",
+		"CADENCE_CONFIG":                   yamlPath,
+		"CADENCE_DISCORD_TOKEN":            "env-synthetic-token",
+		"CADENCE_LOG_LEVEL":                "error",
+		"CADENCE_OBS_LISTEN_ADDR":          "127.0.0.1:9292",
+		"CADENCE_SHUTDOWN_TIMEOUT":         "20s",
+		"CADENCE_VOICE_CLOSE_TIMEOUT":      "6s",
+		"CADENCE_VOICE_DAVE_READY_TIMEOUT": "18s",
+		"CADENCE_MEDIA_FFMPEG_PATH":        "/opt/bin/ffmpeg",
 	}
 	getenv := func(k string) string { return env[k] }
 
@@ -127,6 +144,30 @@ observability:
 	}
 	if cfg.App.ShutdownTimeout != 20*time.Second {
 		t.Fatalf("ShutdownTimeout = %s, want env override 20s", cfg.App.ShutdownTimeout)
+	}
+	if cfg.Discord.ConnectTimeout != 12*time.Second {
+		t.Fatalf("Discord.ConnectTimeout = %s, want yaml value 12s", cfg.Discord.ConnectTimeout)
+	}
+	if cfg.Voice.CloseTimeout != 6*time.Second {
+		t.Fatalf("Voice.CloseTimeout = %s, want env override 6s", cfg.Voice.CloseTimeout)
+	}
+	if cfg.Voice.DetachTimeout != 300*time.Millisecond {
+		t.Fatalf("Voice.DetachTimeout = %s, want yaml value 300ms", cfg.Voice.DetachTimeout)
+	}
+	if cfg.Voice.MoveDisconnectTimeout != 5*time.Second {
+		t.Fatalf("Voice.MoveDisconnectTimeout = %s, want yaml value 5s", cfg.Voice.MoveDisconnectTimeout)
+	}
+	if cfg.Voice.DAVEReadyTimeout != 18*time.Second {
+		t.Fatalf("Voice.DAVEReadyTimeout = %s, want env override 18s", cfg.Voice.DAVEReadyTimeout)
+	}
+	if cfg.Voice.DAVERecoveryTimeout != 8*time.Second {
+		t.Fatalf("Voice.DAVERecoveryTimeout = %s, want yaml value 8s", cfg.Voice.DAVERecoveryTimeout)
+	}
+	if cfg.Media.RootDir != mediaDir {
+		t.Fatalf("Media.RootDir = %q, want %q", cfg.Media.RootDir, mediaDir)
+	}
+	if cfg.Media.FFmpegPath != "/opt/bin/ffmpeg" {
+		t.Fatalf("Media.FFmpegPath = %q, want env override /opt/bin/ffmpeg", cfg.Media.FFmpegPath)
 	}
 
 	// -config flag overrides CADENCE_CONFIG.
@@ -202,6 +243,42 @@ func TestLoadValidationErrors(t *testing.T) {
 			name: "RejectedTokenFlag",
 			args: []string{"-token=should-not-exist"},
 			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok"},
+		},
+		{
+			name: "NonPositiveDiscordConnectTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_DISCORD_CONNECT_TIMEOUT": "0s"},
+		},
+		{
+			name: "NonPositiveVoiceCloseTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_CLOSE_TIMEOUT": "-1s"},
+		},
+		{
+			name: "NonPositiveVoiceDetachTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_DETACH_TIMEOUT": "0s"},
+		},
+		{
+			name: "NonPositiveVoiceMoveDisconnectTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_MOVE_DISCONNECT_TIMEOUT": "-500ms"},
+		},
+		{
+			name: "NonPositiveVoiceDAVEReadyTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_DAVE_READY_TIMEOUT": "0s"},
+		},
+		{
+			name: "NegativeVoiceDAVERecoveryTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_DAVE_RECOVERY_TIMEOUT": "-1s"},
+		},
+		{
+			name: "InvalidDurationEnv",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_DAVE_READY_TIMEOUT": "not-a-duration"},
+		},
+		{
+			name: "MissingMediaRootDir",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_MEDIA_ROOT_DIR": filepath.Join(dir, "does-not-exist")},
+		},
+		{
+			name: "NonDirMediaRoot",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_MEDIA_ROOT_DIR": unknownPath},
 		},
 	}
 

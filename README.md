@@ -143,6 +143,18 @@ Prefix commands require **Message Content Intent**; equivalent slash commands ar
 - **Voice:** `!join`, `!leave` (`/leave`) — Cadence also automatically stops playback, clears the queue, and leaves after `CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD` (default `30s`, `0s` disables) when no human users remain in its voice channel.
 - **General:** `!help [topic]` (`/help`), `!version`
 
+### Storage Maintenance CLI Commands
+
+When persistent storage is configured (`storage.data_dir` or `storage.db_path`), Cadence provides offline/maintenance CLI subcommands:
+
+```sh
+# Create a verified SQLite backup in storage.backup_dir and apply storage.backup_retention
+cadence backup [-config /path/to/cadence.yaml]
+
+# Offline crash-safe restore from a verified backup file (stop Cadence before running)
+cadence restore -backup /path/to/cadence-YYYYMMDDTHHMMSSZ.db [-config /path/to/cadence.yaml]
+```
+
 ## Docker Deployment
 
 Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `.dockerignore`, and a minimal `compose.yaml` for self-hosting with FFmpeg included and `CGO_ENABLED=0` preserved.

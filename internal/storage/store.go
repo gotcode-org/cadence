@@ -47,6 +47,14 @@ var (
 	ErrInvalidGuildID = errors.New("storage: invalid guild id")
 	// ErrNotFound indicates the requested record does not exist.
 	ErrNotFound = errors.New("storage: record not found")
+	// ErrDatabaseLocked indicates another Cadence process holds the database ownership lock.
+	ErrDatabaseLocked = errors.New("storage: database locked by another process")
+	// ErrInterruptedRestore indicates an unresolved restore manifest requires offline recovery.
+	ErrInterruptedRestore = errors.New("storage: interrupted restore requires recovery")
+	// ErrRestoreRollbackFailed indicates restore failed and automatic rollback could not safely restore a healthy database.
+	ErrRestoreRollbackFailed = errors.New("storage: restore rollback failed")
+	// ErrInvalidBackup indicates a backup file failed existence, integrity, or schema validation.
+	ErrInvalidBackup = errors.New("storage: invalid backup")
 )
 
 // Options configures SQLite Store initialization.
@@ -60,14 +68,30 @@ type Store struct {
 	db     *sql.DB
 	dbPath string
 
-	opMu    sync.RWMutex
-	closeMu sync.Mutex
-	closed  bool
+	lock     *dbLock
+	ownsLock bool
+
+	backupMu sync.Mutex
+	opMu     sync.RWMutex
+	closeMu  sync.Mutex
+	closed   bool
 }
 
-// Open initializes the SQLite database at opts.DBPath, applies per-connection
-// PRAGMAs and immediate transaction locking, and executes forward migrations.
+// Open initializes the SQLite database at opts.DBPath, acquires the cross-process
+// ownership lock, applies per-connection PRAGMAs and immediate transaction locking,
+// and executes forward migrations.
 func Open(ctx context.Context, opts Options) (*Store, error) {
+	return openWithLock(ctx, opts, nil)
+}
+
+func openWithBorrowedLock(ctx context.Context, opts Options, borrowed *dbLock) (*Store, error) {
+	if !borrowed.isHeld() {
+		return nil, ErrDatabaseLocked
+	}
+	return openWithLock(ctx, opts, borrowed)
+}
+
+func openWithLock(ctx context.Context, opts Options, borrowed *dbLock) (*Store, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -98,9 +122,34 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		}
 	}
 
+	var lock *dbLock
+	ownsLock := false
+	if borrowed == nil {
+		canonicalPath, err := canonicalDBPath(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		lock, err = acquireDBLock(canonicalPath)
+		if err != nil {
+			return nil, err
+		}
+		ownsLock = true
+		if err := ensureNoUnresolvedRestore(cleanPath); err != nil {
+			_ = lock.Release()
+			return nil, err
+		}
+	}
+
+	releaseOwnedLock := func() {
+		if ownsLock && lock != nil {
+			_ = lock.Release()
+		}
+	}
+
 	dsn := buildSQLiteDSN(cleanPath, busyTimeout)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		releaseOwnedLock()
 		return nil, fmt.Errorf("storage: open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
@@ -108,17 +157,21 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 
 	if err := pingWithRetry(ctx, db, busyTimeout); err != nil {
 		_ = db.Close()
+		releaseOwnedLock()
 		return nil, fmt.Errorf("storage: ping sqlite: %w", err)
 	}
 	if err := ensureWALMode(ctx, db, busyTimeout); err != nil {
 		_ = db.Close()
+		releaseOwnedLock()
 		return nil, fmt.Errorf("storage: enable wal mode: %w", err)
 	}
 	_ = os.Chmod(cleanPath, 0o600)
 
 	s := &Store{
-		db:     db,
-		dbPath: cleanPath,
+		db:       db,
+		dbPath:   cleanPath,
+		lock:     lock,
+		ownsLock: ownsLock,
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = s.Close()
@@ -238,10 +291,12 @@ func (s *Store) Close() error {
 	cancel()
 
 	closeErr := s.db.Close()
-	if closeErr != nil {
-		return errors.Join(closeErr, ckptErr)
+	var lockErr error
+	if s.ownsLock && s.lock != nil {
+		lockErr = s.lock.Release()
+		s.lock = nil
 	}
-	return ckptErr
+	return errors.Join(closeErr, ckptErr, lockErr)
 }
 
 // HealthCheck verifies the database connection is open and responsive.

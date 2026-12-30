@@ -766,4 +766,76 @@ func TestRunStartupFailuresAndShutdownTimeoutPropagation(t *testing.T) {
 		}
 		_ = s.Close()
 	})
+
+	t.Run("MaintenanceBackupAndRestoreCLI", func(t *testing.T) {
+		dataDir := t.TempDir()
+		env := baseEnv()
+		env["CADENCE_STORAGE_DATA_DIR"] = dataDir
+		env["CADENCE_STORAGE_BACKUP_RETENTION"] = "1"
+
+		// Help output works without starting Discord or HTTP.
+		var helpOut syncBuffer
+		if code := run(context.Background(), []string{"-h"}, func(k string) string { return env[k] }, &helpOut, nil); code != 0 {
+			t.Fatalf("run(-h) = %d, want 0", code)
+		}
+		if !strings.Contains(helpOut.String(), "cadence backup") || !strings.Contains(helpOut.String(), "cadence restore -backup") {
+			t.Fatalf("help output missing maintenance commands: %q", helpOut.String())
+		}
+
+		// Seed initial data.
+		dbPath := filepath.Join(dataDir, "cadence.db")
+		s, err := storage.Open(context.Background(), storage.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		vol := 65
+		if _, err := s.UpsertGuildSettings(context.Background(), storage.GuildSettings{GuildID: "555", DefaultVolume: &vol}); err != nil {
+			t.Fatalf("Upsert failed: %v", err)
+		}
+		_ = s.Close()
+
+		// Run cadence backup twice (retention=1 prunes the first).
+		var bOut syncBuffer
+		if code := run(context.Background(), []string{"backup"}, func(k string) string { return env[k] }, &bOut, nil); code != 0 {
+			t.Fatalf("run(backup #1) = %d (%s), want 0", code, bOut.String())
+		}
+		if code := run(context.Background(), []string{"backup"}, func(k string) string { return env[k] }, &bOut, nil); code != 0 {
+			t.Fatalf("run(backup #2) = %d (%s), want 0", code, bOut.String())
+		}
+
+		backups, err := filepath.Glob(filepath.Join(dataDir, "backups", "cadence-*.db"))
+		if err != nil || len(backups) != 1 {
+			t.Fatalf("backups = (%v, %v), want 1 retained backup", backups, err)
+		}
+
+		// Mutate DB then restore from the retained backup via CLI.
+		s2, err := storage.Open(context.Background(), storage.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open(s2) failed: %v", err)
+		}
+		newVol := 10
+		_, _ = s2.UpsertGuildSettings(context.Background(), storage.GuildSettings{GuildID: "555", DefaultVolume: &newVol})
+		_ = s2.Close()
+
+		var rOut syncBuffer
+		if code := run(context.Background(), []string{"restore", "-backup", backups[0]}, func(k string) string { return env[k] }, &rOut, nil); code != 0 {
+			t.Fatalf("run(restore) = %d (%s), want 0", code, rOut.String())
+		}
+
+		s3, err := storage.Open(context.Background(), storage.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("Open(s3) failed: %v", err)
+		}
+		defer func() { _ = s3.Close() }()
+		got, err := s3.GetGuildSettings(context.Background(), "555")
+		if err != nil || got.DefaultVolume == nil || *got.DefaultVolume != 65 {
+			t.Fatalf("restored volume = (%+v, %v), want 65", got, err)
+		}
+
+		// Missing -backup flag fails cleanly.
+		var errOut syncBuffer
+		if code := run(context.Background(), []string{"restore"}, func(k string) string { return env[k] }, &errOut, nil); code != 1 {
+			t.Fatalf("run(restore missing -backup) = %d, want 1", code)
+		}
+	})
 }

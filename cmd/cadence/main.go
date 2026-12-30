@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -101,6 +102,17 @@ func runWithFactories(
 	}
 	if stderr == nil {
 		stderr = io.Discard
+	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			printUsage(stderr)
+			return 0
+		case "backup":
+			return runBackupCommand(ctx, args[1:], getenv, stderr)
+		case "restore":
+			return runRestoreCommand(ctx, args[1:], getenv, stderr)
+		}
 	}
 	if newDAVE == nil {
 		newDAVE = dave.NewFactory
@@ -288,4 +300,143 @@ func shutdownResources(
 		}
 	}
 	return exitCode
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  cadence [flags]
+  cadence backup [flags]
+  cadence restore -backup <path> [flags]
+
+Maintenance Commands:
+  backup    Create a verified SQLite backup and apply configured retention.
+  restore   Perform an offline crash-safe restore from a verified backup file.
+
+Common Flags:
+  -config <path>          Path to YAML configuration file
+  -listen-addr <addr>     Observability HTTP listen address
+  -log-level <level>      Log level (debug, info, warn, error)
+  -log-format <format>    Log format (json, text)
+  -shutdown-timeout <d>   Graceful shutdown timeout
+
+Restore Flags:
+  -backup <path>          Path to the SQLite backup file to restore
+`)
+}
+
+func splitMaintenanceFlags(args []string, wantBackup bool) (backupPath string, configArgs []string, showHelp bool, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" || arg == "help" {
+			return "", nil, true, nil
+		}
+		if wantBackup && (arg == "-backup" || arg == "--backup") {
+			if i+1 >= len(args) {
+				return "", nil, false, fmt.Errorf("missing value for %s", arg)
+			}
+			i++
+			backupPath = strings.TrimSpace(args[i])
+			continue
+		}
+		if wantBackup && (strings.HasPrefix(arg, "-backup=") || strings.HasPrefix(arg, "--backup=")) {
+			_, val, _ := strings.Cut(arg, "=")
+			backupPath = strings.TrimSpace(val)
+			continue
+		}
+		configArgs = append(configArgs, arg)
+	}
+	return backupPath, configArgs, false, nil
+}
+
+func runBackupCommand(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	_, configArgs, showHelp, err := splitMaintenanceFlags(args, false)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence backup error: %v\n", err)
+		return 1
+	}
+	if showHelp {
+		_, _ = fmt.Fprintln(stderr, "Usage: cadence backup [-config <path>]")
+		return 0
+	}
+
+	cfg, err := config.Load(configArgs, getenv)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence configuration error: %v\n", err)
+		return 1
+	}
+	if !cfg.Storage.Enabled() {
+		_, _ = fmt.Fprintln(stderr, "cadence backup error: persistent storage is disabled (configure storage.data_dir or storage.db_path)")
+		return 1
+	}
+	if strings.TrimSpace(cfg.Storage.BackupDir) == "" {
+		_, _ = fmt.Fprintln(stderr, "cadence backup error: storage.backup_dir is required for backup")
+		return 1
+	}
+
+	store, err := storage.Open(ctx, storage.Options{
+		DBPath:      cfg.Storage.DBPath,
+		BusyTimeout: cfg.Storage.BusyTimeout,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence backup error: %v\n", err)
+		return 1
+	}
+
+	res, backupErr := store.Backup(ctx, cfg.Storage.BackupDir)
+	closeErr := store.Close()
+	if backupErr != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence backup error: %v\n", backupErr)
+		return 1
+	}
+	if closeErr != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence backup warning: store close error: %v\n", closeErr)
+		return 1
+	}
+
+	_, _ = fmt.Fprintf(stderr, "backup created: %s (size=%d schema_version=%d)\n", res.Path, res.Size, res.SchemaVersion)
+	if pruneRes, pruneErr := storage.PruneBackups(cfg.Storage.BackupDir, cfg.Storage.BackupRetention); pruneErr != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence backup warning: retention cleanup error: %v\n", pruneErr)
+	} else if len(pruneRes.Deleted) > 0 {
+		_, _ = fmt.Fprintf(stderr, "backup retention pruned %d old backup(s), kept %d\n", len(pruneRes.Deleted), pruneRes.Kept)
+	}
+	return 0
+}
+
+func runRestoreCommand(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	backupPath, configArgs, showHelp, err := splitMaintenanceFlags(args, true)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence restore error: %v\n", err)
+		return 1
+	}
+	if showHelp {
+		_, _ = fmt.Fprintln(stderr, "Usage: cadence restore -backup <path> [-config <path>]")
+		return 0
+	}
+	if backupPath == "" {
+		_, _ = fmt.Fprintln(stderr, "cadence restore error: -backup <path> is required")
+		return 1
+	}
+
+	cfg, err := config.Load(configArgs, getenv)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence configuration error: %v\n", err)
+		return 1
+	}
+	if !cfg.Storage.Enabled() {
+		_, _ = fmt.Fprintln(stderr, "cadence restore error: persistent storage is disabled (configure storage.data_dir or storage.db_path)")
+		return 1
+	}
+
+	res, err := storage.Restore(ctx, storage.RestoreOptions{
+		DBPath:      cfg.Storage.DBPath,
+		BackupPath:  backupPath,
+		BusyTimeout: cfg.Storage.BusyTimeout,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "cadence restore error: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stderr, "restore completed: %s (from=%s schema_version=%d recovered_interrupted=%t)\n",
+		res.DBPath, res.BackupPath, res.SchemaVersion, res.RecoveredInterrupted)
+	return 0
 }

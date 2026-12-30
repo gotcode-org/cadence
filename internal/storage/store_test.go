@@ -162,11 +162,12 @@ func TestStoreImmediateTransactionLockingAndContextCancellation(t *testing.T) {
 	}
 	defer func() { _ = s1.Close() }()
 
-	s2, err := Open(context.Background(), Options{DBPath: dbPath, BusyTimeout: 50 * time.Millisecond})
+	// Open a second raw SQLite connection to verify _txlock=immediate write-lock contention.
+	rawDB2, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, 50*time.Millisecond))
 	if err != nil {
-		t.Fatalf("Open(s2) failed: %v", err)
+		t.Fatalf("sql.Open(rawDB2) failed: %v", err)
 	}
-	defer func() { _ = s2.Close() }()
+	defer func() { _ = rawDB2.Close() }()
 
 	inTx := make(chan struct{})
 	releaseTx := make(chan struct{})
@@ -180,11 +181,9 @@ func TestStoreImmediateTransactionLockingAndContextCancellation(t *testing.T) {
 	}()
 	<-inTx
 
-	// Because _txlock=immediate is active, s2's immediate transaction cannot begin
-	// while s1 holds the write lock (even before s2 executes any write statement).
-	err2 := s2.WithImmediateTx(context.Background(), func(_ *sql.Tx) error {
-		return nil
-	})
+	// Because _txlock=immediate is active, rawDB2's immediate transaction cannot begin
+	// while s1 holds the write lock (even before rawDB2 executes any write statement).
+	_, err2 := rawDB2.BeginTx(context.Background(), nil)
 	if err2 == nil {
 		t.Fatal("expected busy error on second immediate transaction while first holds write lock")
 	}
@@ -350,22 +349,29 @@ func TestStoreConcurrentOpenOnFreshDatabase(t *testing.T) {
 	close(errs)
 	close(stores)
 
-	for err := range errs {
-		t.Fatalf("concurrent Open() failed: %v", err)
-	}
-
 	var opened []*Store
 	for s := range stores {
 		opened = append(opened, s)
-	}
-	if len(opened) != workers {
-		t.Fatalf("opened %d stores, want %d", len(opened), workers)
 	}
 	defer func() {
 		for _, s := range opened {
 			_ = s.Close()
 		}
 	}()
+	if len(opened) != 1 {
+		t.Fatalf("opened %d stores concurrently, want exactly 1 owner", len(opened))
+	}
+
+	lockedCount := 0
+	for err := range errs {
+		if !errors.Is(err, ErrDatabaseLocked) {
+			t.Fatalf("unexpected concurrent Open() error: %v, want ErrDatabaseLocked", err)
+		}
+		lockedCount++
+	}
+	if lockedCount != workers-1 {
+		t.Fatalf("ErrDatabaseLocked count = %d, want %d", lockedCount, workers-1)
+	}
 
 	ver, err := opened[0].SchemaVersion(context.Background())
 	if err != nil || ver != 1 {
@@ -377,6 +383,65 @@ func TestStoreConcurrentOpenOnFreshDatabase(t *testing.T) {
 		DefaultVolume: &vol,
 	}); err != nil {
 		t.Fatalf("UpsertGuildSettings after concurrent Open failed: %v", err)
+	}
+
+	// Closing the owner releases the lock so a subsequent Open succeeds.
+	if err := opened[0].Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+	opened = nil
+	reopened, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("reopen after Close failed: %v", err)
+	}
+	_ = reopened.Close()
+}
+
+func TestStoreDBLockSymlinkCanonicalizationAndBorrowedOwnership(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.MkdirAll(realDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll error: %v", err)
+	}
+	linkDir := filepath.Join(root, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	realDB := filepath.Join(realDir, "cadence.db")
+	linkDB := filepath.Join(linkDir, "cadence.db")
+	s, err := Open(context.Background(), Options{DBPath: realDB})
+	if err != nil {
+		t.Fatalf("Open(realDB) failed: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Opening via symlinked directory resolves to the same canonical lock and returns ErrDatabaseLocked.
+	if _, err := Open(context.Background(), Options{DBPath: linkDB}); !errors.Is(err, ErrDatabaseLocked) {
+		t.Fatalf("Open(linkDB) = %v, want ErrDatabaseLocked", err)
+	}
+
+	// Dangling symlink must fail loudly rather than silently canonicalizing.
+	dangling := filepath.Join(root, "dangling.db")
+	if err := os.Symlink(filepath.Join(root, "missing-target"), dangling); err == nil {
+		if _, err := canonicalDBPath(dangling); err == nil {
+			t.Fatal("expected error from canonicalDBPath on dangling symlink")
+		}
+	}
+
+	// Borrowed-lock Store closure must not release the underlying lock.
+	borrowed, err := openWithBorrowedLock(context.Background(), Options{DBPath: realDB}, s.lock)
+	if err != nil {
+		t.Fatalf("openWithBorrowedLock failed: %v", err)
+	}
+	if err := borrowed.Close(); err != nil {
+		t.Fatalf("borrowed.Close() failed: %v", err)
+	}
+	if !s.lock.isHeld() {
+		t.Fatal("borrowed.Close() released owner lock")
+	}
+	if _, err := Open(context.Background(), Options{DBPath: realDB}); !errors.Is(err, ErrDatabaseLocked) {
+		t.Fatalf("Open after borrowed.Close() = %v, want ErrDatabaseLocked", err)
 	}
 }
 

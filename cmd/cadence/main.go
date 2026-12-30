@@ -190,6 +190,7 @@ func runWithFactories(
 		},
 		MediaRootDir:  cfg.Media.RootDir,
 		FFmpegPath:    cfg.Media.FFmpegPath,
+		FFprobePath:   cfg.Media.FFprobePath,
 		ClientFactory: newClient,
 		DAVEFactory:   newDAVE,
 	})

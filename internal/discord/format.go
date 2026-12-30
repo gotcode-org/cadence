@@ -20,6 +20,7 @@ package discord
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -34,15 +35,59 @@ func sanitizeCodeBlockText(s string) string {
 	return strings.ReplaceAll(s, "```", "` ` `")
 }
 
+// safeInlineText strips control characters (including CR/LF) and neutralizes
+// triple backticks so untrusted metadata cannot corrupt Discord fenced blocks.
+func safeInlineText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return sanitizeCodeBlockText(strings.TrimSpace(b.String()))
+}
+
 // safeFilename formats a track filename for display inside a fenced code block.
 func safeFilename(name string) string {
-	s := strings.ReplaceAll(name, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.TrimSpace(s)
+	s := safeInlineText(name)
 	if s == "" {
 		return "unknown"
 	}
-	return sanitizeCodeBlockText(s)
+	return s
+}
+
+func formatTrackDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	totalSec := int64(d.Round(time.Second) / time.Second)
+	if totalSec <= 0 {
+		return ""
+	}
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+func trackDisplayTitle(t QueueTrack) string {
+	if title := safeInlineText(t.Spec.Metadata.Title); title != "" {
+		return title
+	}
+	if name := safeInlineText(t.Spec.DisplayName); name != "" {
+		return name
+	}
+	return "unknown"
+}
+
+func trackRequesterName(t QueueTrack) string {
+	return safeInlineText(t.RequestedByName)
 }
 
 // truncateUTF8 returns s truncated to at most maxBytes without splitting a UTF-8 rune.
@@ -174,24 +219,92 @@ func playbackStatusLabel(st PlaybackState) string {
 	}
 }
 
+func formatTrackSummaryLine(t QueueTrack) string {
+	var b strings.Builder
+	b.WriteString(trackDisplayTitle(t))
+	if artist := safeInlineText(t.Spec.Metadata.Artist); artist != "" {
+		b.WriteString(" — ")
+		b.WriteString(artist)
+	}
+	if dur := formatTrackDuration(t.Spec.Metadata.Duration); dur != "" {
+		fmt.Fprintf(&b, " (%s)", dur)
+	}
+	if req := trackRequesterName(t); req != "" {
+		fmt.Fprintf(&b, " [req: %s]", req)
+	}
+	return b.String()
+}
+
+func formatTrackDetailsBlock(id, heading string, t QueueTrack, pctx PlaybackContext, status, upNext string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s— %s\n\n", identityPrefix(id), heading)
+	fmt.Fprintf(&b, "Title:      %s", trackDisplayTitle(t))
+	if artist := safeInlineText(t.Spec.Metadata.Artist); artist != "" {
+		fmt.Fprintf(&b, "\nArtist:     %s", artist)
+	}
+	if album := safeInlineText(t.Spec.Metadata.Album); album != "" {
+		fmt.Fprintf(&b, "\nAlbum:      %s", album)
+	}
+	if dur := formatTrackDuration(t.Spec.Metadata.Duration); dur != "" {
+		fmt.Fprintf(&b, "\nDuration:   %s", dur)
+	}
+	if provider := safeInlineText(t.Spec.Metadata.Provider); provider != "" {
+		fmt.Fprintf(&b, "\nSource:     %s", provider)
+	}
+	if srcURL := safeInlineText(t.Spec.Metadata.SourceURL); srcURL != "" {
+		fmt.Fprintf(&b, "\nURL:        %s", srcURL)
+	}
+	if req := trackRequesterName(t); req != "" {
+		fmt.Fprintf(&b, "\nRequested:  %s", req)
+	}
+	if ch := safeInlineText(pctx.ChannelName); ch != "" {
+		fmt.Fprintf(&b, "\nChannel:    %s", ch)
+	}
+	if status != "" {
+		fmt.Fprintf(&b, "\nStatus:     %s", status)
+	}
+	if upNext != "" {
+		fmt.Fprintf(&b, "\nUp next:    %s", upNext)
+	}
+	return wrapCodeBlock(b.String())
+}
+
+// formatPlayStartedResponse renders the `!play` / `/play` response when a track starts immediately.
+func formatPlayStartedResponse(id string, res EnqueueResult, pctx PlaybackContext) string {
+	return formatTrackDetailsBlock(id, "NOW PLAYING", res.Track, pctx, "", "")
+}
+
+// formatPlayQueuedResponse renders the `!play` / `/play` response when a track is queued.
+func formatPlayQueuedResponse(id string, res EnqueueResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Queued #%d: %s", res.Position, trackDisplayTitle(res.Track))
+	if dur := formatTrackDuration(res.Track.Spec.Metadata.Duration); dur != "" {
+		fmt.Fprintf(&b, " (%s)", dur)
+	}
+	if req := trackRequesterName(res.Track); req != "" {
+		fmt.Fprintf(&b, " — requested by %s", req)
+	}
+	return formatIdentityMessage(id, b.String())
+}
+
 // formatNowPlayingResponse renders the `!np` / `/nowplaying` fenced `text` block.
-func formatNowPlayingResponse(id string, snap PlaybackSnapshot) string {
+func formatNowPlayingResponse(id string, snap PlaybackSnapshot, pctx PlaybackContext) string {
 	if snap.Current == nil {
 		return formatIdentityMessage(id, "Nothing is currently playing.")
 	}
-	body := fmt.Sprintf(
-		"%s— NOW PLAYING\n\nTrack:    %s\nStatus:   %s\nUp next:  %s",
-		identityPrefix(id),
-		safeFilename(snap.Current.Spec.DisplayName),
+	return formatTrackDetailsBlock(
+		id,
+		"NOW PLAYING",
+		*snap.Current,
+		pctx,
 		playbackStatusLabel(snap.State),
 		pluralTracks(len(snap.Queue)),
 	)
-	return wrapCodeBlock(body)
 }
 
 // formatQueueResponse renders the `!queue` / `/queue` fenced `text` block,
 // cleanly truncating long queues while preserving omitted counts and total tracks.
-func formatQueueResponse(id string, snap PlaybackSnapshot) string {
+func formatQueueResponse(id string, snap PlaybackSnapshot, pctx PlaybackContext) string {
 	if snap.Current == nil && len(snap.Queue) == 0 {
 		return formatIdentityMessage(id, "Playback queue is empty.")
 	}
@@ -201,7 +314,11 @@ func formatQueueResponse(id string, snap PlaybackSnapshot) string {
 	total := len(snap.Queue)
 	if snap.Current != nil {
 		total++
-		fmt.Fprintf(&b, "\nNOW PLAYING (%s)\n  %s", playbackStatusLabel(snap.State), safeFilename(snap.Current.Spec.DisplayName))
+		header := playbackStatusLabel(snap.State)
+		if ch := safeInlineText(pctx.ChannelName); ch != "" {
+			header = fmt.Sprintf("%s, %s", header, ch)
+		}
+		fmt.Fprintf(&b, "\nNOW PLAYING (%s)\n  %s", header, formatTrackSummaryLine(*snap.Current))
 	} else {
 		fmt.Fprintf(&b, "\nSTATUS\n  %s", playbackStatusLabel(snap.State))
 	}
@@ -218,7 +335,7 @@ func formatQueueResponse(id string, snap PlaybackSnapshot) string {
 	fmt.Fprintf(&b, "\n\nUP NEXT (%d)", len(snap.Queue))
 	shown := 0
 	for i := 0; i < len(snap.Queue) && i < maxDisplay; i++ {
-		line := fmt.Sprintf("\n  %d. %s", i+1, safeFilename(snap.Queue[i].Spec.DisplayName))
+		line := fmt.Sprintf("\n  %d. %s", i+1, formatTrackSummaryLine(snap.Queue[i]))
 		remaining := len(snap.Queue) - (i + 1)
 		omitNotice := ""
 		if remaining > 0 {

@@ -62,7 +62,7 @@ var commandCatalog = []CommandDef{
 		PrefixUsage: "!np (or !nowplaying)",
 		SlashUsage:  "/nowplaying",
 		Summary:     "Show the currently playing track and playback state.",
-		Details:     "Displays the active track, whether playback is playing or paused, and how many tracks are waiting in the queue.",
+		Details:     "Displays the active track's available metadata (title, artist, album, duration), requester, voice channel, playback state, and upcoming queue count.",
 		Slash:       true,
 	},
 	{

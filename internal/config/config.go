@@ -211,10 +211,11 @@ type ObservabilityConfig struct {
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
 }
 
-// MediaConfig holds local media directory and external FFmpeg decoder settings.
+// MediaConfig holds local media directory and external FFmpeg/FFprobe settings.
 type MediaConfig struct {
-	RootDir    string `yaml:"root_dir"`
-	FFmpegPath string `yaml:"ffmpeg_path"`
+	RootDir     string `yaml:"root_dir"`
+	FFmpegPath  string `yaml:"ffmpeg_path"`
+	FFprobePath string `yaml:"ffprobe_path"`
 }
 
 // Config is the validated top-level Cadence application configuration.
@@ -305,6 +306,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Group("media",
 			slog.String("root_dir", strings.TrimSpace(c.Media.RootDir)),
 			slog.String("ffmpeg_path", strings.TrimSpace(c.Media.FFmpegPath)),
+			slog.String("ffprobe_path", strings.TrimSpace(c.Media.FFprobePath)),
 		),
 	)
 }
@@ -564,6 +566,9 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	if v := getenv("CADENCE_MEDIA_FFMPEG_PATH"); v != "" {
 		cfg.Media.FFmpegPath = strings.TrimSpace(v)
 	}
+	if v := getenv("CADENCE_MEDIA_FFPROBE_PATH"); v != "" {
+		cfg.Media.FFprobePath = strings.TrimSpace(v)
+	}
 	return nil
 }
 
@@ -664,6 +669,7 @@ func (c *Config) Validate() error {
 
 	c.Media.RootDir = strings.TrimSpace(c.Media.RootDir)
 	c.Media.FFmpegPath = strings.TrimSpace(c.Media.FFmpegPath)
+	c.Media.FFprobePath = strings.TrimSpace(c.Media.FFprobePath)
 	if c.Media.RootDir != "" {
 		if strings.ContainsRune(c.Media.RootDir, '\x00') {
 			return fmt.Errorf("%w: media.root_dir contains null byte", ErrInvalidConfig)

@@ -764,3 +764,111 @@ func TestPlaybackManagerWithRealGuildSessionMovePreservesQueue(t *testing.T) {
 		return s.State == PlaybackIdle && s.Current == nil && len(s.Queue) == 0
 	}, "return to PlaybackIdle after t2 EOF")
 }
+
+func TestPlaybackMetadataAndRequesterPlumbing(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	pm, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.DisplayName}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = pm.Shutdown(context.Background()) }()
+
+	const guildID snowflake.ID = 9001
+	m1 := audio.TrackMetadata{
+		Title:    "Digital Love",
+		Artist:   "Daft Punk",
+		Album:    "Discovery",
+		Duration: 301 * time.Second,
+		Provider: "local",
+	}
+	m2 := audio.TrackMetadata{
+		Title:    "fallback_two.flac",
+		Provider: "local",
+	}
+
+	r1, err := pm.Play(context.Background(), guildID, TrackSpec{
+		Source:          "/media/t1.mp3",
+		Metadata:        m1,
+		RequestedBy:     111,
+		RequestedByName: "Alice",
+	})
+	if err != nil {
+		t.Fatalf("Play(t1) error: %v", err)
+	}
+	r2, err := pm.Play(context.Background(), guildID, TrackSpec{
+		Source:          "/media/t2.flac",
+		Metadata:        m2,
+		RequestedBy:     222,
+		RequestedByName: "Bob",
+	})
+	if err != nil {
+		t.Fatalf("Play(t2) error: %v", err)
+	}
+
+	snap := pm.Snapshot(guildID)
+	if snap.Current == nil || snap.Current.Spec.Metadata != m1 || snap.Current.RequestedByName != "Alice" || snap.Current.Spec.RequestedBy != 111 {
+		t.Fatalf("unexpected current track metadata/requester: %+v", snap.Current)
+	}
+	if len(snap.Queue) != 1 || snap.Queue[0].Spec.Metadata != m2 || snap.Queue[0].RequestedByName != "Bob" || snap.Queue[0].Spec.RequestedBy != 222 {
+		t.Fatalf("unexpected queued track metadata/requester: %+v", snap.Queue)
+	}
+
+	pm.OnTrackEnded(guildID, r1.Track.ID, voice.TrackEndEOF, nil)
+	waitForCondition(t, time.Second, func() bool {
+		s := pm.Snapshot(guildID)
+		return s.Current != nil && s.Current.ID == r2.Track.ID
+	}, "advance to t2")
+
+	snap2 := pm.Snapshot(guildID)
+	if snap2.Current.Spec.Metadata != m2 || snap2.Current.RequestedByName != "Bob" || snap2.Current.Spec.RequestedBy != 222 {
+		t.Fatalf("after advance, metadata/requester leaked or mismatched: %+v", snap2.Current)
+	}
+}
+
+func TestChannelNameAndPlaybackContextLifecycle(t *testing.T) {
+	var nilClient *Client
+	if got := nilClient.ChannelName(0); got != "" {
+		t.Fatalf("nilClient.ChannelName(0) = %q, want empty", got)
+	}
+	if got := nilClient.ChannelName(445566); got != "#445566" {
+		t.Fatalf("nilClient.ChannelName(445566) = %q, want #445566", got)
+	}
+
+	mediaDir := t.TempDir()
+	reg, _ := makeReadyRegistry(t, mediaDir, "bot1")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	bot1, _ := reg.Identity("bot1")
+	router := reg.router
+
+	voiceCh := snowflake.ID(7001)
+	sessState := voice.StateConnected
+	hasSession := true
+	router.sessionStateFn = func(_ *BotIdentity, _ snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+		return sessState, voiceCh, hasSession
+	}
+
+	ctx1 := router.resolvePlaybackContext(bot1, 10)
+	if ctx1.GuildID != 10 || ctx1.ChannelID != 7001 || ctx1.ChannelName != "#7001" || ctx1.IdentityID != "bot1" {
+		t.Fatalf("unexpected connected playback context: %+v", ctx1)
+	}
+
+	// Simulate channel Move and Moving state: context follows actual voice channel.
+	voiceCh = 7002
+	sessState = voice.StateMoving
+	ctx2 := router.resolvePlaybackContext(bot1, 10)
+	if ctx2.ChannelID != 7002 || ctx2.ChannelName != "#7002" {
+		t.Fatalf("unexpected moved/reconnecting playback context: %+v", ctx2)
+	}
+
+	// Simulate Leave / disconnected session: ChannelID/Name clear cleanly.
+	hasSession = false
+	ctx3 := router.resolvePlaybackContext(bot1, 10)
+	if ctx3.ChannelID != 0 || ctx3.ChannelName != "" {
+		t.Fatalf("expected cleared voice channel when session absent, got %+v", ctx3)
+	}
+}

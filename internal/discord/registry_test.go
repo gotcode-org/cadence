@@ -712,7 +712,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 
 	// Prefix !play on Channel A -> bot1 plays a.mp3, queues b.mp3.
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play a.mp3"))
-	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1] Playing: a.mp3") {
+	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1] — NOW PLAYING") || !strings.Contains(m.text, "a.mp3") {
 		t.Fatalf("!play a.mp3 = %+v", m)
 	}
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play b.mp3"))
@@ -722,7 +722,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 
 	// Slash /play on Channel B invoked on bot2 -> bot2 owns Channel B and responds via bot2.
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 22, "play", "file", "c.mp3"))
-	if s := <-slashCh; s.source != bot2.Client || !s.deferred || !strings.Contains(s.text, "[bot2] Playing: c.mp3") {
+	if s := <-slashCh; s.source != bot2.Client || !s.deferred || !strings.Contains(s.text, "[bot2] — NOW PLAYING") || !strings.Contains(s.text, "c.mp3") {
 		t.Fatalf("/play c.mp3 = %+v", s)
 	}
 
@@ -745,7 +745,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 	}{
 		{"!pause", "[bot1] Playback paused."},
 		{"!resume", "[bot1] Playback resumed."},
-		{"!skip", "[bot1] Skipped a.mp3 -> Playing: b.mp3"},
+		{"!skip", "[bot1] Skipped a.mp3 -> Now playing: b.mp3"},
 		{"!clear", "[bot1] Playback queue is already empty."},
 		{"!stop", "[bot1] Playback stopped."},
 		{"!leave", "[bot1] Left voice channel."},

@@ -79,10 +79,14 @@ func (s PlaybackState) String() string {
 }
 
 // TrackSpec describes a queued track before its audio.TrackSource is opened.
+// Metadata holds provider-neutral media properties; RequestedBy and RequestedByName
+// carry per-request attribution kept separate from TrackMetadata.
 type TrackSpec struct {
-	Source      string
-	DisplayName string
-	RequestedBy snowflake.ID
+	Source          string
+	DisplayName     string
+	Metadata        audio.TrackMetadata
+	RequestedBy     snowflake.ID
+	RequestedByName string
 }
 
 // TrackOpener opens an audio.TrackSource for a TrackSpec.
@@ -107,9 +111,20 @@ func LocalFileTrackOpener(ffmpegPath string) TrackOpener {
 
 // QueueTrack represents a uniquely identified track within a guild queue.
 type QueueTrack struct {
-	ID          uint64
-	Spec        TrackSpec
-	RequestedAt time.Time
+	ID              uint64
+	Spec            TrackSpec
+	RequestedByName string
+	RequestedAt     time.Time
+}
+
+// PlaybackContext describes the transient guild, voice channel, and bot identity
+// context where playback occurs. It is resolved live from session state rather than
+// stored inside TrackMetadata.
+type PlaybackContext struct {
+	GuildID     snowflake.ID
+	ChannelID   snowflake.ID
+	ChannelName string
+	IdentityID  string
 }
 
 // PlaybackSnapshot holds a concurrency-safe deep copy of a guild's playback state.
@@ -296,7 +311,14 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		return EnqueueResult{}, ErrInvalidTrack
 	}
 	if strings.TrimSpace(spec.DisplayName) == "" {
-		spec.DisplayName = spec.Source
+		if title := strings.TrimSpace(spec.Metadata.Title); title != "" {
+			spec.DisplayName = title
+		} else {
+			spec.DisplayName = spec.Source
+		}
+	}
+	if strings.TrimSpace(spec.Metadata.Title) == "" {
+		spec.Metadata.Title = spec.DisplayName
 	}
 
 	doneOp, err := m.admitOp()
@@ -317,9 +339,10 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 	gp.mu.Lock()
 	gp.nextTrackID++
 	track := QueueTrack{
-		ID:          gp.nextTrackID,
-		Spec:        spec,
-		RequestedAt: m.nowFn(),
+		ID:              gp.nextTrackID,
+		Spec:            spec,
+		RequestedByName: strings.TrimSpace(spec.RequestedByName),
+		RequestedAt:     m.nowFn(),
 	}
 	if gp.current != nil {
 		if len(gp.queue) >= m.maxQueueLen {

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -198,7 +199,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	)
 	if commandsEnabled {
 		botOpts = append(botOpts, bot.WithCacheConfigOpts(
-			cache.WithCaches(cache.FlagVoiceStates),
+			cache.WithCaches(cache.FlagVoiceStates|cache.FlagChannels),
 		))
 	}
 	if opts.Gateway != nil {
@@ -662,6 +663,22 @@ func (c *Client) VoiceState(guildID, userID snowflake.ID) (disgodiscord.VoiceSta
 		return disgodiscord.VoiceState{}, false
 	}
 	return c.raw.Caches.VoiceState(guildID, userID)
+}
+
+// ChannelName returns the cached voice/stage channel name formatted as "#name",
+// or "#<id>" when the channel is unavailable or unnamed in the cache.
+func (c *Client) ChannelName(channelID snowflake.ID) string {
+	if channelID == 0 {
+		return ""
+	}
+	if c != nil && c.raw != nil {
+		if ch, ok := c.raw.Caches.GuildAudioChannel(channelID); ok {
+			if name := strings.TrimSpace(ch.Name()); name != "" {
+				return "#" + name
+			}
+		}
+	}
+	return fmt.Sprintf("#%d", channelID)
 }
 
 // Reply sends a text message to channelID using this client's REST client.

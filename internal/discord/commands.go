@@ -216,6 +216,7 @@ type CommandRouter struct {
 	clearSrcFn     func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
 	sessionStateFn func(id *BotIdentity, guildID snowflake.ID) (voice.SessionState, snowflake.ID, bool)
 	playbackFn     func(id *BotIdentity) *PlaybackManager
+	probeMetaFn    func(ctx context.Context, path string) audio.TrackMetadata
 	respondFn      func(source *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error
 	deferFn        func(source *Client, e *events.ApplicationCommandInteractionCreate) error
 	updateRespFn   func(source *Client, e *events.ApplicationCommandInteractionCreate, content string) error
@@ -227,6 +228,7 @@ type commandRequest struct {
 	GuildID       snowflake.ID
 	TextChannelID snowflake.ID
 	AuthorID      snowflake.ID
+	AuthorName    string
 	IsSlash       bool
 }
 
@@ -236,7 +238,8 @@ type commandOutcome struct {
 	Ephemeral bool
 }
 
-func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, version string) *CommandRouter {
+func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, version string) *CommandRouter {
+	trimmedProbe := strings.TrimSpace(ffprobePath)
 	return &CommandRouter{
 		registry:     reg,
 		mediaRootDir: strings.TrimSpace(mediaRootDir),
@@ -286,6 +289,12 @@ func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, version string
 				return nil
 			}
 			return id.Client.playback
+		},
+		probeMetaFn: func(ctx context.Context, path string) audio.TrackMetadata {
+			return audio.ProbeLocalMetadata(ctx, path, audio.ProbeOptions{
+				FFprobePath: trimmedProbe,
+				FFmpegPath:  ffmpegPath,
+			})
 		},
 		respondFn: func(_ *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
@@ -351,6 +360,7 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 	guildID := e.GuildID
 	channelID := e.ChannelID
 	authorID := author.ID
+	authorName := effectiveMessageAuthorName(author, e.Message.Member)
 
 	go func() {
 		defer done()
@@ -363,6 +373,7 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 			GuildID:       guildID,
 			TextChannelID: channelID,
 			AuthorID:      authorID,
+			AuthorName:    authorName,
 			IsSlash:       false,
 		})
 		if out.Message != "" {
@@ -403,6 +414,7 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	}
 	guildID := *guildIDPtr
 	authorID := e.User().ID
+	authorName := effectiveInteractionUserName(e.User(), e.Member())
 
 	req := commandRequest{
 		Command:       cmd,
@@ -410,6 +422,7 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 		GuildID:       guildID,
 		TextChannelID: e.Channel().ID(),
 		AuthorID:      authorID,
+		AuthorName:    authorName,
 		IsSlash:       true,
 	}
 
@@ -503,7 +516,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 		if req.IsSlash {
 			preferred = source.identityID
 		}
-		return r.runPlay(ctx, req.GuildID, targetChannel, req.AuthorID, req.Arg, req.IsSlash, preferred)
+		return r.runPlay(ctx, req.GuildID, targetChannel, req.AuthorID, req.AuthorName, req.Arg, req.IsSlash, preferred)
 	case "nowplaying":
 		return r.runNowPlaying(req.GuildID, targetChannel)
 	case "queue":
@@ -643,7 +656,7 @@ func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel sno
 	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Left voice channel.")}
 }
 
-func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, relPath string, isSlash bool, preferredID string) commandOutcome {
+func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, relPath string, isSlash bool, preferredID string) commandOutcome {
 	if relPath == "" {
 		usage := "Usage: !play <local-file>"
 		if isSlash {
@@ -656,6 +669,16 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 		return commandOutcome{Message: formatIdentityError("", "Invalid media file.", err), Ephemeral: true}
 	}
 
+	var meta audio.TrackMetadata
+	if r.probeMetaFn != nil {
+		meta = r.probeMetaFn(ctx, absPath)
+	} else {
+		meta = audio.TrackMetadata{
+			Title:    filepath.Base(absPath),
+			Provider: "local",
+		}
+	}
+
 	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
 	if err != nil {
 		return commandOutcome{Message: formatIdentityErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), Ephemeral: true}
@@ -663,9 +686,11 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 
 	if pb := r.playbackFn(id); pb != nil {
 		res, err := pb.Play(ctx, guildID, TrackSpec{
-			Source:      absPath,
-			DisplayName: filepath.Base(absPath),
-			RequestedBy: authorID,
+			Source:          absPath,
+			DisplayName:     filepath.Base(absPath),
+			Metadata:        meta,
+			RequestedBy:     authorID,
+			RequestedByName: authorName,
 		})
 		if err != nil {
 			if errors.Is(err, ErrQueueFull) {
@@ -673,11 +698,10 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 			}
 			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to play track.", err), Ephemeral: true}
 		}
-		name := safeFilename(res.Track.Spec.DisplayName)
 		if res.StartedNow {
-			return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Playing: %s", name))}
+			return commandOutcome{Target: id, Message: formatPlayStartedResponse(id.ID, res, r.resolvePlaybackContext(id, guildID))}
 		}
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Queued #%d: %s", res.Position, name))}
+		return commandOutcome{Target: id, Message: formatPlayQueuedResponse(id.ID, res)}
 	}
 
 	// Fallback path for unit tests constructing CommandRouter without PlaybackManager.
@@ -708,7 +732,7 @@ func (r *CommandRouter) runNowPlaying(guildID, targetChannel snowflake.ID) comma
 	}
 	return commandOutcome{
 		Target:  id,
-		Message: formatNowPlayingResponse(id.ID, pb.Snapshot(guildID)),
+		Message: formatNowPlayingResponse(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)),
 	}
 }
 
@@ -723,7 +747,7 @@ func (r *CommandRouter) runQueue(guildID, targetChannel snowflake.ID) commandOut
 	}
 	return commandOutcome{
 		Target:  id,
-		Message: formatQueueResponse(id.ID, pb.Snapshot(guildID)),
+		Message: formatQueueResponse(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)),
 	}
 }
 
@@ -740,17 +764,22 @@ func (r *CommandRouter) runSkip(ctx context.Context, guildID, targetChannel snow
 	if skipped == nil && err == nil {
 		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing.")}
 	}
+	skippedTitle := trackDisplayTitle(*skipped)
 	if err != nil {
 		if next != nil {
-			summary := fmt.Sprintf("Skipped %s -> Playing: %s (with warning).", safeFilename(skipped.Spec.DisplayName), safeFilename(next.Spec.DisplayName))
+			summary := fmt.Sprintf("Skipped %s -> Now playing: %s (with warning).", skippedTitle, trackDisplayTitle(*next))
 			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, summary, err), Ephemeral: true}
 		}
 		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to skip track.", err), Ephemeral: true}
 	}
 	if next != nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Skipped %s -> Playing: %s", safeFilename(skipped.Spec.DisplayName), safeFilename(next.Spec.DisplayName)))}
+		nextLine := fmt.Sprintf("Skipped %s -> Now playing: %s", skippedTitle, trackDisplayTitle(*next))
+		if req := trackRequesterName(*next); req != "" {
+			nextLine = fmt.Sprintf("%s (req: %s)", nextLine, req)
+		}
+		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, nextLine)}
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Skipped %s (queue is now empty).", safeFilename(skipped.Spec.DisplayName)))}
+	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Skipped %s (queue is now empty).", skippedTitle))}
 }
 
 func (r *CommandRouter) runPause(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
@@ -833,6 +862,46 @@ func (r *CommandRouter) runStop(ctx context.Context, guildID, targetChannel snow
 		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to stop playback.", err), Ephemeral: true}
 	}
 	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback stopped.")}
+}
+
+func (r *CommandRouter) resolvePlaybackContext(id *BotIdentity, guildID snowflake.ID) PlaybackContext {
+	pctx := PlaybackContext{GuildID: guildID}
+	if id == nil {
+		return pctx
+	}
+	pctx.IdentityID = id.ID
+	if r.sessionStateFn == nil {
+		return pctx
+	}
+	st, ch, ok := r.sessionStateFn(id, guildID)
+	if !ok || ch == 0 || (st != voice.StateConnected && st != voice.StateMoving) {
+		return pctx
+	}
+	pctx.ChannelID = ch
+	if id.Client != nil {
+		pctx.ChannelName = id.Client.ChannelName(ch)
+	} else {
+		pctx.ChannelName = fmt.Sprintf("#%d", ch)
+	}
+	return pctx
+}
+
+func effectiveMessageAuthorName(author disgodiscord.User, member *disgodiscord.Member) string {
+	if member != nil {
+		if name := strings.TrimSpace(member.EffectiveName()); name != "" {
+			return name
+		}
+	}
+	return strings.TrimSpace(author.EffectiveName())
+}
+
+func effectiveInteractionUserName(user disgodiscord.User, member *disgodiscord.ResolvedMember) string {
+	if member != nil {
+		if name := strings.TrimSpace(member.EffectiveName()); name != "" {
+			return name
+		}
+	}
+	return strings.TrimSpace(user.EffectiveName())
 }
 
 func replyClient(source *Client, id *BotIdentity) *Client {

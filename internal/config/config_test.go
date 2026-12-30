@@ -121,6 +121,7 @@ media:
 		"CADENCE_VOICE_CLOSE_TIMEOUT":      "6s",
 		"CADENCE_VOICE_DAVE_READY_TIMEOUT": "18s",
 		"CADENCE_MEDIA_FFMPEG_PATH":        "/opt/bin/ffmpeg",
+		"CADENCE_MEDIA_FFPROBE_PATH":       "/opt/bin/ffprobe",
 	}
 	getenv := func(k string) string { return env[k] }
 
@@ -168,6 +169,9 @@ media:
 	}
 	if cfg.Media.FFmpegPath != "/opt/bin/ffmpeg" {
 		t.Fatalf("Media.FFmpegPath = %q, want env override /opt/bin/ffmpeg", cfg.Media.FFmpegPath)
+	}
+	if cfg.Media.FFprobePath != "/opt/bin/ffprobe" {
+		t.Fatalf("Media.FFprobePath = %q, want env override /opt/bin/ffprobe", cfg.Media.FFprobePath)
 	}
 
 	// -config flag overrides CADENCE_CONFIG.

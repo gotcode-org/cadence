@@ -70,6 +70,7 @@ type RegistryOptions struct {
 	DAVE          dave.FactoryOptions
 	MediaRootDir  string
 	FFmpegPath    string
+	FFprobePath   string
 	ClientFactory func(ClientOptions) (*Client, error)
 	DAVEFactory   func(dave.FactoryOptions) (*dave.Factory, error)
 }
@@ -332,7 +333,7 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 
 	mediaRoot := strings.TrimSpace(opts.MediaRootDir)
 	if mediaRoot != "" {
-		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.Version)
+		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.FFprobePath, opts.Version)
 	}
 
 	for _, spec := range opts.Identities {

@@ -25,9 +25,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
 
 	"gotcode.org/gotcode/cadence/internal/audio"
@@ -65,7 +67,7 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 	})
 
 	t.Run("NowPlayingIdleAndActive", func(t *testing.T) {
-		idle := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{State: PlaybackIdle})
+		idle := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{State: PlaybackIdle}, PlaybackContext{})
 		assertValidFencedText(t, idle)
 		if !strings.Contains(idle, "[Music Bot 1] Nothing is currently playing.") {
 			t.Fatalf("unexpected idle response:\n%s", idle)
@@ -74,21 +76,58 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 		active := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{
 			State: PlaybackPlaying,
 			Current: &QueueTrack{
-				Spec: TrackSpec{DisplayName: "01_my *special* `track` ```mix```.mp3"},
+				Spec: TrackSpec{
+					DisplayName: "01_my *special* `track` ```mix```.mp3",
+					Metadata: audio.TrackMetadata{
+						Title:    "01_my *special*\n`track` ```mix```\x00.mp3",
+						Artist:   "Synth\rArtist",
+						Album:    "Night Album",
+						Duration: 185 * time.Second,
+						Provider: "local",
+					},
+				},
+				RequestedByName: "Alice\nAdmin",
 			},
 			Queue: []QueueTrack{{ID: 2}},
+		}, PlaybackContext{
+			GuildID:     1,
+			ChannelID:   50,
+			ChannelName: "#music-1",
+			IdentityID:  "Music Bot 1",
 		})
 		assertValidFencedText(t, active)
 		if !strings.Contains(active, "[Music Bot 1] — NOW PLAYING") ||
-			!strings.Contains(active, "Status:   Playing") ||
-			!strings.Contains(active, "Up next:  1 track") ||
-			!strings.Contains(active, "01_my *special* `track` ` ` `mix` ` `.mp3") {
+			!strings.Contains(active, "Title:      01_my *special* `track` ` ` `mix` ` ` .mp3") ||
+			!strings.Contains(active, "Artist:     Synth Artist") ||
+			!strings.Contains(active, "Album:      Night Album") ||
+			!strings.Contains(active, "Duration:   03:05") ||
+			!strings.Contains(active, "Source:     local") ||
+			!strings.Contains(active, "Requested:  Alice Admin") ||
+			!strings.Contains(active, "Channel:    #music-1") ||
+			!strings.Contains(active, "Status:     Playing") ||
+			!strings.Contains(active, "Up next:    1 track") {
 			t.Fatalf("unexpected active nowplaying response:\n%s", active)
+		}
+
+		partial := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{
+			State: PlaybackPlaying,
+			Current: &QueueTrack{
+				Spec: TrackSpec{
+					DisplayName: "demo.wav",
+					Metadata:    audio.TrackMetadata{Title: "demo.wav", Provider: "local"},
+				},
+			},
+		}, PlaybackContext{})
+		assertValidFencedText(t, partial)
+		if strings.Contains(partial, "Artist:") || strings.Contains(partial, "Album:") ||
+			strings.Contains(partial, "Duration:") || strings.Contains(partial, "Requested:") ||
+			strings.Contains(partial, "Channel:") {
+			t.Fatalf("empty optional fields rendered in partial response:\n%s", partial)
 		}
 	})
 
 	t.Run("QueueEmptyPluralAndTruncation", func(t *testing.T) {
-		empty := formatQueueResponse("Music Bot 1", PlaybackSnapshot{})
+		empty := formatQueueResponse("Music Bot 1", PlaybackSnapshot{}, PlaybackContext{})
 		assertValidFencedText(t, empty)
 		if !strings.Contains(empty, "[Music Bot 1] Playback queue is empty.") {
 			t.Fatalf("unexpected empty queue response:\n%s", empty)
@@ -97,17 +136,25 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 		longQueue := make([]QueueTrack, 25)
 		for i := range longQueue {
 			longQueue[i] = QueueTrack{
-				ID:   uint64(i + 2),
-				Spec: TrackSpec{DisplayName: fmt.Sprintf("track_%02d_%s.flac", i+1, strings.Repeat("x", 140))},
+				ID: uint64(i + 2),
+				Spec: TrackSpec{
+					DisplayName: fmt.Sprintf("track_%02d_%s.flac", i+1, strings.Repeat("x", 140)),
+					Metadata: audio.TrackMetadata{
+						Title:    fmt.Sprintf("track_%02d_%s.flac", i+1, strings.Repeat("x", 140)),
+						Duration: 90 * time.Second,
+					},
+				},
+				RequestedByName: "Bob",
 			}
 		}
 		truncated := formatQueueResponse("Music Bot 1", PlaybackSnapshot{
 			State:   PlaybackPaused,
-			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "current_song.mp3"}},
+			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "current_song.mp3"}, RequestedByName: "Alice"},
 			Queue:   longQueue,
-		})
+		}, PlaybackContext{ChannelName: "#music-1"})
 		assertValidFencedText(t, truncated)
-		if !strings.Contains(truncated, "NOW PLAYING (Paused)") ||
+		if !strings.Contains(truncated, "NOW PLAYING (Paused, #music-1)") ||
+			!strings.Contains(truncated, "current_song.mp3 [req: Alice]") ||
 			!strings.Contains(truncated, "UP NEXT (25)") ||
 			!strings.Contains(truncated, "... and ") ||
 			!strings.Contains(truncated, "Total: 26 tracks") {
@@ -281,5 +328,122 @@ func TestAllCommandPathsFencedAndParity(t *testing.T) {
 	if !cleanupPending.Ephemeral || cleanupPending.Target != bot1 ||
 		!strings.Contains(cleanupPending.Message, "[bot1] Leave cleanup pending; voice identity quarantined until teardown completes.") {
 		t.Fatalf("unexpected cleanup-pending response: %+v", cleanupPending)
+	}
+}
+
+func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
+	mediaDir := t.TempDir()
+	trackPath := filepath.Join(mediaDir, "song.mp3")
+	if err := os.WriteFile(trackPath, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+
+	gw := newStubGateway()
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "bot1", Token: "MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.bot1", Gateway: gw},
+		},
+		MediaRootDir: mediaDir,
+		FFmpegPath:   "/opt/bin/ffmpeg",
+		FFprobePath:  "/custom/bin/ffprobe",
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("reg.Open() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	bot1, _ := reg.Identity("bot1")
+	bot1.Client.Raw().EventManager.HandleGatewayEvent(gw, gateway.EventTypeReady, 1, gateway.EventReady{
+		User: disgodiscord.OAuth2User{ID: 1000},
+	})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := reg.WaitReady(waitCtx); err != nil {
+		t.Fatalf("reg.WaitReady() error: %v", err)
+	}
+	bot1.Client.playback.openTrack = func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+		return &fakePlaybackTrack{name: spec.DisplayName}, nil
+	}
+	bot1.Client.playback.voice = newFakeVoiceTarget()
+
+	router := reg.router
+	router.voiceStateFn = func(_ *Client, _, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
+		ch := snowflake.ID(707)
+		return disgodiscord.VoiceState{ChannelID: &ch}, true
+	}
+	router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error { return nil }
+	router.leaveFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error { return nil }
+	router.sessionStateFn = func(_ *BotIdentity, _ snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+		return voice.StateConnected, 707, true
+	}
+	router.probeMetaFn = func(_ context.Context, _ string) audio.TrackMetadata {
+		return audio.TrackMetadata{
+			Title:    "Harder, Better, Faster",
+			Artist:   "Daft Punk",
+			Album:    "Discovery",
+			Duration: 224 * time.Second,
+			Provider: "local",
+		}
+	}
+
+	// Prefix !play and slash /play share formatted NOW PLAYING / Queued output.
+	playPrefix := router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:    "play",
+		Arg:        "song.mp3",
+		GuildID:    10,
+		AuthorID:   1,
+		AuthorName: "Justin",
+		IsSlash:    false,
+	})
+	assertValidFencedText(t, playPrefix.Message)
+	for _, want := range []string{
+		"[bot1] — NOW PLAYING",
+		"Title:      Harder, Better, Faster",
+		"Artist:     Daft Punk",
+		"Album:      Discovery",
+		"Duration:   03:44",
+		"Source:     local",
+		"Requested:  Justin",
+		"Channel:    #707",
+	} {
+		if !strings.Contains(playPrefix.Message, want) {
+			t.Fatalf("!play output missing %q:\n%s", want, playPrefix.Message)
+		}
+	}
+
+	playSlash := router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:    "play",
+		Arg:        "song.mp3",
+		GuildID:    10,
+		AuthorID:   2,
+		AuthorName: "Alex",
+		IsSlash:    true,
+	})
+	assertValidFencedText(t, playSlash.Message)
+	if !strings.Contains(playSlash.Message, "[bot1] Queued #1: Harder, Better, Faster (03:44) — requested by Alex") {
+		t.Fatalf("unexpected /play queued output:\n%s", playSlash.Message)
+	}
+
+	npPrefix := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "nowplaying", GuildID: 10, AuthorID: 1, IsSlash: false})
+	npSlash := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "nowplaying", GuildID: 10, AuthorID: 1, IsSlash: true})
+	if npPrefix.Message != npSlash.Message {
+		t.Fatalf("prefix/slash !nowplaying mismatch:\nprefix:\n%s\nslash:\n%s", npPrefix.Message, npSlash.Message)
+	}
+
+	qOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "queue", GuildID: 10, AuthorID: 1})
+	assertValidFencedText(t, qOut.Message)
+	if !strings.Contains(qOut.Message, "NOW PLAYING (Playing, #707)") ||
+		!strings.Contains(qOut.Message, "Harder, Better, Faster — Daft Punk (03:44) [req: Justin]") ||
+		!strings.Contains(qOut.Message, "1. Harder, Better, Faster — Daft Punk (03:44) [req: Alex]") {
+		t.Fatalf("unexpected !queue output:\n%s", qOut.Message)
+	}
+
+	skipOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "skip", GuildID: 10, AuthorID: 1})
+	assertValidFencedText(t, skipOut.Message)
+	if !strings.Contains(skipOut.Message, "[bot1] Skipped Harder, Better, Faster -> Now playing: Harder, Better, Faster (req: Alex)") {
+		t.Fatalf("unexpected !skip output:\n%s", skipOut.Message)
 	}
 }

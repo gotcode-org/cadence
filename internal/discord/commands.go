@@ -341,10 +341,10 @@ func (r *CommandRouter) executeJoin(source *Client, ctx context.Context, guildID
 		return
 	}
 	if existing {
-		r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Already connected in this voice channel (%s).", id.ID))
+		r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Already connected in this voice channel (%s).", id.ID))
 		return
 	}
-	r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Joined voice channel (%s).", id.ID))
+	r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Joined voice channel (%s).", id.ID))
 }
 
 func (r *CommandRouter) executeLeave(source *Client, ctx context.Context, guildID, textChannelID, authorID snowflake.ID) {
@@ -366,10 +366,10 @@ func (r *CommandRouter) executeLeave(source *Client, ctx context.Context, guildI
 	err := r.leaveFn(id, ctx, guildID)
 	r.registry.allocator.Release(guildID, id.ID)
 	if err != nil {
-		r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Failed to leave voice channel (%s): %v", id.ID, err))
+		r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Failed to leave voice channel (%s): %v", id.ID, err))
 		return
 	}
-	r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Left voice channel (%s).", id.ID))
+	r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Left voice channel (%s).", id.ID))
 }
 
 func (r *CommandRouter) executePlay(source *Client, ctx context.Context, guildID, textChannelID, authorID snowflake.ID, relPath string) {
@@ -407,10 +407,10 @@ func (r *CommandRouter) executePlay(source *Client, ctx context.Context, guildID
 
 	if err := r.setSourceFn(id, ctx, guildID, encSrc); err != nil {
 		_ = encSrc.Close()
-		r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Failed to start playback (%s): %v", id.ID, err))
+		r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Failed to start playback (%s): %v", id.ID, err))
 		return
 	}
-	r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Playback queued (%s): %s", id.ID, filepath.Base(absPath)))
+	r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Playback queued (%s): %s", id.ID, filepath.Base(absPath)))
 }
 
 func (r *CommandRouter) executeStop(source *Client, ctx context.Context, guildID, textChannelID, authorID snowflake.ID) {
@@ -434,10 +434,17 @@ func (r *CommandRouter) executeStop(source *Client, ctx context.Context, guildID
 		return
 	}
 	if err != nil {
-		r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Failed to stop playback (%s): %v", id.ID, err))
+		r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Failed to stop playback (%s): %v", id.ID, err))
 		return
 	}
-	r.replyFn(source, ctx, textChannelID, fmt.Sprintf("Playback stopped (%s).", id.ID))
+	r.replyFn(replyClient(source, id), ctx, textChannelID, fmt.Sprintf("Playback stopped (%s).", id.ID))
+}
+
+func replyClient(source *Client, id *BotIdentity) *Client {
+	if id != nil && id.Client != nil {
+		return id.Client
+	}
+	return source
 }
 
 func allocationErrorMessage(err error) string {

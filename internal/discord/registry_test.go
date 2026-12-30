@@ -534,3 +534,79 @@ func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
 		t.Fatalf("rejoinCount=%d srcClosed=%d, want 1/1", rejoinCount.Load(), srcClosed.Load())
 	}
 }
+
+func TestCommandRouterReplyAttributionToAssignedIdentity(t *testing.T) {
+	mediaDir := t.TempDir()
+	trackPath := filepath.Join(mediaDir, "song.mp3")
+	if err := os.WriteFile(trackPath, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+
+	reg, _ := makeReadyRegistry(t, mediaDir, "bot1", "bot2", "bot3")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	bot1, _ := reg.Identity("bot1")
+	bot2, _ := reg.Identity("bot2")
+	bot3, _ := reg.Identity("bot3")
+
+	type attributedReply struct {
+		client  *Client
+		content string
+	}
+	replies := make(chan attributedReply, 8)
+	router := reg.router
+	router.voiceStateFn = func(_ *Client, _, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
+		ch := snowflake.ID(101)
+		return disgodiscord.VoiceState{ChannelID: &ch}, true
+	}
+	router.replyFn = func(client *Client, _ context.Context, _ snowflake.ID, content string) {
+		replies <- attributedReply{client: client, content: content}
+	}
+	router.newPCMFn = func(context.Context, string, audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+		return &stubPCMFrameSource{}, nil
+	}
+	router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error {
+		return nil
+	}
+	router.leaveFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		return nil
+	}
+	router.setSourceFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, src audio.TrackSource) error {
+		return src.Close()
+	}
+	router.clearSrcFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		return nil
+	}
+	router.sessionStateFn = func(_ *BotIdentity, _ snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+		return voice.StateConnected, 101, true
+	}
+
+	dispatchFromBot3First := func(msgID snowflake.ID, text string) attributedReply {
+		t.Helper()
+		ev := newTestMessageEvent(10, 555, 777, false, false, text)
+		ev.MessageID = msgID
+		// bot3 wins deduplication, while bot1 is the allocated identity.
+		router.HandleMessage(bot3.Client, ev)
+		router.HandleMessage(bot1.Client, ev)
+		router.HandleMessage(bot2.Client, ev)
+		return <-replies
+	}
+
+	for _, tc := range []struct {
+		msgID snowflake.ID
+		cmd   string
+		want  string
+	}{
+		{msgID: 1, cmd: "!join", want: "Joined voice channel (bot1)"},
+		{msgID: 2, cmd: "!play song.mp3", want: "Playback queued (bot1): song.mp3"},
+		{msgID: 3, cmd: "!stop", want: "Playback stopped (bot1)"},
+		{msgID: 4, cmd: "!leave", want: "Left voice channel (bot1)"},
+	} {
+		got := dispatchFromBot3First(tc.msgID, tc.cmd)
+		if got.client != bot1.Client {
+			t.Fatalf("%s reply sent by %p (bot3=%p), want bot1=%p", tc.cmd, got.client, bot3.Client, bot1.Client)
+		}
+		if !strings.Contains(got.content, tc.want) {
+			t.Fatalf("%s reply content = %q, want substring %q", tc.cmd, got.content, tc.want)
+		}
+	}
+}

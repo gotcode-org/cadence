@@ -57,6 +57,10 @@ var (
 	ErrTrackOpenInProgress = errors.New("discord: previous track open is still in progress")
 	// ErrInvalidOpenTimeout indicates PlaybackOptions.OpenTimeout is negative.
 	ErrInvalidOpenTimeout = errors.New("discord: track open timeout must be non-negative")
+	// ErrTrackOpenCanceled indicates an in-flight TrackOpener was canceled by a guild playback reset.
+	ErrTrackOpenCanceled = errors.New("discord: track open canceled")
+	// ErrPlaybackResetInProgress indicates an operation was rejected while a guild playback reset is active.
+	ErrPlaybackResetInProgress = errors.New("discord: playback reset in progress")
 )
 
 // ======================================================================================
@@ -353,12 +357,20 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 	if err != nil {
 		return EnqueueResult{}, err
 	}
+	if gp.isResetting() {
+		return EnqueueResult{}, ErrPlaybackResetInProgress
+	}
 	if err := gp.lockOp(ctx); err != nil {
 		return EnqueueResult{}, err
 	}
 	defer gp.unlockOp()
 
 	gp.mu.Lock()
+	if gp.resettingCount > 0 {
+		gp.mu.Unlock()
+		return EnqueueResult{}, ErrPlaybackResetInProgress
+	}
+	myResetGen := gp.resetGen
 	gp.nextTrackID++
 	track := QueueTrack{
 		ID:              gp.nextTrackID,
@@ -380,6 +392,14 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 			Position:   pos,
 		}, nil
 	}
+	hasQueued := len(gp.queue) > 0
+	if hasQueued && len(gp.queue) >= m.maxQueueLen {
+		gp.mu.Unlock()
+		return EnqueueResult{}, ErrQueueFull
+	}
+	if hasQueued {
+		gp.queue = append(gp.queue, track)
+	}
 	wasPaused := gp.state == PlaybackPaused
 	gp.mu.Unlock()
 
@@ -387,13 +407,25 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
 			return EnqueueResult{}, err
 		}
+		gp.mu.Lock()
+		if gp.current == nil && gp.state == PlaybackPaused {
+			gp.state = PlaybackIdle
+		}
+		gp.mu.Unlock()
+	}
+
+	if hasQueued {
+		return m.playFromQueueHead(ctx, gp, guildID, track, myResetGen)
 	}
 
 	if m.lifecycleCtx.Err() != nil {
 		return EnqueueResult{}, ErrPlaybackClosed
 	}
+	if gp.isResetPreempted(myResetGen) {
+		return EnqueueResult{}, ErrPlaybackResetInProgress
+	}
 
-	src, err := m.openTrackBounded(ctx, gp, spec)
+	src, err := m.openTrackBounded(ctx, gp, spec, myResetGen)
 	if err != nil {
 		return EnqueueResult{}, err
 	}
@@ -401,6 +433,10 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 	if m.lifecycleCtx.Err() != nil {
 		_ = src.Close()
 		return EnqueueResult{}, ErrPlaybackClosed
+	}
+	if gp.isResetPreempted(myResetGen) {
+		_ = src.Close()
+		return EnqueueResult{}, ErrPlaybackResetInProgress
 	}
 
 	if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, track.ID, src); err != nil {
@@ -418,6 +454,95 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		StartedNow: true,
 		Position:   0,
 	}, nil
+}
+
+func (m *PlaybackManager) playFromQueueHead(ctx context.Context, gp *GuildPlayback, guildID snowflake.ID, submitted QueueTrack, myResetGen uint64) (EnqueueResult, error) {
+	for {
+		if m.lifecycleCtx.Err() != nil {
+			return EnqueueResult{}, ErrPlaybackClosed
+		}
+		if gp.isResetPreempted(myResetGen) {
+			return EnqueueResult{}, ErrPlaybackResetInProgress
+		}
+		if ctx.Err() != nil {
+			return EnqueueResult{}, ctx.Err()
+		}
+
+		cand, hasNext := gp.popNextLocked()
+		if !hasNext {
+			return EnqueueResult{}, ErrInvalidTrack
+		}
+
+		src, openErr := m.openTrackBounded(ctx, gp, cand.Spec, myResetGen)
+		if openErr != nil {
+			if errors.Is(openErr, ErrPlaybackClosed) {
+				return EnqueueResult{}, ErrPlaybackClosed
+			}
+			if errors.Is(openErr, ErrTrackOpenCanceled) || gp.isResetPreempted(myResetGen) {
+				return EnqueueResult{}, ErrPlaybackResetInProgress
+			}
+			if errors.Is(openErr, ErrTrackOpenInProgress) {
+				gp.prependLocked(cand)
+				gp.mu.Lock()
+				gp.state = PlaybackIdle
+				pos := len(gp.queue)
+				gp.mu.Unlock()
+				return EnqueueResult{
+					Track:      submitted,
+					StartedNow: false,
+					Position:   pos,
+				}, nil
+			}
+			if cand.ID == submitted.ID {
+				gp.mu.Lock()
+				gp.state = PlaybackIdle
+				gp.mu.Unlock()
+				return EnqueueResult{}, openErr
+			}
+			m.logger.Warn("failed to open queued track ahead of new play request",
+				slog.Uint64("guild_id", uint64(guildID)),
+				slog.String("track", cand.Spec.DisplayName),
+				slog.Any("err", openErr),
+			)
+			continue
+		}
+
+		if m.lifecycleCtx.Err() != nil {
+			_ = src.Close()
+			return EnqueueResult{}, ErrPlaybackClosed
+		}
+		if gp.isResetPreempted(myResetGen) {
+			_ = src.Close()
+			return EnqueueResult{}, ErrPlaybackResetInProgress
+		}
+
+		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, src); err != nil {
+			_ = src.Close()
+			gp.mu.Lock()
+			gp.state = PlaybackIdle
+			gp.mu.Unlock()
+			return EnqueueResult{}, err
+		}
+
+		gp.mu.Lock()
+		gp.current = &cand
+		gp.state = PlaybackPlaying
+		pos := len(gp.queue)
+		gp.mu.Unlock()
+
+		if cand.ID == submitted.ID {
+			return EnqueueResult{
+				Track:      submitted,
+				StartedNow: true,
+				Position:   0,
+			}, nil
+		}
+		return EnqueueResult{
+			Track:      submitted,
+			StartedNow: false,
+			Position:   pos,
+		}, nil
+	}
 }
 
 // Skip stops the current track and starts the next playable track (resuming if paused),
@@ -443,10 +568,15 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 	defer gp.unlockOp()
 
 	gp.mu.Lock()
+	if gp.resettingCount > 0 {
+		gp.mu.Unlock()
+		return nil, nil, ErrPlaybackResetInProgress
+	}
 	if gp.current == nil {
 		gp.mu.Unlock()
 		return nil, nil, nil
 	}
+	myResetGen := gp.resetGen
 	skipped := copyTrack(gp.current)
 	wasPaused := gp.state == PlaybackPaused
 	gp.mu.Unlock()
@@ -457,6 +587,9 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			lastOpenErr = ctx.Err()
 			break
 		}
+		if gp.isResetPreempted(myResetGen) {
+			return nil, nil, ErrPlaybackResetInProgress
+		}
 		cand, hasNext := gp.popNextLocked()
 		if !hasNext {
 			break
@@ -464,7 +597,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		if m.lifecycleCtx.Err() != nil {
 			return nil, nil, ErrPlaybackClosed
 		}
-		src, openErr := m.openTrackBounded(ctx, gp, cand.Spec)
+		src, openErr := m.openTrackBounded(ctx, gp, cand.Spec, myResetGen)
 		if openErr != nil {
 			lastOpenErr = openErr
 			m.logger.Warn("failed to open next queued track during skip",
@@ -475,6 +608,9 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			if errors.Is(openErr, ErrPlaybackClosed) {
 				return nil, nil, ErrPlaybackClosed
 			}
+			if errors.Is(openErr, ErrTrackOpenCanceled) || gp.isResetPreempted(myResetGen) {
+				return nil, nil, ErrPlaybackResetInProgress
+			}
 			if errors.Is(openErr, ErrTrackOpenInProgress) {
 				gp.prependLocked(cand)
 				break
@@ -484,6 +620,10 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		if m.lifecycleCtx.Err() != nil {
 			_ = src.Close()
 			return nil, nil, ErrPlaybackClosed
+		}
+		if gp.isResetPreempted(myResetGen) {
+			_ = src.Close()
+			return nil, nil, ErrPlaybackResetInProgress
 		}
 
 		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, src); err != nil {
@@ -561,6 +701,10 @@ func (m *PlaybackManager) Pause(ctx context.Context, guildID snowflake.ID) (bool
 	defer gp.unlockOp()
 
 	gp.mu.Lock()
+	if gp.resettingCount > 0 {
+		gp.mu.Unlock()
+		return false, ErrPlaybackResetInProgress
+	}
 	if gp.current == nil || gp.state != PlaybackPlaying {
 		gp.mu.Unlock()
 		return false, nil
@@ -599,6 +743,10 @@ func (m *PlaybackManager) Resume(ctx context.Context, guildID snowflake.ID) (boo
 	defer gp.unlockOp()
 
 	gp.mu.Lock()
+	if gp.resettingCount > 0 {
+		gp.mu.Unlock()
+		return false, ErrPlaybackResetInProgress
+	}
 	if gp.current == nil || gp.state != PlaybackPaused {
 		gp.mu.Unlock()
 		return false, nil
@@ -637,6 +785,10 @@ func (m *PlaybackManager) Clear(ctx context.Context, guildID snowflake.ID) (int,
 	defer gp.unlockOp()
 
 	gp.mu.Lock()
+	if gp.resettingCount > 0 {
+		gp.mu.Unlock()
+		return 0, ErrPlaybackResetInProgress
+	}
 	cleared := len(gp.queue)
 	gp.queue = nil
 	gp.mu.Unlock()
@@ -673,6 +825,11 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 	gp, ok := m.lookupGuild(guildID)
 	if !ok {
 		return nil
+	}
+	cancelOpen := gp.beginReset()
+	defer gp.endReset()
+	if cancelOpen != nil {
+		cancelOpen()
 	}
 	if err := gp.lockOp(ctx); err != nil {
 		return err
@@ -735,6 +892,11 @@ func (m *PlaybackManager) ForceResetGuild(ctx context.Context, guildID snowflake
 	gp, ok := m.lookupGuild(guildID)
 	if !ok {
 		return nil
+	}
+	cancelOpen := gp.beginReset()
+	defer gp.endReset()
+	if cancelOpen != nil {
+		cancelOpen()
 	}
 	if err := gp.lockOp(ctx); err != nil {
 		return err
@@ -840,13 +1002,48 @@ type GuildPlayback struct {
 	latestEnd atomic.Pointer[trackEndEvent]
 	opening   atomic.Bool
 
-	mu            sync.Mutex
-	state         PlaybackState
-	current       *QueueTrack
-	queue         []QueueTrack
-	nextTrackID   uint64
-	lastEndReason voice.TrackEndReason
-	lastEndErr    error
+	mu               sync.Mutex
+	state            PlaybackState
+	current          *QueueTrack
+	queue            []QueueTrack
+	nextTrackID      uint64
+	lastEndReason    voice.TrackEndReason
+	lastEndErr       error
+	resetGen         uint64
+	resettingCount   int
+	openSeq          uint64
+	activeOpenSeq    uint64
+	activeOpenCancel context.CancelFunc
+}
+
+func (gp *GuildPlayback) beginReset() context.CancelFunc {
+	gp.mu.Lock()
+	gp.resetGen++
+	gp.resettingCount++
+	cancel := gp.activeOpenCancel
+	gp.activeOpenCancel = nil
+	gp.mu.Unlock()
+	return cancel
+}
+
+func (gp *GuildPlayback) endReset() {
+	gp.mu.Lock()
+	gp.resettingCount--
+	gp.mu.Unlock()
+}
+
+func (gp *GuildPlayback) isResetting() bool {
+	gp.mu.Lock()
+	resetting := gp.resettingCount > 0
+	gp.mu.Unlock()
+	return resetting
+}
+
+func (gp *GuildPlayback) isResetPreempted(expectedResetGen uint64) bool {
+	gp.mu.Lock()
+	preempted := gp.resettingCount > 0 || gp.resetGen != expectedResetGen
+	gp.mu.Unlock()
+	return preempted
 }
 
 func (gp *GuildPlayback) lockOp(ctx context.Context) error {
@@ -909,16 +1106,20 @@ func (gp *GuildPlayback) handleTrackEnded() {
 	}
 
 	gp.mu.Lock()
-	if gp.current == nil || gp.current.ID != ev.trackID {
+	if gp.resettingCount > 0 || gp.current == nil || gp.current.ID != ev.trackID {
 		gp.mu.Unlock()
 		return
 	}
+	myResetGen := gp.resetGen
 	gp.lastEndReason = ev.reason
 	gp.lastEndErr = ev.err
 	gp.current = nil
 	gp.mu.Unlock()
 
 	for {
+		if gp.isResetPreempted(myResetGen) {
+			return
+		}
 		cand, hasNext := gp.popNextLocked()
 		if !hasNext {
 			gp.mu.Lock()
@@ -929,13 +1130,16 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		if gp.mgr.lifecycleCtx.Err() != nil {
 			return
 		}
-		src, err := gp.mgr.openTrackBounded(gp.mgr.lifecycleCtx, gp, cand.Spec)
+		src, err := gp.mgr.openTrackBounded(gp.mgr.lifecycleCtx, gp, cand.Spec, myResetGen)
 		if err != nil {
 			gp.mgr.logger.Warn("failed to open next queued track during advancement",
 				slog.Uint64("guild_id", uint64(gp.guildID)),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", err),
 			)
+			if errors.Is(err, ErrTrackOpenCanceled) || gp.isResetPreempted(myResetGen) {
+				return
+			}
 			if errors.Is(err, ErrTrackOpenInProgress) {
 				gp.prependLocked(cand)
 				gp.mu.Lock()
@@ -946,6 +1150,10 @@ func (gp *GuildPlayback) handleTrackEnded() {
 			continue
 		}
 		if gp.mgr.lifecycleCtx.Err() != nil {
+			_ = src.Close()
+			return
+		}
+		if gp.isResetPreempted(myResetGen) {
 			_ = src.Close()
 			return
 		}
@@ -975,18 +1183,34 @@ type openTrackResult struct {
 	err error
 }
 
-func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildPlayback, spec TrackSpec) (audio.TrackSource, error) {
+func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildPlayback, spec TrackSpec, expectedResetGen uint64) (audio.TrackSource, error) {
 	if m.lifecycleCtx.Err() != nil {
 		return nil, ErrPlaybackClosed
 	}
 	if callerCtx != nil && callerCtx.Err() != nil {
 		return nil, callerCtx.Err()
 	}
+	if gp.isResetPreempted(expectedResetGen) {
+		return nil, ErrTrackOpenCanceled
+	}
 	if !gp.opening.CompareAndSwap(false, true) {
 		return nil, ErrTrackOpenInProgress
 	}
 
 	openCtx, openCancel := context.WithTimeout(m.lifecycleCtx, m.openTimeout)
+	gp.mu.Lock()
+	if gp.resettingCount > 0 || gp.resetGen != expectedResetGen {
+		gp.mu.Unlock()
+		openCancel()
+		gp.opening.Store(false)
+		return nil, ErrTrackOpenCanceled
+	}
+	gp.openSeq++
+	myOpenSeq := gp.openSeq
+	gp.activeOpenSeq = myOpenSeq
+	gp.activeOpenCancel = openCancel
+	gp.mu.Unlock()
+
 	var callerStopDone chan struct{}
 	if callerCtx != nil && callerCtx != m.lifecycleCtx && callerCtx.Done() != nil {
 		callerStopDone = make(chan struct{})
@@ -1003,6 +1227,11 @@ func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildP
 			close(callerStopDone)
 		}
 		openCancel()
+		gp.mu.Lock()
+		if gp.activeOpenSeq == myOpenSeq {
+			gp.activeOpenCancel = nil
+		}
+		gp.mu.Unlock()
 	}
 
 	var claimed atomic.Bool
@@ -1040,6 +1269,12 @@ func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildP
 			}
 			return nil, ErrPlaybackClosed
 		}
+		if gp.isResetPreempted(expectedResetGen) {
+			if res.err == nil && res.src != nil {
+				_ = res.src.Close()
+			}
+			return nil, ErrTrackOpenCanceled
+		}
 		if callerCtx != nil && callerCtx.Err() != nil {
 			if res.err == nil && res.src != nil {
 				_ = res.src.Close()
@@ -1068,6 +1303,9 @@ func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildP
 		waitCooperativeExit()
 		if m.lifecycleCtx.Err() != nil {
 			return nil, ErrPlaybackClosed
+		}
+		if gp.isResetPreempted(expectedResetGen) {
+			return nil, ErrTrackOpenCanceled
 		}
 		if callerCtx != nil && callerCtx.Err() != nil {
 			return nil, callerCtx.Err()

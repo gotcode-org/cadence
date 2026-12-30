@@ -65,6 +65,7 @@ type fakeVoiceTarget struct {
 	clearSourceErr error
 	setPausedErr   error
 	setSourceFn    func(ctx context.Context, guildID snowflake.ID, trackID uint64, src audio.TrackSource) error
+	clearSourceFn  func(ctx context.Context, guildID snowflake.ID) error
 }
 
 func newFakeVoiceTarget() *fakeVoiceTarget {
@@ -95,12 +96,19 @@ func (v *fakeVoiceTarget) SetSourceWithID(ctx context.Context, guildID snowflake
 	return nil
 }
 
-func (v *fakeVoiceTarget) ClearSource(_ context.Context, guildID snowflake.ID) error {
+func (v *fakeVoiceTarget) ClearSource(ctx context.Context, guildID snowflake.ID) error {
+	v.mu.Lock()
+	v.calls = append(v.calls, fakeVoiceCall{op: "clear", guildID: guildID})
+	fn := v.clearSourceFn
+	err := v.clearSourceErr
+	v.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, guildID)
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.calls = append(v.calls, fakeVoiceCall{op: "clear", guildID: guildID})
-	if v.clearSourceErr != nil {
-		return v.clearSourceErr
+	if err != nil {
+		return err
 	}
 	if prev := v.current[guildID]; prev != nil {
 		_ = prev.Close()
@@ -1118,13 +1126,489 @@ func TestPlaybackOpenTimeoutHardening(t *testing.T) {
 			return lateSrc.closeCount.Load() == 1 && !gp404.opening.Load()
 		})
 
-		// Queued candidates q1 and q2 are still intact and can be popped/played.
-		if _, err := mgr.Play(context.Background(), 404, TrackSpec{Source: "q1.mp3"}); err != nil {
+		// Queued candidates q1 and q2 are still intact; Play appends q3 behind them and starts q1 first (FIFO).
+		res, err := mgr.Play(context.Background(), 404, TrackSpec{Source: "q3.mp3"})
+		if err != nil {
 			t.Fatalf("Play after wedged opener returned failed: %v", err)
 		}
+		if res.StartedNow {
+			t.Fatalf("Play StartedNow = true, want false when starting preserved queue head q1.mp3")
+		}
+		snapAfterPlay := mgr.Snapshot(404)
+		if snapAfterPlay.Current == nil || snapAfterPlay.Current.Spec.Source != "q1.mp3" {
+			t.Fatalf("Current = %+v, want q1.mp3", snapAfterPlay.Current)
+		}
 		_, nextAfter, err := mgr.Skip(context.Background(), 404)
-		if err != nil || nextAfter == nil || nextAfter.Spec.Source != "q1.mp3" {
-			t.Fatalf("Skip after unblock = (%v, %v), want q1.mp3 from preserved queue", nextAfter, err)
+		if err != nil || nextAfter == nil || nextAfter.Spec.Source != "q2.mp3" {
+			t.Fatalf("Skip after unblock = (%v, %v), want q2.mp3 from preserved queue", nextAfter, err)
 		}
 	})
+}
+
+func TestPlaybackFIFOPreservedAfterErrTrackOpenInProgress(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	wedgedStarted := make(chan struct{})
+	releaseWedged := make(chan struct{})
+	var mode atomic.Int32 // 0 = normal, 1 = wedged non-cooperative
+	var opened []string
+	var openMu sync.Mutex
+
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice:       vt,
+		OpenTimeout: 30 * time.Millisecond,
+		MaxQueueLen: 3,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			openMu.Lock()
+			opened = append(opened, spec.Source)
+			openMu.Unlock()
+			if mode.Load() == 1 {
+				close(wedgedStarted)
+				<-releaseWedged
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			}
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWedged) }) }
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+	defer release()
+
+	if _, err := mgr.Play(context.Background(), 101, TrackSpec{Source: "cur.mp3"}); err != nil {
+		t.Fatalf("initial Play error: %v", err)
+	}
+	if _, err := mgr.Play(context.Background(), 101, TrackSpec{Source: "q1.mp3"}); err != nil {
+		t.Fatalf("enqueue q1 error: %v", err)
+	}
+	if _, err := mgr.Play(context.Background(), 101, TrackSpec{Source: "q2.mp3"}); err != nil {
+		t.Fatalf("enqueue q2 error: %v", err)
+	}
+
+	// Wedge opener on q1 (ErrTrackOpenTimeout) so q2 hits ErrTrackOpenInProgress and is preserved.
+	mode.Store(1)
+	_, _, skipErr := mgr.Skip(context.Background(), 101)
+	if !errors.Is(skipErr, ErrTrackOpenInProgress) {
+		t.Fatalf("first Skip = %v, want ErrTrackOpenInProgress", skipErr)
+	}
+	<-wedgedStarted
+	// Put q1 and q2 in idle state as left by ErrTrackOpenInProgress.
+	gp, _ := mgr.lookupGuild(101)
+	gp.mu.Lock()
+	gp.current = nil
+	gp.state = PlaybackIdle
+	gp.queue = []QueueTrack{
+		{ID: 10, Spec: TrackSpec{Source: "q1.mp3", DisplayName: "q1.mp3"}},
+		{ID: 11, Spec: TrackSpec{Source: "q2.mp3", DisplayName: "q2.mp3"}},
+	}
+	gp.mu.Unlock()
+
+	// While wedged, Play(q3) appends q3 behind [q1, q2] and preserves FIFO without dropping q1.
+	res3, err := mgr.Play(context.Background(), 101, TrackSpec{Source: "q3.mp3"})
+	if err != nil {
+		t.Fatalf("Play(q3) while wedged error: %v", err)
+	}
+	if res3.StartedNow || res3.Position != 3 {
+		t.Fatalf("Play(q3) = %+v, want StartedNow=false, Position=3", res3)
+	}
+	if _, err := mgr.Play(context.Background(), 101, TrackSpec{Source: "q4.mp3"}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("Play(q4) = %v, want ErrQueueFull", err)
+	}
+
+	// Unblock wedged opener and verify Play(q4) starts q2 (head) rather than q4.
+	mode.Store(0)
+	release()
+	waitForCondition(t, time.Second, func() bool { return !gp.opening.Load() }, "wedged opener cleared")
+
+	// Pop one to make room for q4? No, test with MaxQueueLen=3: q1, q2, q3 are queued; Skip is no-op because Idle.
+	// Instead, raise MaxQueueLen? We can test starting q1 by verifying Play(q4) when queue has 2 items.
+	_, _ = gp.popNextLocked() // pop q1 -> queue has [q2, q3]
+	res4, err := mgr.Play(context.Background(), 101, TrackSpec{Source: "q4.mp3"})
+	if err != nil {
+		t.Fatalf("Play(q4) error: %v", err)
+	}
+	if res4.StartedNow || res4.Position != 2 {
+		t.Fatalf("Play(q4) = %+v, want StartedNow=false, Position=2", res4)
+	}
+	snap := mgr.Snapshot(101)
+	if snap.Current == nil || snap.Current.Spec.Source != "q2.mp3" {
+		t.Fatalf("Current = %+v, want q2.mp3", snap.Current)
+	}
+	if len(snap.Queue) != 2 || snap.Queue[0].Spec.Source != "q3.mp3" || snap.Queue[1].Spec.Source != "q4.mp3" {
+		t.Fatalf("Queue = %+v, want [q3.mp3, q4.mp3]", snap.Queue)
+	}
+}
+
+type signalDoneContext struct {
+	context.Context
+	onDone func()
+	once   sync.Once
+}
+
+func (c *signalDoneContext) Done() <-chan struct{} {
+	c.once.Do(func() {
+		if c.onDone != nil {
+			c.onDone()
+		}
+	})
+	return c.Context.Done()
+}
+
+func TestPlaybackResetPreemptionAndAdmissionBarrier(t *testing.T) {
+	t.Run("StopPreemptsCooperativeOpener", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		inOpen := make(chan struct{})
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice:       vt,
+			OpenTimeout: 5 * time.Second,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				close(inOpen)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		playErrCh := make(chan error, 1)
+		go func() {
+			_, err := mgr.Play(context.Background(), 201, TrackSpec{Source: "slow.mp3"})
+			playErrCh <- err
+		}()
+		<-inOpen
+
+		stopCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if err := mgr.Stop(stopCtx, 201); err != nil {
+			t.Fatalf("Stop error: %v", err)
+		}
+		playErr := <-playErrCh
+		if !errors.Is(playErr, ErrTrackOpenCanceled) && !errors.Is(playErr, ErrPlaybackResetInProgress) {
+			t.Fatalf("Play err = %v, want ErrTrackOpenCanceled or ErrPlaybackResetInProgress", playErr)
+		}
+		snap := mgr.Snapshot(201)
+		if snap.State != PlaybackIdle || snap.Current != nil {
+			t.Fatalf("Snapshot = %+v, want Idle/nil", snap)
+		}
+	})
+
+	t.Run("StopPreemptsNonCooperativeOpenerAndClosesLateSourceOnce", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		inOpen := make(chan struct{})
+		release := make(chan struct{})
+		lateSrc := &fakePlaybackTrack{name: "late.mp3"}
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice:       vt,
+			OpenTimeout: 5 * time.Second,
+			OpenTrack: func(_ context.Context, _ TrackSpec) (audio.TrackSource, error) {
+				close(inOpen)
+				<-release
+				return lateSrc, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		playErrCh := make(chan error, 1)
+		go func() {
+			_, err := mgr.Play(context.Background(), 202, TrackSpec{Source: "wedged.mp3"})
+			playErrCh <- err
+		}()
+		<-inOpen
+
+		start := time.Now()
+		stopCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if err := mgr.Stop(stopCtx, 202); err != nil {
+			t.Fatalf("Stop error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+			t.Fatalf("Stop took %v, expected bounded <=10ms cooperative wait", elapsed)
+		}
+		if playErr := <-playErrCh; !errors.Is(playErr, ErrTrackOpenCanceled) && !errors.Is(playErr, ErrPlaybackResetInProgress) {
+			t.Fatalf("Play err = %v, want ErrTrackOpenCanceled or ErrPlaybackResetInProgress", playErr)
+		}
+
+		close(release)
+		waitForCondition(t, time.Second, func() bool { return lateSrc.closeCount.Load() == 1 }, "lateSrc closed once")
+		vt.mu.Lock()
+		_, hasCurrent := vt.current[202]
+		vt.mu.Unlock()
+		if hasCurrent {
+			t.Fatalf("lateSrc was installed in voice target after Stop")
+		}
+	})
+
+	t.Run("Play2WaitingBehindPlay1RejectedByStopAndPostResetPlayWorks", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		inOpen1 := make(chan struct{})
+		release1 := make(chan struct{})
+		var openCount atomic.Int32
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice:       vt,
+			OpenTimeout: 5 * time.Second,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				n := openCount.Add(1)
+				if n == 1 {
+					close(inOpen1)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release1:
+					}
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		var releaseOnce sync.Once
+		releaseOpener := func() { releaseOnce.Do(func() { close(release1) }) }
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+		defer releaseOpener()
+
+		p1Err := make(chan error, 1)
+		go func() {
+			_, err := mgr.Play(context.Background(), 203, TrackSpec{Source: "p1.mp3"})
+			p1Err <- err
+		}()
+		<-inOpen1
+
+		// Queue Play #2 behind Play #1 on opSem and wait deterministically until it enters lockOp.
+		inLockOp2 := make(chan struct{})
+		ctx2 := &signalDoneContext{
+			Context: context.Background(),
+			onDone:  func() { close(inLockOp2) },
+		}
+		p2Err := make(chan error, 1)
+		go func() {
+			_, err := mgr.Play(ctx2, 203, TrackSpec{Source: "p2.mp3"})
+			p2Err <- err
+		}()
+		<-inLockOp2
+
+		if err := mgr.Stop(context.Background(), 203); err != nil {
+			t.Fatalf("Stop error: %v", err)
+		}
+		if err1 := <-p1Err; !errors.Is(err1, ErrTrackOpenCanceled) && !errors.Is(err1, ErrPlaybackResetInProgress) {
+			t.Fatalf("Play #1 err = %v, want ErrTrackOpenCanceled or ErrPlaybackResetInProgress", err1)
+		}
+		err2 := <-p2Err
+		if !errors.Is(err2, ErrPlaybackResetInProgress) {
+			t.Fatalf("Play #2 err = %v, want ErrPlaybackResetInProgress", err2)
+		}
+		if got := openCount.Load(); got != 1 {
+			t.Fatalf("openCount = %d, want 1 (Play #2 must not open)", got)
+		}
+
+		// Post-reset Play #3 must succeed cleanly and not be canceled by the earlier Stop.
+		res3, err3 := mgr.Play(context.Background(), 203, TrackSpec{Source: "p3.mp3"})
+		if err3 != nil || !res3.StartedNow {
+			t.Fatalf("Play #3 = (%+v, %v), want StartedNow=true, nil", res3, err3)
+		}
+	})
+
+	t.Run("ConcurrentResetsAndPlayDuringReset", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		inClear1 := make(chan struct{})
+		releaseClear1 := make(chan struct{})
+		inClear2 := make(chan struct{})
+		releaseClear2 := make(chan struct{})
+		var clearCall atomic.Int32
+		clear1Err := errors.New("transient clear failure")
+		vt.clearSourceFn = func(_ context.Context, _ snowflake.ID) error {
+			switch clearCall.Add(1) {
+			case 1:
+				close(inClear1)
+				<-releaseClear1
+				return clear1Err
+			case 2:
+				close(inClear2)
+				<-releaseClear2
+				return nil
+			default:
+				return nil
+			}
+		}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		var r1Once, r2Once sync.Once
+		release1 := func() { r1Once.Do(func() { close(releaseClear1) }) }
+		release2 := func() { r2Once.Do(func() { close(releaseClear2) }) }
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+		defer release2()
+		defer release1()
+
+		if _, err := mgr.Play(context.Background(), 204, TrackSpec{Source: "cur.mp3"}); err != nil {
+			t.Fatalf("initial Play error: %v", err)
+		}
+
+		stop1Done := make(chan error, 1)
+		go func() {
+			stop1Done <- mgr.Stop(context.Background(), 204)
+		}()
+		<-inClear1
+
+		// Play arriving during Reset #1 is rejected immediately.
+		if _, err := mgr.Play(context.Background(), 204, TrackSpec{Source: "during1.mp3"}); !errors.Is(err, ErrPlaybackResetInProgress) {
+			t.Fatalf("Play during Reset #1 = %v, want ErrPlaybackResetInProgress", err)
+		}
+
+		// Failed ForceResetGuild with canceled ctx while Reset #1 holds opSem must not leak resettingCount.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := mgr.ForceResetGuild(canceledCtx, 204); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ForceResetGuild(canceled) = %v, want context.Canceled", err)
+		}
+
+		// Reset #2 begins with a non-canceled context and waits for opSem while Reset #1 is still in ClearSource.
+		inLockOp2 := make(chan struct{})
+		stop2Ctx := &signalDoneContext{
+			Context: context.Background(),
+			onDone:  func() { close(inLockOp2) },
+		}
+		stop2Done := make(chan error, 1)
+		go func() {
+			stop2Done <- mgr.Stop(stop2Ctx, 204)
+		}()
+		<-inLockOp2
+
+		// Complete Reset #1; Reset #2 acquires opSem and blocks in ClearSource, keeping the barrier closed.
+		release1()
+		if err := <-stop1Done; !errors.Is(err, clear1Err) {
+			t.Fatalf("Reset #1 err = %v, want clear1Err", err)
+		}
+		<-inClear2
+
+		// Play arriving while Reset #2 remains active is still rejected.
+		if _, err := mgr.Play(context.Background(), 204, TrackSpec{Source: "during2.mp3"}); !errors.Is(err, ErrPlaybackResetInProgress) {
+			t.Fatalf("Play during Reset #2 = %v, want ErrPlaybackResetInProgress", err)
+		}
+
+		// Complete Reset #2; barrier is now released and subsequent Play succeeds.
+		release2()
+		if err := <-stop2Done; err != nil {
+			t.Fatalf("Reset #2 err = %v, want nil", err)
+		}
+		if _, err := mgr.Play(context.Background(), 204, TrackSpec{Source: "after.mp3"}); err != nil {
+			t.Fatalf("Play after Reset #2 error: %v", err)
+		}
+	})
+
+	t.Run("StopPreemptsSkipAndAdvanceLoopOpeners", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		inOpen := make(chan struct{})
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice:       vt,
+			OpenTimeout: 5 * time.Second,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "cur.mp3" {
+					return &fakePlaybackTrack{name: spec.Source}, nil
+				}
+				select {
+				case <-inOpen:
+				default:
+					close(inOpen)
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		if _, err := mgr.Play(context.Background(), 205, TrackSpec{Source: "cur.mp3"}); err != nil {
+			t.Fatalf("Play cur error: %v", err)
+		}
+		if _, err := mgr.Play(context.Background(), 205, TrackSpec{Source: "next.mp3"}); err != nil {
+			t.Fatalf("Play next error: %v", err)
+		}
+
+		skipErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := mgr.Skip(context.Background(), 205)
+			skipErrCh <- err
+		}()
+		<-inOpen
+
+		stopCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if err := mgr.HandleLeave(stopCtx, 205); err != nil {
+			t.Fatalf("HandleLeave error: %v", err)
+		}
+		if err := <-skipErrCh; !errors.Is(err, ErrPlaybackResetInProgress) {
+			t.Fatalf("Skip err = %v, want ErrPlaybackResetInProgress", err)
+		}
+	})
+}
+
+func TestPlaybackPlayAfterUnpauseFailureTransitionsToIdle(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	openErr := errors.New("open failed")
+	var failOpen atomic.Bool
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			if failOpen.Load() {
+				return nil, openErr
+			}
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	// Seed gp.current == nil && gp.state == PlaybackPaused (as after a mid-unpause Stop failure).
+	gp, err := mgr.getOrCreateGuild(301)
+	if err != nil {
+		t.Fatalf("getOrCreateGuild error: %v", err)
+	}
+	gp.mu.Lock()
+	gp.current = nil
+	gp.state = PlaybackPaused
+	gp.mu.Unlock()
+
+	failOpen.Store(true)
+	if _, err := mgr.Play(context.Background(), 301, TrackSpec{Source: "bad.mp3"}); !errors.Is(err, openErr) {
+		t.Fatalf("Play(bad) = %v, want openErr", err)
+	}
+	if snap := mgr.Snapshot(301); snap.State != PlaybackIdle {
+		t.Fatalf("Snapshot().State after failed open = %v, want PlaybackIdle", snap.State)
+	}
+
+	// Also verify failed SetSourceWithID after unpause leaves PlaybackIdle.
+	gp.mu.Lock()
+	gp.current = nil
+	gp.state = PlaybackPaused
+	gp.mu.Unlock()
+	failOpen.Store(false)
+	vt.mu.Lock()
+	vt.setSourceErr = errors.New("set source failed")
+	vt.mu.Unlock()
+
+	if _, err := mgr.Play(context.Background(), 301, TrackSpec{Source: "good.mp3"}); err == nil {
+		t.Fatalf("expected SetSourceWithID error, got nil")
+	}
+	if snap := mgr.Snapshot(301); snap.State != PlaybackIdle {
+		t.Fatalf("Snapshot().State after failed SetSourceWithID = %v, want PlaybackIdle", snap.State)
+	}
 }

@@ -419,7 +419,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		if openErr != nil {
 			lastOpenErr = openErr
 			m.logger.Warn("failed to open next queued track during skip",
-				slog.Int64("guild_id", int64(guildID)),
+				slog.Uint64("guild_id", uint64(guildID)),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", openErr),
 			)
@@ -868,7 +868,7 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		src, err := gp.mgr.openTrack(gp.mgr.lifecycleCtx, cand.Spec)
 		if err != nil {
 			gp.mgr.logger.Warn("failed to open next queued track during advancement",
-				slog.Int64("guild_id", int64(gp.guildID)),
+				slog.Uint64("guild_id", uint64(gp.guildID)),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", err),
 			)
@@ -881,7 +881,7 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		if err := gp.mgr.voice.SetSourceWithID(gp.mgr.lifecycleCtx, gp.guildID, cand.ID, src); err != nil {
 			_ = src.Close()
 			gp.mgr.logger.Warn("failed to install next queued track during advancement",
-				slog.Int64("guild_id", int64(gp.guildID)),
+				slog.Uint64("guild_id", uint64(gp.guildID)),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", err),
 			)

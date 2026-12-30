@@ -119,7 +119,7 @@ func TestFormatVersionReport(t *testing.T) {
 		idxDisgo := strings.Index(out, "disgo")
 		idxPion := strings.Index(out, "pion/opus")
 		idxYAML := strings.Index(out, "yaml/v3")
-		if !(idxDisgo >= 0 && idxDisgo < idxPion && idxPion < idxYAML) {
+		if idxDisgo < 0 || idxDisgo >= idxPion || idxPion >= idxYAML {
 			t.Fatalf("dependencies not sorted deterministically:\n%s", out)
 		}
 	})

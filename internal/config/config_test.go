@@ -367,3 +367,112 @@ discord:
 		}
 	}
 }
+
+func TestConfigFilePathAndSymlinkCompatibility(t *testing.T) {
+	const yamlBody = `
+discord:
+  token: file-secret-token
+observability:
+  listen_addr: "127.0.0.1:9191"
+`
+	rootDir := t.TempDir()
+	origDir := filepath.Join(rootDir, "orig")
+	extDir := filepath.Join(rootDir, "external")
+	if err := os.MkdirAll(origDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll(origDir) error: %v", err)
+	}
+	if err := os.MkdirAll(extDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll(extDir) error: %v", err)
+	}
+
+	normalPath := filepath.Join(origDir, "normal.yaml")
+	if err := os.WriteFile(normalPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(normalPath) error: %v", err)
+	}
+	extTarget := filepath.Join(extDir, "store-config.yaml")
+	if err := os.WriteFile(extTarget, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(extTarget) error: %v", err)
+	}
+
+	sameDirLink := filepath.Join(origDir, "same-dir-link.yaml")
+	if err := os.Symlink("normal.yaml", sameDirLink); err != nil {
+		t.Fatalf("Symlink(sameDirLink) error: %v", err)
+	}
+	extLink := filepath.Join(origDir, "external-link.yaml")
+	if err := os.Symlink(extTarget, extLink); err != nil {
+		t.Fatalf("Symlink(extLink) error: %v", err)
+	}
+
+	// Kubernetes ConfigMap-style ..data symlink layout.
+	k8sDir := filepath.Join(rootDir, "k8s")
+	k8sSnapshot := filepath.Join(k8sDir, "..2026_12_29")
+	if err := os.MkdirAll(k8sSnapshot, 0o750); err != nil {
+		t.Fatalf("MkdirAll(k8sSnapshot) error: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(k8sSnapshot, "cadence.yaml"), []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(k8s cadence.yaml) error: %v", err)
+	}
+	if err := os.Symlink("..2026_12_29", filepath.Join(k8sDir, "..data")); err != nil {
+		t.Fatalf("Symlink(..data) error: %v", err)
+	}
+	k8sLink := filepath.Join(k8sDir, "cadence.yaml")
+	if err := os.Symlink(filepath.Join("..data", "cadence.yaml"), k8sLink); err != nil {
+		t.Fatalf("Symlink(k8s cadence.yaml) error: %v", err)
+	}
+
+	brokenLink := filepath.Join(origDir, "broken.yaml")
+	if err := os.Symlink(filepath.Join(extDir, "does-not-exist.yaml"), brokenLink); err != nil {
+		t.Fatalf("Symlink(brokenLink) error: %v", err)
+	}
+
+	assertLoaded := func(t *testing.T, args []string, env map[string]string) {
+		t.Helper()
+		cfg, err := Load(args, func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("Load(%v, %v) unexpected error: %v", args, env, err)
+		}
+		if cfg.Discord.Token.Value() != "file-secret-token" || cfg.Observability.ListenAddr != "127.0.0.1:9191" {
+			t.Fatalf("unexpected loaded config: token=%q listen=%q", cfg.Discord.Token.Value(), cfg.Observability.ListenAddr)
+		}
+	}
+
+	t.Run("AbsoluteNormalFile", func(t *testing.T) {
+		assertLoaded(t, nil, map[string]string{"CADENCE_CONFIG": normalPath})
+	})
+
+	t.Run("RelativePath", func(t *testing.T) {
+		t.Chdir(origDir)
+		assertLoaded(t, []string{"-config", "normal.yaml"}, nil)
+	})
+
+	t.Run("SymlinkSameDirectory", func(t *testing.T) {
+		assertLoaded(t, []string{"-config", sameDirLink}, nil)
+	})
+
+	t.Run("SymlinkExternalDirectory", func(t *testing.T) {
+		assertLoaded(t, nil, map[string]string{"CADENCE_CONFIG": extLink})
+	})
+
+	t.Run("KubernetesConfigMapSymlinkLayout", func(t *testing.T) {
+		assertLoaded(t, []string{"-config", k8sLink}, nil)
+	})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "BrokenSymlink", path: brokenLink},
+		{name: "MissingFile", path: filepath.Join(origDir, "missing.yaml")},
+		{name: "DirectoryPath", path: origDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load([]string{"-config", tc.path}, nil)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("Load(-config %s) err = %v, want ErrInvalidConfig", tc.path, err)
+			}
+			if !strings.Contains(err.Error(), tc.path) {
+				t.Fatalf("error %q did not preserve original path %q", err.Error(), tc.path)
+			}
+		})
+	}
+}

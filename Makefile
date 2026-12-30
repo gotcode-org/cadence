@@ -5,7 +5,7 @@ CROSS_TARGETS := linux/amd64 linux/arm64 darwin/arm64 windows/amd64
 
 VENV_DIR := .venv
 PRECOMMIT_CACHE := $(abspath .pre-commit-cache)
-PRECOMMIT := PRE_COMMIT_HOME=$(PRECOMMIT_CACHE) $(VENV_DIR)/bin/pre-commit
+PRECOMMIT := GIT_PAGER=cat PRE_COMMIT_HOME=$(PRECOMMIT_CACHE) $(VENV_DIR)/bin/pre-commit
 TOOLS_BIN := $(abspath .tools/go-bin)
 
 REQUIRED_GO_TOOLCHAIN := go1.27.5

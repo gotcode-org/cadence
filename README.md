@@ -166,9 +166,14 @@ Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `
 
 ### Build, Run, Logs, and Shutdown
 
+When `VERSION` is not set, Compose passes `VERSION=dev` to the `Dockerfile` build argument. Set `VERSION` explicitly when building a release so the embedded version is reported by `!version`:
+
 ```sh
-# Build and start in the background
+# Build and start in the background (defaults to VERSION=dev)
 docker compose up -d --build
+
+# Build and start with an explicit version embedded for !version
+VERSION=v0.1.0 docker compose up -d --build
 
 # Follow structured logs
 docker compose logs -f cadence

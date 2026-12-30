@@ -1031,10 +1031,7 @@ func TestGuildSessionJoinAndMoveSelfDeafFalse(t *testing.T) {
 	go func() {
 		moveDone <- sess.Move(context.Background(), 20)
 	}()
-	for {
-		if sess.TryAckMoveDisconnect() {
-			break
-		}
+	for !sess.TryAckMoveDisconnect() {
 		time.Sleep(time.Millisecond)
 	}
 	if err := <-moveDone; err != nil {

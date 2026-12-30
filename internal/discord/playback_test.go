@@ -648,7 +648,6 @@ type integrationVoiceConn struct {
 func (c *integrationVoiceConn) Open(context.Context, snowflake.ID, bool, bool) error { return nil }
 func (c *integrationVoiceConn) Close(context.Context) error                          { return nil }
 func (c *integrationVoiceConn) ChannelID() *snowflake.ID                             { return nil }
-func (c *integrationVoiceConn) voiceTransport() voice.Transport                      { return c.tr }
 
 type integrationTransport struct{}
 

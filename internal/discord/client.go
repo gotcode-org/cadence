@@ -675,7 +675,7 @@ func (c *Client) Reply(ctx context.Context, channelID snowflake.ID, content stri
 		rest.WithCtx(ctx),
 	); err != nil && c.logger != nil {
 		c.logger.Warn("failed to send command reply",
-			slog.Int64("channel_id", int64(channelID)),
+			slog.Uint64("channel_id", uint64(channelID)),
 			slog.Any("err", err),
 		)
 	}
@@ -836,13 +836,13 @@ func (c *Client) onReady(e *events.Ready) {
 		c.metrics.RecordGatewayEvent("ready")
 	}
 	if first {
-		c.logger.Info("discord gateway ready", slog.Int64("bot_user_id", int64(e.User.ID)))
+		c.logger.Info("discord gateway ready", slog.Uint64("bot_user_id", uint64(e.User.ID)))
 		if !closing && c.interactionHandler != nil && (c.playback != nil || c.registerCommandsFn != nil) {
 			c.scheduleSlashCommandRegistration()
 		}
 		return
 	}
-	c.logger.Info("discord gateway reconnected", slog.Bool("resumed", false), slog.Int64("bot_user_id", int64(e.User.ID)))
+	c.logger.Info("discord gateway reconnected", slog.Bool("resumed", false), slog.Uint64("bot_user_id", uint64(e.User.ID)))
 	if !closing && c.sessions != nil {
 		c.sessions.HandleGatewayReconnect(false)
 	}
@@ -868,7 +868,7 @@ func (c *Client) onVoiceServerUpdate(e *events.VoiceServerUpdate) {
 		return
 	}
 	c.logger.Info("discord voice server update",
-		slog.Int64("guild_id", int64(e.GuildID)),
+		slog.Uint64("guild_id", uint64(e.GuildID)),
 		slog.String("endpoint", *e.Endpoint),
 	)
 	if c.sessions != nil {
@@ -888,7 +888,7 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 	guildID := e.VoiceState.GuildID
 	if c.sessions != nil {
 		if sess, ok := c.sessions.Get(guildID); ok && sess.TryAckMoveDisconnect() {
-			c.logger.Info("discord bot voice disconnect acknowledged", slog.Int64("guild_id", int64(guildID)))
+			c.logger.Info("discord bot voice disconnect acknowledged", slog.Uint64("guild_id", uint64(guildID)))
 			return
 		}
 	}
@@ -901,7 +901,7 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 	c.asyncWG.Add(1)
 	c.mu.Unlock()
 
-	c.logger.Warn("discord bot voice disconnected externally", slog.Int64("guild_id", int64(guildID)))
+	c.logger.Warn("discord bot voice disconnected externally", slog.Uint64("guild_id", uint64(guildID)))
 	go func() {
 		defer c.asyncWG.Done()
 		if c.sessions == nil {
@@ -934,7 +934,7 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		}
 
 		c.logger.Warn("playback external disconnect cleanup failed; attempting session removal",
-			slog.Int64("guild_id", int64(guildID)),
+			slog.Uint64("guild_id", uint64(guildID)),
 			slog.Any("err", pbErr),
 		)
 		remDone := removeAndConfirmSenderDone(c.sessions, guildID, sess, 2*time.Second)
@@ -950,7 +950,7 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 				return
 			}
 			c.logger.Warn("playback force reset failed after session removal; scheduling background cleanup",
-				slog.Int64("guild_id", int64(guildID)),
+				slog.Uint64("guild_id", uint64(guildID)),
 				slog.Any("err", resetErr),
 			)
 		}

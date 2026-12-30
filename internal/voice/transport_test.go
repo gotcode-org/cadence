@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,13 +28,12 @@ import (
 )
 
 type fakeTransport struct {
-	mu           sync.Mutex
-	daveReady    bool
-	speaking     []disgovoice.SpeakingFlags
-	frames       [][]byte
-	writeFn      func(ctx context.Context, frame []byte) error
-	speakFn      func(ctx context.Context, flags disgovoice.SpeakingFlags) error
-	writeBlocked atomic.Bool
+	mu        sync.Mutex
+	daveReady bool
+	speaking  []disgovoice.SpeakingFlags
+	frames    [][]byte
+	writeFn   func(ctx context.Context, frame []byte) error
+	speakFn   func(ctx context.Context, flags disgovoice.SpeakingFlags) error
 }
 
 func newFakeTransport() *fakeTransport {

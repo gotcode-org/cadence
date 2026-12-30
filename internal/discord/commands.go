@@ -478,15 +478,6 @@ func (r *CommandRouter) prevalidateSlash(source *Client, req commandRequest) (st
 	return "", false
 }
 
-func (r *CommandRouter) callerVoiceChannel(source *Client, ctx context.Context, guildID, textChannelID, authorID snowflake.ID) (snowflake.ID, bool) {
-	vs, ok := r.voiceStateFn(source, guildID, authorID)
-	if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
-		r.replyFn(source, ctx, textChannelID, wrapCodeBlock("Join a voice channel in this server first."))
-		return 0, false
-	}
-	return *vs.ChannelID, true
-}
-
 func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req commandRequest) commandOutcome {
 	if req.Command == "help" {
 		text, ok := FormatHelp(req.Arg)

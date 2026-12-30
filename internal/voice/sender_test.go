@@ -467,7 +467,7 @@ func TestAudioSenderResumeTransportNonBlockingWhileLoopBusy(t *testing.T) {
 type capturedRecord struct {
 	level   slog.Level
 	msg     string
-	guildID int64
+	guildID uint64
 	hasErr  bool
 }
 
@@ -528,7 +528,7 @@ func (h *sharedLogHandler) Handle(_ context.Context, r slog.Record) error {
 	rec := capturedRecord{level: r.Level, msg: r.Message}
 	inspect := func(a slog.Attr) {
 		if a.Key == "guild_id" {
-			rec.guildID = a.Value.Int64()
+			rec.guildID = a.Value.Uint64()
 		}
 		if a.Key == "err" && a.Value.Any() != nil {
 			rec.hasErr = true

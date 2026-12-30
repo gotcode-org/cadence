@@ -205,7 +205,7 @@ func NewAudioSender(tr *SwitchableTransport, opts SenderOptions) (*AudioSender, 
 		logger = slog.New(slog.DiscardHandler)
 	}
 	if opts.GuildID != 0 {
-		logger = logger.With(slog.Int64("guild_id", int64(opts.GuildID)))
+		logger = logger.With(slog.Uint64("guild_id", uint64(opts.GuildID)))
 	}
 
 	loopCtx, loopCancel := context.WithCancel(context.Background())
@@ -415,10 +415,8 @@ func (s *AudioSender) PauseTransport(ctx context.Context) error {
 		return ErrSenderClosed
 	}
 	s.transportPaused = true
-	if !s.inRead && s.quiescent && !s.pauseFaulted {
-		// Already quiescent before any active read, though we still send pauseCmd
-		// so silence/speaking disablement runs if speaking was active.
-	}
+	// Even if already quiescent before any active read, we still send pauseCmd
+	// so silence/speaking disablement runs if speaking was active.
 	rc := s.readCancel
 	s.mu.Unlock()
 
@@ -757,7 +755,9 @@ func (s *AudioSender) handleCmd(cmd senderCmd) {
 			s.sourceID = 0
 			if s.speaking {
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
-				s.flushSilenceAndStopSpeaking(ctx)
+				if flushErr := s.flushSilenceAndStopSpeaking(ctx); flushErr != nil {
+					s.logger.Warn("failed to flush silence and stop speaking during clear", slog.Any("err", flushErr))
+				}
 				cancel()
 			}
 			c.err = closeErr
@@ -870,7 +870,9 @@ func (s *AudioSender) stepFrame() {
 			}
 			if s.speaking {
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
-				s.flushSilenceAndStopSpeaking(ctx)
+				if flushErr := s.flushSilenceAndStopSpeaking(ctx); flushErr != nil {
+					s.logger.Warn("failed to flush silence and stop speaking after track end", slog.Any("err", flushErr))
+				}
 				cancel()
 			}
 			if s.opts.OnTrackEnded != nil {
@@ -891,7 +893,9 @@ func (s *AudioSender) stepFrame() {
 			s.mu.Unlock()
 			if s.speaking {
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
-				s.flushSilenceAndStopSpeaking(ctx)
+				if flushErr := s.flushSilenceAndStopSpeaking(ctx); flushErr != nil {
+					s.logger.Warn("failed to flush silence and stop speaking after empty frame", slog.Any("err", flushErr))
+				}
 				cancel()
 			}
 			if s.opts.OnTrackEnded != nil {
@@ -982,8 +986,10 @@ func (s *AudioSender) flushSilenceAndStopSpeaking(ctx context.Context) error {
 		if hasDeadline && time.Until(deadline) < s.opts.FrameInterval {
 			break
 		}
-		writeCtx := ctx
-		var cancel context.CancelFunc
+		var (
+			writeCtx context.Context
+			cancel   context.CancelFunc
+		)
 		if hasDeadline {
 			rem := time.Until(deadline)
 			if rem > DefaultWriteTimeout {

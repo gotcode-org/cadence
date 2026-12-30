@@ -34,6 +34,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -368,9 +369,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		resolvedPath = strings.TrimSpace(configPath)
 	}
 	if resolvedPath != "" {
-		data, err := os.ReadFile(resolvedPath)
+		data, err := readConfigFile(resolvedPath)
 		if err != nil {
-			return Config{}, fmt.Errorf("%w: read config file %q: %w", ErrInvalidConfig, resolvedPath, err)
+			return Config{}, err
 		}
 		if err := decodeYAML(data, &cfg); err != nil {
 			return Config{}, err
@@ -398,6 +399,26 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func readConfigFile(resolvedPath string) ([]byte, error) {
+	realPath, err := filepath.EvalSymlinks(resolvedPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read config file %q: %w", ErrInvalidConfig, resolvedPath, err)
+	}
+	root, err := os.OpenRoot(filepath.Dir(realPath))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read config file %q: %w", ErrInvalidConfig, resolvedPath, err)
+	}
+	data, readErr := root.ReadFile(filepath.Base(realPath))
+	closeErr := root.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: read config file %q: %w", ErrInvalidConfig, resolvedPath, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("%w: close config root %q: %w", ErrInvalidConfig, resolvedPath, closeErr)
+	}
+	return data, nil
 }
 
 // ======================================================================================

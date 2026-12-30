@@ -25,7 +25,16 @@ import (
 	"strings"
 )
 
-const discordMessageMaxLen = 2000
+const (
+	discordMessageMaxLen = 2000
+	projectInfoSection   = "\nProject:\n" +
+		"  Copyright (C) 2026 Justin Ovens\n" +
+		"  Copyright (C) 2026 The GotCode Collective\n" +
+		"  Copyright (C) 2026 GOTUNIX Networks\n" +
+		"  License: GPL-3.0-or-later\n" +
+		"  Project: https://gotcode.org/projects/cadence\n" +
+		"  Source: https://github.com/gotcode-org/cadence\n"
+)
 
 // directModulePaths enumerates the direct require module paths in go.mod so
 // debug.ReadBuildInfo().Deps can be filtered to direct dependencies without
@@ -79,10 +88,12 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Cadence %s\n\n", sanitizeField(resolvedApp))
-	fmt.Fprintf(&b, "Go Runtime:   %s\n", sanitizeField(runtimeVersion))
+	fmt.Fprintf(&b, "Go Runtime: %s\n", sanitizeField(runtimeVersion))
 
 	if !ok || bi == nil {
-		b.WriteString("Go Toolchain: unavailable\n\nDependencies: unavailable")
+		b.WriteString("Go Toolchain: unavailable\n")
+		b.WriteString(projectInfoSection)
+		b.WriteString("\nDependencies: unavailable")
 		return wrapCodeBlock(b.String())
 	}
 
@@ -91,6 +102,7 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 		toolchain = "unavailable"
 	}
 	fmt.Fprintf(&b, "Go Toolchain: %s\n", toolchain)
+	b.WriteString(projectInfoSection)
 
 	deps := make([]depInfo, 0, len(directModulePaths))
 	for _, mod := range bi.Deps {
@@ -139,22 +151,16 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 		return wrapCodeBlock(b.String())
 	}
 
-	maxLabel := 0
-	for _, d := range deps {
-		if len(d.Label) > maxLabel {
-			maxLabel = len(d.Label)
-		}
-	}
-
 	maxBody := discordMessageMaxLen - len(codeFenceOpen) - len(codeFenceClose)
 	b.WriteString("\nDependencies:")
 	for _, d := range deps {
-		line := fmt.Sprintf("\n  %-*s  %s", maxLabel, d.Label, d.Version)
-		if b.Len()+len(line)+len("\n  ...") > maxBody {
+		wrapped := wrapTextWithIndent(fmt.Sprintf("%s: %s", d.Label, d.Version), narrowLineWidth, "  ", "    ")
+		entry := "\n" + strings.Join(wrapped, "\n")
+		if b.Len()+len(entry)+len("\n  ...") > maxBody {
 			b.WriteString("\n  ...")
 			break
 		}
-		b.WriteString(line)
+		b.WriteString(entry)
 	}
 	return wrapCodeBlock(b.String())
 }

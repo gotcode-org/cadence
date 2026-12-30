@@ -100,16 +100,28 @@ func TestFormatVersionReport(t *testing.T) {
 		if !strings.Contains(out, "Cadence v0.1.0") {
 			t.Fatalf("missing app version in %q", out)
 		}
-		if !strings.Contains(out, "Go Runtime:   go1.27.0") || !strings.Contains(out, "Go Toolchain: go1.27.5") {
-			t.Fatalf("missing aligned runtime/toolchain in %q", out)
+		if !strings.Contains(out, "Go Runtime: go1.27.0") || !strings.Contains(out, "Go Toolchain: go1.27.5") {
+			t.Fatalf("missing runtime/toolchain in %q", out)
+		}
+		for _, want := range []string{
+			"Copyright (C) 2026 Justin Ovens",
+			"Copyright (C) 2026 The GotCode Collective",
+			"Copyright (C) 2026 GOTUNIX Networks",
+			"License: GPL-3.0-or-later",
+			"Project: https://gotcode.org/projects/cadence",
+			"Source: https://github.com/gotcode-org/cadence",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing project info %q in:\n%s", want, out)
+			}
 		}
 		if strings.Contains(out, "websocket") {
 			t.Fatalf("indirect dependency websocket leaked into output:\n%s", out)
 		}
-		if !strings.Contains(out, "  disgo      v0.20.1 (replaced: v0.20.1-local)") ||
-			!strings.Contains(out, "  pion/opus  v0.2.0") ||
-			!strings.Contains(out, "  yaml/v3    v3.0.6") {
-			t.Fatalf("dependencies not aligned as expected:\n%s", out)
+		if !strings.Contains(out, "  disgo: v0.20.1 (replaced: v0.20.1-local)") ||
+			!strings.Contains(out, "  pion/opus: v0.2.0") ||
+			!strings.Contains(out, "  yaml/v3: v3.0.6") {
+			t.Fatalf("dependencies not formatted in compact narrow layout:\n%s", out)
 		}
 		if len(out) > discordMessageMaxLen {
 			t.Fatalf("output len %d exceeds %d", len(out), discordMessageMaxLen)

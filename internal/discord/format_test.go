@@ -97,15 +97,15 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 		})
 		assertValidFencedText(t, active)
 		if !strings.Contains(active, "[Music Bot 1] — NOW PLAYING") ||
-			!strings.Contains(active, "Title:      01_my *special* `track` ` ` `mix` ` ` .mp3") ||
-			!strings.Contains(active, "Artist:     Synth Artist") ||
-			!strings.Contains(active, "Album:      Night Album") ||
-			!strings.Contains(active, "Duration:   03:05") ||
-			!strings.Contains(active, "Source:     local") ||
-			!strings.Contains(active, "Requested:  Alice Admin") ||
-			!strings.Contains(active, "Channel:    #music-1") ||
-			!strings.Contains(active, "Status:     Playing") ||
-			!strings.Contains(active, "Up next:    1 track") {
+			!strings.Contains(active, "Title: 01_my *special* `track` ` ` `mix` ` `") ||
+			!strings.Contains(active, "Artist: Synth Artist") ||
+			!strings.Contains(active, "Album: Night Album") ||
+			!strings.Contains(active, "Duration: 03:05") ||
+			!strings.Contains(active, "Source: local") ||
+			!strings.Contains(active, "Requested: Alice Admin") ||
+			!strings.Contains(active, "Channel: #music-1") ||
+			!strings.Contains(active, "Status: Playing") ||
+			!strings.Contains(active, "Up next: 1 track") {
 			t.Fatalf("unexpected active nowplaying response:\n%s", active)
 		}
 
@@ -154,7 +154,8 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 		}, PlaybackContext{ChannelName: "#music-1"})
 		assertValidFencedText(t, truncated)
 		if !strings.Contains(truncated, "NOW PLAYING (Paused, #music-1)") ||
-			!strings.Contains(truncated, "current_song.mp3 [req: Alice]") ||
+			!strings.Contains(truncated, "  current_song.mp3") ||
+			!strings.Contains(truncated, "    req: Alice") ||
 			!strings.Contains(truncated, "UP NEXT (25)") ||
 			!strings.Contains(truncated, "... and ") ||
 			!strings.Contains(truncated, "Total: 26 tracks") {
@@ -182,6 +183,28 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 					t.Fatalf("got:\n%s\nwant substring %q", out, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("WrapTextWithIndentUnicodeAndLongTokens", func(t *testing.T) {
+		lines := wrapTextWithIndent("Play a local audio file immediately or add it to the queue.", 30, "  ", "  ")
+		if len(lines) < 2 {
+			t.Fatalf("expected wrapped lines, got %v", lines)
+		}
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "  ") {
+				t.Fatalf("line %q missing indent", line)
+			}
+			if utf8.RuneCountInString(line) > 30 {
+				t.Fatalf("line %q exceeds maxWidth 30", line)
+			}
+		}
+
+		// Multi-byte UTF-8 and unbreakable long token must stay intact and valid UTF-8.
+		longToken := strings.Repeat("🎵", 20)
+		tokLines := wrapTextWithIndent("prefix "+longToken+" suffix", 24, "  ", "    ")
+		if len(tokLines) != 3 || tokLines[1] != "    "+longToken {
+			t.Fatalf("unexpected long-token wrapping: %#v", tokLines)
 		}
 	})
 
@@ -231,6 +254,14 @@ func TestHelpSyncWithCatalogAndLength(t *testing.T) {
 			t.Fatalf("FormatHelp(%q) returned ok=false", def.Name)
 		}
 		assertValidFencedText(t, topicOut)
+	}
+
+	// Verify narrow-window line widths on stacked help overview (every description line <= narrowLineWidth).
+	inner := strings.TrimSuffix(strings.TrimPrefix(overview, codeFenceOpen), codeFenceClose)
+	for _, line := range strings.Split(inner, "\n") {
+		if strings.HasPrefix(line, "  ") && utf8.RuneCountInString(line) > narrowLineWidth {
+			t.Fatalf("help description line exceeds narrowLineWidth (%d): %q", narrowLineWidth, line)
+		}
 	}
 }
 
@@ -317,7 +348,8 @@ func TestAllCommandPathsFencedAndParity(t *testing.T) {
 	queueFull := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "play", Arg: "second.mp3", GuildID: 3, AuthorID: 10})
 	assertValidFencedText(t, queueFull.Message)
 	if !queueFull.Ephemeral || queueFull.Target != bot1 ||
-		!strings.Contains(queueFull.Message, fmt.Sprintf("[bot1] Playback queue is full (maximum %d tracks).", DefaultMaxQueueLen)) {
+		!strings.Contains(queueFull.Message, "[bot1] Playback queue is full (maximum 100") ||
+		!strings.Contains(queueFull.Message, "tracks).") {
 		t.Fatalf("unexpected queue-full response: %+v", queueFull)
 	}
 
@@ -326,7 +358,8 @@ func TestAllCommandPathsFencedAndParity(t *testing.T) {
 	cleanupPending := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "leave", GuildID: 3, AuthorID: 10})
 	assertValidFencedText(t, cleanupPending.Message)
 	if !cleanupPending.Ephemeral || cleanupPending.Target != bot1 ||
-		!strings.Contains(cleanupPending.Message, "[bot1] Leave cleanup pending; voice identity quarantined until teardown completes.") {
+		!strings.Contains(cleanupPending.Message, "[bot1] Leave cleanup pending;") ||
+		!strings.Contains(cleanupPending.Message, "teardown completes.") {
 		t.Fatalf("unexpected cleanup-pending response: %+v", cleanupPending)
 	}
 }
@@ -401,13 +434,13 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 	assertValidFencedText(t, playPrefix.Message)
 	for _, want := range []string{
 		"[bot1] — NOW PLAYING",
-		"Title:      Harder, Better, Faster",
-		"Artist:     Daft Punk",
-		"Album:      Discovery",
-		"Duration:   03:44",
-		"Source:     local",
-		"Requested:  Justin",
-		"Channel:    #707",
+		"Title: Harder, Better, Faster",
+		"Artist: Daft Punk",
+		"Album: Discovery",
+		"Duration: 03:44",
+		"Source: local",
+		"Requested: Justin",
+		"Channel: #707",
 	} {
 		if !strings.Contains(playPrefix.Message, want) {
 			t.Fatalf("!play output missing %q:\n%s", want, playPrefix.Message)
@@ -423,7 +456,9 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 		IsSlash:    true,
 	})
 	assertValidFencedText(t, playSlash.Message)
-	if !strings.Contains(playSlash.Message, "[bot1] Queued #1: Harder, Better, Faster (03:44) — requested by Alex") {
+	if !strings.Contains(playSlash.Message, "[bot1] Queued #1") ||
+		!strings.Contains(playSlash.Message, "  Harder, Better, Faster") ||
+		!strings.Contains(playSlash.Message, "  03:44 • requested by Alex") {
 		t.Fatalf("unexpected /play queued output:\n%s", playSlash.Message)
 	}
 
@@ -436,14 +471,18 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 	qOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "queue", GuildID: 10, AuthorID: 1})
 	assertValidFencedText(t, qOut.Message)
 	if !strings.Contains(qOut.Message, "NOW PLAYING (Playing, #707)") ||
-		!strings.Contains(qOut.Message, "Harder, Better, Faster — Daft Punk (03:44) [req: Justin]") ||
-		!strings.Contains(qOut.Message, "1. Harder, Better, Faster — Daft Punk (03:44) [req: Alex]") {
+		!strings.Contains(qOut.Message, "  Harder, Better, Faster") ||
+		!strings.Contains(qOut.Message, "    Daft Punk • 03:44 • req: Justin") ||
+		!strings.Contains(qOut.Message, "  1. Harder, Better, Faster") ||
+		!strings.Contains(qOut.Message, "     Daft Punk • 03:44 • req: Alex") {
 		t.Fatalf("unexpected !queue output:\n%s", qOut.Message)
 	}
 
 	skipOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "skip", GuildID: 10, AuthorID: 1})
 	assertValidFencedText(t, skipOut.Message)
-	if !strings.Contains(skipOut.Message, "[bot1] Skipped Harder, Better, Faster -> Now playing: Harder, Better, Faster (req: Alex)") {
+	if !strings.Contains(skipOut.Message, "[bot1] Skipped") ||
+		!strings.Contains(skipOut.Message, "Now playing:") ||
+		!strings.Contains(skipOut.Message, "  Daft Punk • 03:44 • req: Alex") {
 		t.Fatalf("unexpected !skip output:\n%s", skipOut.Message)
 	}
 }

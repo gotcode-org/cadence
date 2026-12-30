@@ -182,7 +182,7 @@ func BuildSlashCommands() []disgodiscord.ApplicationCommandCreate {
 }
 
 // FormatHelp renders the grouped command overview or detailed help for topic
-// inside a Discord fenced `text` code block.
+// inside a Discord fenced `text` code block using a narrow-window stacked layout.
 // The boolean return is false when topic is non-empty and does not match any command.
 func FormatHelp(topic string) (string, bool) {
 	trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(topic, "!"), "/")))
@@ -193,12 +193,6 @@ func FormatHelp(topic string) (string, bool) {
 				return fmt.Sprintf("%s | /%s", def.PrefixUsage, def.Name)
 			}
 			return def.PrefixUsage
-		}
-		maxUsage := 0
-		for _, def := range commandCatalog {
-			if u := len(usageFor(def)); u > maxUsage {
-				maxUsage = u
-			}
 		}
 
 		var b strings.Builder
@@ -211,10 +205,21 @@ func FormatHelp(topic string) (string, bool) {
 				if def.Category != cat {
 					continue
 				}
-				fmt.Fprintf(&b, "  %-*s  %s\n", maxUsage, usageFor(def), def.Summary)
+				b.WriteString(usageFor(def))
+				b.WriteByte('\n')
+				for _, line := range wrapTextWithIndent(def.Summary, narrowLineWidth, "  ", "  ") {
+					b.WriteString(line)
+					b.WriteByte('\n')
+				}
 			}
 		}
-		b.WriteString("\nUse !help <topic> or /help topic:<command> for details.")
+		b.WriteByte('\n')
+		for i, line := range wrapTextWithIndent("Use !help <topic> or /help topic:<command> for details.", narrowLineWidth, "", "") {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(line)
+		}
 		return wrapCodeBlock(b.String()), true
 	}
 
@@ -233,19 +238,31 @@ func FormatHelp(topic string) (string, bool) {
 	for _, def := range commandCatalog {
 		valid = append(valid, def.Name)
 	}
-	return wrapCodeBlock(fmt.Sprintf("Unknown help topic %q.\nValid topics: %s", strings.TrimSpace(topic), strings.Join(valid, ", "))), false
+	var b strings.Builder
+	fmt.Fprintf(&b, "Unknown help topic %q.\n", strings.TrimSpace(topic))
+	for i, line := range wrapTextWithIndent("Valid topics: "+strings.Join(valid, ", "), narrowLineWidth, "", "") {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+	}
+	return wrapCodeBlock(b.String()), false
 }
 
 func formatCommandHelp(def CommandDef) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s (%s)\n\n", strings.ToUpper(def.Name), def.Category)
-	fmt.Fprintf(&b, "%s\n\n", def.Details)
-	fmt.Fprintf(&b, "Prefix:   %s", def.PrefixUsage)
+	for _, line := range wrapTextWithIndent(def.Details, narrowLineWidth, "", "") {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
+	fmt.Fprintf(&b, "Prefix: %s", def.PrefixUsage)
 	if def.SlashUsage != "" {
-		fmt.Fprintf(&b, "\nSlash:    %s", def.SlashUsage)
+		fmt.Fprintf(&b, "\nSlash: %s", def.SlashUsage)
 	}
 	if len(def.Aliases) > 0 {
-		fmt.Fprintf(&b, "\nAliases:  %s", strings.Join(def.Aliases, ", "))
+		fmt.Fprintf(&b, "\nAliases: %s", strings.Join(def.Aliases, ", "))
 	}
 	return wrapCodeBlock(b.String())
 }

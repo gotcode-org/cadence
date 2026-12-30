@@ -387,7 +387,7 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	evJoinFail := newTestMessageEvent(500, 900, 33, false, false, "!join")
 	evJoinFail.MessageID = 70007
 	bot1.Client.onGuildMessageCreate(evJoinFail)
-	if r = <-replies; !strings.Contains(r, "join (bot1): join failed") {
+	if r = <-replies; !strings.Contains(r, "join failed") || !strings.Contains(r, "(bot1)") {
 		t.Fatalf("failed join reply = %q", r)
 	}
 	if _, busy := reg.Allocator().LookupIdentity(500, "bot1"); busy {
@@ -494,7 +494,7 @@ func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
 	ev.MessageID = 80001
 	bot1.Client.onGuildMessageCreate(ev)
 
-	if r := <-replies; !strings.Contains(r, "interrupted before confirmation") {
+	if r := <-replies; !strings.Contains(r, "Voice connection was interrupted") || !strings.Contains(r, "before confirmation") {
 		t.Fatalf("reply on lost reservation = %q", r)
 	}
 	if _, busy := reg.Allocator().LookupIdentity(600, "bot1"); busy {
@@ -716,7 +716,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 		t.Fatalf("!play a.mp3 = %+v", m)
 	}
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play b.mp3"))
-	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1] Queued #1: b.mp3") {
+	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1] Queued #1") || !strings.Contains(m.text, "b.mp3") {
 		t.Fatalf("!play b.mp3 = %+v", m)
 	}
 
@@ -745,7 +745,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 	}{
 		{"!pause", "[bot1] Playback paused."},
 		{"!resume", "[bot1] Playback resumed."},
-		{"!skip", "[bot1] Skipped a.mp3 -> Now playing: b.mp3"},
+		{"!skip", "Now playing:\n  b.mp3"},
 		{"!clear", "[bot1] Playback queue is already empty."},
 		{"!stop", "[bot1] Playback stopped."},
 		{"!leave", "[bot1] Left voice channel."},

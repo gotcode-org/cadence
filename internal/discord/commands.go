@@ -764,22 +764,13 @@ func (r *CommandRouter) runSkip(ctx context.Context, guildID, targetChannel snow
 	if skipped == nil && err == nil {
 		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing.")}
 	}
-	skippedTitle := trackDisplayTitle(*skipped)
 	if err != nil {
 		if next != nil {
-			summary := fmt.Sprintf("Skipped %s -> Now playing: %s (with warning).", skippedTitle, trackDisplayTitle(*next))
-			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, summary, err), Ephemeral: true}
+			return commandOutcome{Target: id, Message: formatSkipWarningResponse(id.ID, *skipped, *next, err), Ephemeral: true}
 		}
 		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to skip track.", err), Ephemeral: true}
 	}
-	if next != nil {
-		nextLine := fmt.Sprintf("Skipped %s -> Now playing: %s", skippedTitle, trackDisplayTitle(*next))
-		if req := trackRequesterName(*next); req != "" {
-			nextLine = fmt.Sprintf("%s (req: %s)", nextLine, req)
-		}
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, nextLine)}
-	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Skipped %s (queue is now empty).", skippedTitle))}
+	return commandOutcome{Target: id, Message: formatSkipResponse(id.ID, *skipped, next)}
 }
 
 func (r *CommandRouter) runPause(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {

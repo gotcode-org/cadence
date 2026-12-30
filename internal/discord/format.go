@@ -25,9 +25,60 @@ import (
 )
 
 const (
-	codeFenceOpen  = "```text\n"
-	codeFenceClose = "\n```"
+	codeFenceOpen   = "```text\n"
+	codeFenceClose  = "\n```"
+	narrowLineWidth = 46
 )
+
+// wrapTextWithIndent wraps text at word boundaries to at most maxWidth visible
+// runes per line, applying firstIndent to the first line and contIndent to
+// subsequent lines. Unbreakable tokens longer than the available line width
+// are kept intact on their own line rather than split mid-token.
+func wrapTextWithIndent(text string, maxWidth int, firstIndent, contIndent string) []string {
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return nil
+	}
+	if maxWidth <= 0 {
+		maxWidth = narrowLineWidth
+	}
+
+	var lines []string
+	indent := firstIndent
+	indentRunes := utf8.RuneCountInString(indent)
+	var cur strings.Builder
+	curRunes := 0
+
+	flush := func() {
+		lines = append(lines, indent+cur.String())
+		cur.Reset()
+		curRunes = 0
+		indent = contIndent
+		indentRunes = utf8.RuneCountInString(indent)
+	}
+
+	for _, w := range words {
+		wRunes := utf8.RuneCountInString(w)
+		if curRunes == 0 {
+			cur.WriteString(w)
+			curRunes = wRunes
+			continue
+		}
+		if indentRunes+curRunes+1+wRunes <= maxWidth {
+			cur.WriteByte(' ')
+			cur.WriteString(w)
+			curRunes += 1 + wRunes
+			continue
+		}
+		flush()
+		cur.WriteString(w)
+		curRunes = wRunes
+	}
+	if curRunes > 0 {
+		lines = append(lines, indent+cur.String())
+	}
+	return lines
+}
 
 // sanitizeCodeBlockText neutralizes triple backticks so untrusted text (such as
 // filenames or error strings) cannot prematurely close a Discord fenced block.
@@ -151,9 +202,14 @@ func identityPrefix(id string) string {
 }
 
 // formatIdentityMessage formats a single-line or multi-line confirmation/status
-// message attributed to id inside a fenced `text` block.
+// message attributed to id inside a fenced `text` block, wrapping long lines
+// for narrow Discord windows.
 func formatIdentityMessage(id string, msg string) string {
-	return wrapCodeBlock(identityPrefix(id) + msg)
+	lines := wrapTextWithIndent(identityPrefix(id)+msg, narrowLineWidth, "", "  ")
+	if len(lines) == 0 {
+		return wrapCodeBlock(identityPrefix(id) + msg)
+	}
+	return wrapCodeBlock(strings.Join(lines, "\n"))
 }
 
 // cleanUserError strips internal Go package prefixes from error strings so user
@@ -187,7 +243,7 @@ func formatIdentityError(id string, summary string, err error) string {
 	if err == nil {
 		return formatIdentityMessage(id, summary)
 	}
-	return wrapCodeBlock(fmt.Sprintf("%s%s\nReason: %s", identityPrefix(id), summary, cleanUserError(err)))
+	return formatIdentityErrorReason(id, summary, cleanUserError(err))
 }
 
 // formatIdentityErrorReason formats a failure response using a preformatted reason string.
@@ -196,7 +252,10 @@ func formatIdentityErrorReason(id string, summary string, reason string) string 
 	if reason == "" {
 		return formatIdentityMessage(id, summary)
 	}
-	return wrapCodeBlock(fmt.Sprintf("%s%s\nReason: %s", identityPrefix(id), summary, reason))
+	var lines []string
+	lines = append(lines, wrapTextWithIndent(identityPrefix(id)+summary, narrowLineWidth, "", "  ")...)
+	lines = append(lines, wrapTextWithIndent(reason, narrowLineWidth, "Reason: ", "  ")...)
+	return wrapCodeBlock(strings.Join(lines, "\n"))
 }
 
 func pluralTracks(n int) string {
@@ -219,53 +278,43 @@ func playbackStatusLabel(st PlaybackState) string {
 	}
 }
 
-func formatTrackSummaryLine(t QueueTrack) string {
-	var b strings.Builder
-	b.WriteString(trackDisplayTitle(t))
+func trackMetaDetailLine(t QueueTrack) string {
+	var parts []string
 	if artist := safeInlineText(t.Spec.Metadata.Artist); artist != "" {
-		b.WriteString(" — ")
-		b.WriteString(artist)
+		parts = append(parts, artist)
 	}
 	if dur := formatTrackDuration(t.Spec.Metadata.Duration); dur != "" {
-		fmt.Fprintf(&b, " (%s)", dur)
+		parts = append(parts, dur)
 	}
 	if req := trackRequesterName(t); req != "" {
-		fmt.Fprintf(&b, " [req: %s]", req)
+		parts = append(parts, "req: "+req)
 	}
-	return b.String()
+	return strings.Join(parts, " • ")
+}
+
+func appendLabeledField(b *strings.Builder, label, value string) {
+	if value == "" {
+		return
+	}
+	for _, line := range wrapTextWithIndent(value, narrowLineWidth, label+": ", "  ") {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
 }
 
 func formatTrackDetailsBlock(id, heading string, t QueueTrack, pctx PlaybackContext, status, upNext string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s— %s\n\n", identityPrefix(id), heading)
-	fmt.Fprintf(&b, "Title:      %s", trackDisplayTitle(t))
-	if artist := safeInlineText(t.Spec.Metadata.Artist); artist != "" {
-		fmt.Fprintf(&b, "\nArtist:     %s", artist)
-	}
-	if album := safeInlineText(t.Spec.Metadata.Album); album != "" {
-		fmt.Fprintf(&b, "\nAlbum:      %s", album)
-	}
-	if dur := formatTrackDuration(t.Spec.Metadata.Duration); dur != "" {
-		fmt.Fprintf(&b, "\nDuration:   %s", dur)
-	}
-	if provider := safeInlineText(t.Spec.Metadata.Provider); provider != "" {
-		fmt.Fprintf(&b, "\nSource:     %s", provider)
-	}
-	if srcURL := safeInlineText(t.Spec.Metadata.SourceURL); srcURL != "" {
-		fmt.Fprintf(&b, "\nURL:        %s", srcURL)
-	}
-	if req := trackRequesterName(t); req != "" {
-		fmt.Fprintf(&b, "\nRequested:  %s", req)
-	}
-	if ch := safeInlineText(pctx.ChannelName); ch != "" {
-		fmt.Fprintf(&b, "\nChannel:    %s", ch)
-	}
-	if status != "" {
-		fmt.Fprintf(&b, "\nStatus:     %s", status)
-	}
-	if upNext != "" {
-		fmt.Fprintf(&b, "\nUp next:    %s", upNext)
-	}
+	fmt.Fprintf(&b, "%s— %s\n", identityPrefix(id), heading)
+	appendLabeledField(&b, "Title", trackDisplayTitle(t))
+	appendLabeledField(&b, "Artist", safeInlineText(t.Spec.Metadata.Artist))
+	appendLabeledField(&b, "Album", safeInlineText(t.Spec.Metadata.Album))
+	appendLabeledField(&b, "Duration", formatTrackDuration(t.Spec.Metadata.Duration))
+	appendLabeledField(&b, "Source", safeInlineText(t.Spec.Metadata.Provider))
+	appendLabeledField(&b, "URL", safeInlineText(t.Spec.Metadata.SourceURL))
+	appendLabeledField(&b, "Requested", trackRequesterName(t))
+	appendLabeledField(&b, "Channel", safeInlineText(pctx.ChannelName))
+	appendLabeledField(&b, "Status", status)
+	appendLabeledField(&b, "Up next", upNext)
 	return wrapCodeBlock(b.String())
 }
 
@@ -277,14 +326,74 @@ func formatPlayStartedResponse(id string, res EnqueueResult, pctx PlaybackContex
 // formatPlayQueuedResponse renders the `!play` / `/play` response when a track is queued.
 func formatPlayQueuedResponse(id string, res EnqueueResult) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Queued #%d: %s", res.Position, trackDisplayTitle(res.Track))
+	fmt.Fprintf(&b, "%sQueued #%d", identityPrefix(id), res.Position)
+	for _, line := range wrapTextWithIndent(trackDisplayTitle(res.Track), narrowLineWidth, "  ", "  ") {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	var subParts []string
 	if dur := formatTrackDuration(res.Track.Spec.Metadata.Duration); dur != "" {
-		fmt.Fprintf(&b, " (%s)", dur)
+		subParts = append(subParts, dur)
 	}
 	if req := trackRequesterName(res.Track); req != "" {
-		fmt.Fprintf(&b, " — requested by %s", req)
+		subParts = append(subParts, "requested by "+req)
 	}
-	return formatIdentityMessage(id, b.String())
+	if len(subParts) > 0 {
+		for _, line := range wrapTextWithIndent(strings.Join(subParts, " • "), narrowLineWidth, "  ", "  ") {
+			b.WriteByte('\n')
+			b.WriteString(line)
+		}
+	}
+	return wrapCodeBlock(b.String())
+}
+
+// formatSkipResponse renders the `!skip` / `/skip` response in a stacked narrow-window layout.
+func formatSkipResponse(id string, skipped QueueTrack, next *QueueTrack) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%sSkipped", identityPrefix(id))
+	for _, line := range wrapTextWithIndent(trackDisplayTitle(skipped), narrowLineWidth, "  ", "  ") {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	if next == nil {
+		b.WriteString("\n  Queue is now empty.")
+		return wrapCodeBlock(b.String())
+	}
+	b.WriteString("\n\nNow playing:")
+	for _, line := range wrapTextWithIndent(trackDisplayTitle(*next), narrowLineWidth, "  ", "  ") {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	if metaLine := trackMetaDetailLine(*next); metaLine != "" {
+		for _, line := range wrapTextWithIndent(metaLine, narrowLineWidth, "  ", "  ") {
+			b.WriteByte('\n')
+			b.WriteString(line)
+		}
+	}
+	return wrapCodeBlock(b.String())
+}
+
+// formatSkipWarningResponse renders a `!skip` / `/skip` response when advancement
+// succeeded with a non-fatal warning.
+func formatSkipWarningResponse(id string, skipped QueueTrack, next QueueTrack, err error) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%sSkipped", identityPrefix(id))
+	for _, line := range wrapTextWithIndent(trackDisplayTitle(skipped), narrowLineWidth, "  ", "  ") {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	b.WriteString("\n\nNow playing:")
+	for _, line := range wrapTextWithIndent(trackDisplayTitle(next), narrowLineWidth, "  ", "  ") {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	if err != nil {
+		for _, line := range wrapTextWithIndent(cleanUserError(err), narrowLineWidth, "Reason: ", "  ") {
+			b.WriteByte('\n')
+			b.WriteString(line)
+		}
+	}
+	return wrapCodeBlock(b.String())
 }
 
 // formatNowPlayingResponse renders the `!np` / `/nowplaying` fenced `text` block.
@@ -300,6 +409,15 @@ func formatNowPlayingResponse(id string, snap PlaybackSnapshot, pctx PlaybackCon
 		playbackStatusLabel(snap.State),
 		pluralTracks(len(snap.Queue)),
 	)
+}
+
+func formatQueuedEntryBlock(prefixIndent, contIndent string, t QueueTrack) string {
+	var lines []string
+	lines = append(lines, wrapTextWithIndent(trackDisplayTitle(t), narrowLineWidth, prefixIndent, contIndent)...)
+	if metaLine := trackMetaDetailLine(t); metaLine != "" {
+		lines = append(lines, wrapTextWithIndent(metaLine, narrowLineWidth, contIndent, contIndent)...)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // formatQueueResponse renders the `!queue` / `/queue` fenced `text` block,
@@ -318,7 +436,7 @@ func formatQueueResponse(id string, snap PlaybackSnapshot, pctx PlaybackContext)
 		if ch := safeInlineText(pctx.ChannelName); ch != "" {
 			header = fmt.Sprintf("%s, %s", header, ch)
 		}
-		fmt.Fprintf(&b, "\nNOW PLAYING (%s)\n  %s", header, formatTrackSummaryLine(*snap.Current))
+		fmt.Fprintf(&b, "\nNOW PLAYING (%s)\n%s", header, formatQueuedEntryBlock("  ", "    ", *snap.Current))
 	} else {
 		fmt.Fprintf(&b, "\nSTATUS\n  %s", playbackStatusLabel(snap.State))
 	}
@@ -335,16 +453,16 @@ func formatQueueResponse(id string, snap PlaybackSnapshot, pctx PlaybackContext)
 	fmt.Fprintf(&b, "\n\nUP NEXT (%d)", len(snap.Queue))
 	shown := 0
 	for i := 0; i < len(snap.Queue) && i < maxDisplay; i++ {
-		line := fmt.Sprintf("\n  %d. %s", i+1, formatTrackSummaryLine(snap.Queue[i]))
+		entry := "\n" + formatQueuedEntryBlock(fmt.Sprintf("  %d. ", i+1), "     ", snap.Queue[i])
 		remaining := len(snap.Queue) - (i + 1)
 		omitNotice := ""
 		if remaining > 0 {
 			omitNotice = fmt.Sprintf("\n  ... and %d more", remaining)
 		}
-		if b.Len()+len(line)+len(omitNotice)+len(footerTotal) > maxBody {
+		if b.Len()+len(entry)+len(omitNotice)+len(footerTotal) > maxBody {
 			break
 		}
-		b.WriteString(line)
+		b.WriteString(entry)
 		shown++
 	}
 	if omitted := len(snap.Queue) - shown; omitted > 0 {

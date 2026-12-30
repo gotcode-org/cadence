@@ -433,14 +433,14 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 	})
 	assertValidFencedText(t, playPrefix.Message)
 	for _, want := range []string{
-		"[bot1] — NOW PLAYING",
-		"Title: Harder, Better, Faster",
+		"[bot1] Harder, Better, Faster",
 		"Artist: Daft Punk",
 		"Album: Discovery",
 		"Duration: 03:44",
 		"Source: local",
 		"Requested: Justin",
 		"Channel: #707",
+		"Now Playing",
 	} {
 		if !strings.Contains(playPrefix.Message, want) {
 			t.Fatalf("!play output missing %q:\n%s", want, playPrefix.Message)
@@ -457,8 +457,9 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 	})
 	assertValidFencedText(t, playSlash.Message)
 	if !strings.Contains(playSlash.Message, "[bot1] Queued #1") ||
-		!strings.Contains(playSlash.Message, "  Harder, Better, Faster") ||
-		!strings.Contains(playSlash.Message, "  03:44 • requested by Alex") {
+		!strings.Contains(playSlash.Message, "Harder, Better, Faster") ||
+		!strings.Contains(playSlash.Message, "Duration: 03:44") ||
+		!strings.Contains(playSlash.Message, "Requested: Alex") {
 		t.Fatalf("unexpected /play queued output:\n%s", playSlash.Message)
 	}
 
@@ -470,19 +471,21 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 
 	qOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "queue", GuildID: 10, AuthorID: 1})
 	assertValidFencedText(t, qOut.Message)
-	if !strings.Contains(qOut.Message, "NOW PLAYING (Playing, #707)") ||
-		!strings.Contains(qOut.Message, "  Harder, Better, Faster") ||
-		!strings.Contains(qOut.Message, "    Daft Punk • 03:44 • req: Justin") ||
-		!strings.Contains(qOut.Message, "  1. Harder, Better, Faster") ||
-		!strings.Contains(qOut.Message, "     Daft Punk • 03:44 • req: Alex") {
+	if !strings.Contains(qOut.Message, "[bot1] Playback Queue") ||
+		!strings.Contains(qOut.Message, "Now Playing (Playing, #707)") ||
+		!strings.Contains(qOut.Message, "Harder, Better, Faster") ||
+		!strings.Contains(qOut.Message, "Daft Punk • 03:44 • req: Justin") ||
+		!strings.Contains(qOut.Message, "1. Harder, Better, Faster") ||
+		!strings.Contains(qOut.Message, "req: Alex") {
 		t.Fatalf("unexpected !queue output:\n%s", qOut.Message)
 	}
 
 	skipOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "skip", GuildID: 10, AuthorID: 1})
 	assertValidFencedText(t, skipOut.Message)
-	if !strings.Contains(skipOut.Message, "[bot1] Skipped") ||
-		!strings.Contains(skipOut.Message, "Now playing:") ||
-		!strings.Contains(skipOut.Message, "  Daft Punk • 03:44 • req: Alex") {
+	if !strings.Contains(skipOut.Message, "[bot1] Skipped Track") ||
+		!strings.Contains(skipOut.Message, "Skipped: Harder, Better, Faster") ||
+		!strings.Contains(skipOut.Message, "Now playing: Harder, Better, Faster") ||
+		!strings.Contains(skipOut.Message, "req: Alex") {
 		t.Fatalf("unexpected !skip output:\n%s", skipOut.Message)
 	}
 }

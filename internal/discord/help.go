@@ -266,3 +266,78 @@ func formatCommandHelp(def CommandDef) string {
 	}
 	return wrapCodeBlock(b.String())
 }
+
+// PresentHelp builds a transport-agnostic ResponsePresentation for the help
+// overview or a specific command topic. The boolean return is false when topic
+// is non-empty and does not match any command.
+func PresentHelp(topic string) (ResponsePresentation, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(topic, "!"), "/")))
+	if trimmed == "" {
+		categories := []string{"Playback", "Voice", "General"}
+		usageFor := func(def CommandDef) string {
+			if def.Slash {
+				return fmt.Sprintf("%s | /%s", def.PrefixUsage, def.Name)
+			}
+			return def.PrefixUsage
+		}
+		fields := make([]PresentationField, 0, len(categories))
+		for _, cat := range categories {
+			var lines []string
+			for _, def := range commandCatalog {
+				if def.Category != cat {
+					continue
+				}
+				lines = append(lines, fmt.Sprintf("%s — %s", usageFor(def), def.Summary))
+			}
+			fields = append(fields, PresentationField{
+				Name:  cat,
+				Value: strings.Join(lines, "\n"),
+			})
+		}
+		return ResponsePresentation{
+			Tone:   ToneInfo,
+			Title:  "Cadence — Commands",
+			Fields: fields,
+			Footer: "Use !help <topic> or /help topic:<command> for details.",
+		}, true
+	}
+
+	for _, def := range commandCatalog {
+		if def.Name == trimmed {
+			return presentCommandHelp(def), true
+		}
+		for _, alias := range def.Aliases {
+			if alias == trimmed {
+				return presentCommandHelp(def), true
+			}
+		}
+	}
+
+	valid := make([]string, 0, len(commandCatalog))
+	for _, def := range commandCatalog {
+		valid = append(valid, def.Name)
+	}
+	return ResponsePresentation{
+		Tone:        ToneWarning,
+		Title:       fmt.Sprintf("Unknown help topic %q", strings.TrimSpace(topic)),
+		Description: "Valid topics: " + strings.Join(valid, ", "),
+	}, false
+}
+
+func presentCommandHelp(def CommandDef) ResponsePresentation {
+	fields := []PresentationField{
+		{Name: "Prefix", Value: def.PrefixUsage, Inline: true},
+	}
+	if def.SlashUsage != "" {
+		fields = append(fields, PresentationField{Name: "Slash", Value: def.SlashUsage, Inline: true})
+	}
+	if len(def.Aliases) > 0 {
+		fields = append(fields, PresentationField{Name: "Aliases", Value: strings.Join(def.Aliases, ", "), Inline: true})
+	}
+	return ResponsePresentation{
+		Tone:        ToneInfo,
+		Title:       fmt.Sprintf("%s (%s)", strings.ToUpper(def.Name), def.Category),
+		Description: def.Details,
+		Fields:      fields,
+	}
+}

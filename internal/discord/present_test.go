@@ -1,0 +1,553 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package discord
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
+	"gotcode.org/gotcode/cadence/internal/config"
+)
+
+func TestToneColors(t *testing.T) {
+	cases := []struct {
+		tone ResponseTone
+		want int
+	}{
+		{ToneInfo, colorInfo},
+		{ToneSuccess, colorSuccess},
+		{ToneWarning, colorWarning},
+		{ToneError, colorError},
+		{ResponseTone(99), colorInfo},
+	}
+	for _, tc := range cases {
+		if got := toneColor(tc.tone); got != tc.want {
+			t.Fatalf("toneColor(%d) = %#x, want %#x", tc.tone, got, tc.want)
+		}
+	}
+}
+
+func TestValidateMediaURL(t *testing.T) {
+	valid := []string{
+		"https://example.com/art.png",
+		"http://cdn.example.org/cover.jpg?size=512",
+		"  HTTPS://Example.COM/path ",
+	}
+	for _, raw := range valid {
+		u, ok := ValidateMediaURL(raw)
+		if !ok || u == "" {
+			t.Fatalf("ValidateMediaURL(%q) = (%q, %v), want valid", raw, u, ok)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"data:image/png;base64,AAAA",
+		"/local/media/song.mp3",
+		"https://user:pass@example.com/art.png",
+		"https://example.com/has space.png",
+		"https://example.com/\nnewline",
+		"https://",
+		"https://example.com/" + strings.Repeat("a", maxMediaURLLen),
+	}
+	for _, raw := range invalid {
+		if u, ok := ValidateMediaURL(raw); ok {
+			t.Fatalf("ValidateMediaURL(%q) = (%q, true), want invalid", raw, u)
+		}
+	}
+}
+
+func TestRenderDiscordMessageSecurityAndParity(t *testing.T) {
+	pres := ResponsePresentation{
+		Tone:        ToneSuccess,
+		IdentityID:  "primary",
+		Title:       "Track [Fake](https://evil.test) *bold* `code`",
+		TitleURL:    "https://music.example.com/track/1",
+		Description: "@everyone @here <@12345> <@&67890>\nSecond line",
+		Fields: []PresentationField{
+			{Name: "Artist", Value: "Artist_Name", Inline: true},
+			{Name: "Duration", Value: "03:45", Inline: true},
+		},
+		Thumbnail: "javascript:alert(1)", // Invalid artwork must be omitted, not fail.
+		Image:     "https://cdn.example.com/cover.png",
+		Footer:    "Requested by User",
+		Links: []PresentationLink{
+			{Label: "Source", URL: "https://music.example.com/source"},
+			{Label: "Wiki", URL: "https://en.wikipedia.org/wiki/Song_(track)"},
+			{Label: "Bad", URL: "file:///secret"},
+		},
+	}
+
+	msg := RenderDiscordMessage(pres, true)
+	if msg.Flags&disgodiscord.MessageFlagEphemeral == 0 {
+		t.Fatal("expected MessageFlagEphemeral to be set")
+	}
+	if msg.AllowedMentions == nil || len(msg.AllowedMentions.Parse) != 0 || msg.AllowedMentions.RepliedUser {
+		t.Fatalf("expected all mentions disabled, got %+v", msg.AllowedMentions)
+	}
+	if len(msg.Embeds) != 1 {
+		t.Fatalf("len(Embeds) = %d, want 1", len(msg.Embeds))
+	}
+	emb := msg.Embeds[0]
+	if emb.Color != colorSuccess {
+		t.Fatalf("Color = %#x, want %#x", emb.Color, colorSuccess)
+	}
+	if emb.URL != "https://music.example.com/track/1" {
+		t.Fatalf("URL = %q, want validated TitleURL", emb.URL)
+	}
+	if emb.Thumbnail != nil {
+		t.Fatalf("expected invalid Thumbnail to be omitted, got %+v", emb.Thumbnail)
+	}
+	if emb.Image == nil || emb.Image.URL != "https://cdn.example.com/cover.png" {
+		t.Fatalf("Image = %+v, want valid image URL", emb.Image)
+	}
+	if strings.Contains(emb.Title, "[Fake](https://evil.test)") {
+		t.Fatalf("expected Markdown link in Title to be escaped, got %q", emb.Title)
+	}
+	if !strings.Contains(emb.Description, "[Source](https://music.example.com/source)") {
+		t.Fatalf("expected valid Link in Description, got %q", emb.Description)
+	}
+	if !strings.Contains(emb.Description, "[Wiki](https://en.wikipedia.org/wiki/Song_(track%29)") {
+		t.Fatalf("expected parentheses in Link URL to be escaped, got %q", emb.Description)
+	}
+	if strings.Contains(emb.Description, "file:///secret") {
+		t.Fatalf("expected invalid link to be omitted from Description, got %q", emb.Description)
+	}
+
+	// Plain-text fallback preserves equivalent information within 2000 chars and narrow width.
+	plain := RenderPlainText(pres)
+	if len(plain) > discordMessageMaxLen {
+		t.Fatalf("RenderPlainText length = %d, want <= %d", len(plain), discordMessageMaxLen)
+	}
+	if !strings.HasPrefix(plain, codeFenceOpen) || !strings.HasSuffix(plain, codeFenceClose) {
+		t.Fatalf("expected fenced code block, got:\n%s", plain)
+	}
+	for _, want := range []string{"[primary]", "Artist: Artist_Name", "Duration: 03:45", "https://music.example.com/track/1", "https://en.wikipedia.org/wiki/Song_(track)", "Requested by User"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("plain-text fallback missing %q:\n%s", want, plain)
+		}
+	}
+}
+
+func TestRenderDiscordMessageTextOnlyAndEmptyMetadata(t *testing.T) {
+	msg := RenderDiscordMessage(ResponsePresentation{
+		Tone:       ToneInfo,
+		Style:      StyleTextOnly,
+		IdentityID: "secondary",
+		Title:      "Paused playback.",
+	}, false)
+	if len(msg.Embeds) != 0 {
+		t.Fatalf("expected 0 embeds for StyleTextOnly, got %d", len(msg.Embeds))
+	}
+	if !strings.Contains(msg.Content, "[secondary] Paused playback.") {
+		t.Fatalf("unexpected text-only content:\n%s", msg.Content)
+	}
+
+	emptyMsg := RenderDiscordMessage(ResponsePresentation{}, false)
+	if len(emptyMsg.Embeds) != 0 || emptyMsg.Content == "" {
+		t.Fatalf("expected empty presentation to fall back to non-empty plain text, got %+v", emptyMsg)
+	}
+
+	blockPlain := RenderPlainText(ResponsePresentation{
+		IdentityID: "primary",
+		Title:      "Help",
+		TextBlocks: []string{"Line one\nLine two", "Footer block"},
+	})
+	if !strings.Contains(blockPlain, "[primary] Help\n\nLine one\nLine two\n\nFooter block") {
+		t.Fatalf("TextBlocks not preserved in RenderPlainText:\n%s", blockPlain)
+	}
+}
+
+func TestEmbedLimitsAndUTF8Truncation(t *testing.T) {
+	multiByte := strings.Repeat("音", 1500) // 1500 runes, 4500 bytes
+	pres := ResponsePresentation{
+		Tone:        ToneInfo,
+		IdentityID:  "primary",
+		Title:       strings.Repeat("界", 300),
+		Description: multiByte + multiByte + multiByte,
+		Footer:      strings.Repeat("♪", 2500),
+	}
+	for range 30 {
+		pres.Fields = append(pres.Fields, PresentationField{
+			Name:  strings.Repeat("名", 300),
+			Value: strings.Repeat("値", 1200),
+		})
+	}
+
+	msg := RenderDiscordMessage(pres, false)
+	emb := msg.Embeds[0]
+	if len(emb.Fields) > embedMaxFields {
+		t.Fatalf("len(Fields) = %d, want <= %d", len(emb.Fields), embedMaxFields)
+	}
+	if got := utf8.RuneCountInString(emb.Title); got > embedMaxTitleLen {
+		t.Fatalf("Title runes = %d, want <= %d", got, embedMaxTitleLen)
+	}
+	if got := utf8.RuneCountInString(emb.Description); got > embedMaxDescriptionLen {
+		t.Fatalf("Description runes = %d, want <= %d", got, embedMaxDescriptionLen)
+	}
+	if got := embedRuneLen(emb); got > embedMaxTotalLen {
+		t.Fatalf("total embed runes = %d, want <= %d", got, embedMaxTotalLen)
+	}
+	if !utf8.ValidString(emb.Title) || !utf8.ValidString(emb.Description) {
+		t.Fatal("truncated embed fields contain invalid UTF-8")
+	}
+
+	// Partial field-value truncation when a single field crosses the 6000-rune budget.
+	partial := ResponsePresentation{
+		Tone:        ToneInfo,
+		Description: strings.Repeat("d", 4000),
+		Fields: []PresentationField{
+			{Name: "F1", Value: strings.Repeat("x", 1000)},
+			{Name: "F2", Value: strings.Repeat("y", 1000)},
+			{Name: "F3", Value: strings.Repeat("z", 1000)},
+		},
+	}
+	pMsg := RenderDiscordMessage(partial, false)
+	pEmb := pMsg.Embeds[0]
+	if got := embedRuneLen(pEmb); got > embedMaxTotalLen {
+		t.Fatalf("partial trim total runes = %d, want <= %d", got, embedMaxTotalLen)
+	}
+	if len(pEmb.Fields) != 2 || utf8.RuneCountInString(pEmb.Fields[1].Value) == 0 {
+		t.Fatalf("expected partial trim on 2nd field keeping non-empty value, got %+v", pEmb.Fields)
+	}
+}
+
+func TestPresentUserErrorRedactsPaths(t *testing.T) {
+	pathErr := &os.PathError{Op: "open", Path: "/secret/host/media/track.mp3", Err: os.ErrNotExist}
+	got := presentUserError(pathErr)
+	if strings.Contains(got, "/secret/host") {
+		t.Fatalf("presentUserError leaked path: %q", got)
+	}
+	wrapped := fmt.Errorf("load track: %w", pathErr)
+	if gotWrapped := presentUserError(wrapped); strings.Contains(gotWrapped, "/secret/host") {
+		t.Fatalf("presentUserError leaked wrapped path: %q", gotWrapped)
+	}
+	if got := presentUserError(context.DeadlineExceeded); got != "operation timed out" {
+		t.Fatalf("DeadlineExceeded = %q", got)
+	}
+	if got := presentUserError(errors.New("discord: voice: track queue full")); got != "track queue full" {
+		t.Fatalf("cleanUserError passthrough = %q", got)
+	}
+}
+
+func makeRestError(status int, code rest.JSONErrorCode, msg string, errsJSON string) *rest.Error {
+	return &rest.Error{
+		Response: &http.Response{StatusCode: status},
+		Code:     code,
+		Message:  msg,
+		Errors:   json.RawMessage(errsJSON),
+	}
+}
+
+func TestIsDefinitiveEmbedRejection(t *testing.T) {
+	if !isDefinitiveEmbedRejection(makeRestError(400, rest.JSONErrorCodeInvalidFormBody, "Invalid Form Body", `{"embeds":{"0":{"_errors":[]}}}`)) {
+		t.Fatal("expected 400/50035 on embeds to be definitive")
+	}
+	if !isDefinitiveEmbedRejection(makeRestError(403, rest.JSONErrorCodeLackPermissionsToPerformAction, "Missing Embed Links permission", "")) {
+		t.Fatal("expected 403/50013 referencing embed to be definitive")
+	}
+	for _, err := range []error{
+		makeRestError(400, rest.JSONErrorCodeInvalidFormBody, "Invalid Form Body", `{"content":{"_errors":[]}}`),
+		makeRestError(403, rest.JSONErrorCodeLackPermissionsToPerformAction, "Missing Permissions", ""),
+		makeRestError(500, 0, "Internal Server Error", ""),
+		context.DeadlineExceeded,
+		errors.New("dial tcp: timeout"),
+	} {
+		if isDefinitiveEmbedRejection(err) {
+			t.Fatalf("expected %v NOT to be classified as definitive embed rejection", err)
+		}
+	}
+}
+
+func TestClientReplyAndPresentationDeliveryFallback(t *testing.T) {
+	c, err := NewClient(ClientOptions{
+		IdentityID: "primary",
+		Token:      config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+		Gateway:    newStubGateway(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error: %v", err)
+	}
+	defer func() { _ = c.Shutdown(context.Background()) }()
+
+	var sent []disgodiscord.MessageCreate
+	var nextErrs []error
+	c.createMessageFn = func(_ context.Context, _ snowflake.ID, msg disgodiscord.MessageCreate) error {
+		sent = append(sent, msg)
+		if len(nextErrs) > 0 {
+			err := nextErrs[0]
+			nextErrs = nextErrs[1:]
+			return err
+		}
+		return nil
+	}
+
+	// 1. String-based Client.Reply disables mention parsing.
+	c.Reply(context.Background(), 100, "@everyone hello")
+	if len(sent) != 1 || sent[0].Content != "@everyone hello" || sent[0].AllowedMentions == nil || len(sent[0].AllowedMentions.Parse) != 0 {
+		t.Fatalf("Client.Reply sent unexpected message: %+v", sent)
+	}
+
+	// 2. StyleAuto sends embed; definitive 400/50035 on embeds falls back once to plain text.
+	sent = nil
+	nextErrs = []error{makeRestError(400, rest.JSONErrorCodeInvalidFormBody, "Invalid Form Body", `{"embeds":{}}`), nil}
+	c.ReplyPresentation(context.Background(), 100, ResponsePresentation{
+		Tone:  ToneInfo,
+		Title: "Now Playing",
+	})
+	if len(sent) != 2 || len(sent[0].Embeds) != 1 || len(sent[1].Embeds) != 0 || sent[1].Content == "" {
+		t.Fatalf("expected 1 embed attempt + 1 plain-text fallback, got %+v", sent)
+	}
+
+	// 3. Ambiguous network error or 5xx must NOT retry / duplicate.
+	sent = nil
+	nextErrs = []error{context.DeadlineExceeded}
+	c.ReplyPresentation(context.Background(), 100, ResponsePresentation{
+		Tone:  ToneInfo,
+		Title: "Now Playing",
+	})
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 send attempt on timeout (no duplicate), got %d", len(sent))
+	}
+
+	// 4. StyleTextOnly sends plain text directly without embed.
+	sent = nil
+	c.ReplyPresentation(context.Background(), 100, ResponsePresentation{
+		Tone:  ToneSuccess,
+		Style: StyleTextOnly,
+		Title: "Paused.",
+	})
+	if len(sent) != 1 || len(sent[0].Embeds) != 0 || !strings.Contains(sent[0].Content, "Paused.") {
+		t.Fatalf("StyleTextOnly sent unexpected message: %+v", sent)
+	}
+}
+
+func TestCommandRouterPresentationDeliveryPaths(t *testing.T) {
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{
+				ID:      "primary",
+				Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+				Gateway: newStubGateway(),
+			},
+		},
+		MediaRootDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	router := reg.router
+	src := reg.Identities()[0].Client
+
+	// Prefix delivery prefers replyPresFn when Presentation is set, and falls back to replyFn for string-only.
+	var gotPres atomic.Int32
+	var gotStr atomic.Int32
+	router.replyPresFn = func(_ *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		gotPres.Add(1)
+	}
+	router.replyFn = func(_ *Client, _ context.Context, _ snowflake.ID, _ string) {
+		gotStr.Add(1)
+	}
+
+	outPres := commandOutcome{Presentation: &ResponsePresentation{Title: "Embed"}}
+	if outPres.Presentation != nil {
+		router.replyPresFn(src, context.Background(), 1, *outPres.Presentation)
+	}
+	// Migrated !version now routes through replyPresFn.
+	router.HandleMessage(src, &events.GuildMessageCreate{
+		GenericGuildMessage: &events.GenericGuildMessage{
+			Message: disgodiscord.Message{
+				ID:      snowflake.ID(9991),
+				Content: "!version",
+				Author:  disgodiscord.User{ID: 42},
+			},
+			GuildID:   1,
+			ChannelID: 2,
+		},
+	})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && gotPres.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if gotPres.Load() != 2 || gotStr.Load() != 0 {
+		t.Fatalf("gotPres=%d gotStr=%d, want 2 and 0", gotPres.Load(), gotStr.Load())
+	}
+
+	// Immediate slash outcome preserves ephemeral and falls back on 403/50013 embed permission error.
+	var slashMsgs []disgodiscord.MessageCreate
+	err = respondInteractionPresentation(src, ResponsePresentation{Tone: ToneError, Title: "Err"}, true, func(msg disgodiscord.MessageCreate) error {
+		slashMsgs = append(slashMsgs, msg)
+		if len(slashMsgs) == 1 {
+			return makeRestError(403, rest.JSONErrorCodeLackPermissionsToPerformAction, "Missing Embed Links", "")
+		}
+		return nil
+	})
+	if err != nil || len(slashMsgs) != 2 {
+		t.Fatalf("respondInteractionPresentation = (%v, %d msgs), want (nil, 2)", err, len(slashMsgs))
+	}
+	if slashMsgs[0].Flags&disgodiscord.MessageFlagEphemeral == 0 || slashMsgs[1].Flags&disgodiscord.MessageFlagEphemeral == 0 {
+		t.Fatal("expected ephemeral flag preserved across embed and fallback")
+	}
+
+	// Deferred update suppresses AllowedMentions and falls back on definitive 400 embed error.
+	var updates []disgodiscord.MessageUpdate
+	err = updateInteractionPresentation(src, ResponsePresentation{Tone: ToneSuccess, Title: "Done"}, func(upd disgodiscord.MessageUpdate) error {
+		updates = append(updates, upd)
+		if len(updates) == 1 {
+			return makeRestError(400, rest.JSONErrorCodeInvalidFormBody, "Invalid Form Body", `{"embeds":{}}`)
+		}
+		return nil
+	})
+	if err != nil || len(updates) != 2 {
+		t.Fatalf("updateInteractionPresentation = (%v, %d updates), want (nil, 2)", err, len(updates))
+	}
+	if updates[0].AllowedMentions == nil || updates[1].AllowedMentions == nil || updates[1].Content == nil || updates[1].Embeds == nil || len(*updates[1].Embeds) != 0 {
+		t.Fatalf("unexpected deferred update payloads: %+v", updates)
+	}
+}
+
+func TestStage3CommandPresentations(t *testing.T) {
+	t.Run("HelpOverviewAndTopic", func(t *testing.T) {
+		p, ok := PresentHelp("")
+		if !ok || p.Tone != ToneInfo || len(p.Fields) != 3 {
+			t.Fatalf("PresentHelp(\"\") = (%+v, %v), want 3 category fields", p, ok)
+		}
+		msg := RenderDiscordMessage(p, false)
+		if len(msg.Embeds) != 1 || msg.Embeds[0].Title != "Cadence — Commands" {
+			t.Fatalf("unexpected help embed: %+v", msg.Embeds)
+		}
+		plain := RenderPlainText(p)
+		if len(plain) > discordMessageMaxLen || !strings.Contains(plain, "Playback:") {
+			t.Fatalf("unexpected help plain text:\n%s", plain)
+		}
+
+		tp, ok := PresentHelp("play")
+		if !ok || tp.Title != "PLAY (Playback)" || len(tp.Fields) < 2 {
+			t.Fatalf("PresentHelp(play) = (%+v, %v)", tp, ok)
+		}
+
+		bad, ok := PresentHelp("missing")
+		if ok || bad.Tone != ToneWarning {
+			t.Fatalf("PresentHelp(missing) = (%+v, %v), want warning + false", bad, ok)
+		}
+	})
+
+	t.Run("VersionEmbedAndPlainText", func(t *testing.T) {
+		p := presentVersionReport("v0.1.0", "go1.27.5", func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{
+				GoVersion: "go1.27.5",
+				Deps: []*debug.Module{
+					{Path: "github.com/disgoorg/disgo", Version: "v0.20.1"},
+				},
+			}, true
+		})
+		msg := RenderDiscordMessage(p, false)
+		if len(msg.Embeds) != 1 || msg.Embeds[0].Title != "Cadence v0.1.0" {
+			t.Fatalf("unexpected version embed: %+v", msg.Embeds)
+		}
+		if !strings.Contains(msg.Embeds[0].Description, "https://github.com/gotcode-org/cadence") {
+			t.Fatalf("expected clickable source URL in description, got %q", msg.Embeds[0].Description)
+		}
+		plain := RenderPlainText(p)
+		if !strings.Contains(plain, "Cadence v0.1.0") || !strings.Contains(plain, "disgo: v0.20.1") {
+			t.Fatalf("unexpected version plain text:\n%s", plain)
+		}
+	})
+
+	t.Run("PlaybackMetadataArtworkAndInvalidURL", func(t *testing.T) {
+		track := QueueTrack{
+			Spec: TrackSpec{
+				DisplayName: "song.mp3",
+				Metadata: audio.TrackMetadata{
+					Title:      "Midnight City",
+					Artist:     "M83",
+					Duration:   243 * time.Second,
+					Provider:   "local",
+					SourceURL:  "https://example.com/tracks/1",
+					ArtworkURL: "javascript:alert(1)",
+				},
+			},
+			RequestedByName: "Alice",
+		}
+		p := presentNowPlaying("primary", PlaybackSnapshot{
+			State:   PlaybackPlaying,
+			Current: &track,
+		}, PlaybackContext{ChannelName: "#music"})
+
+		msg := RenderDiscordMessage(p, false)
+		if len(msg.Embeds) != 1 {
+			t.Fatalf("expected 1 embed, got %d", len(msg.Embeds))
+		}
+		emb := msg.Embeds[0]
+		if emb.Title != "Midnight City" || emb.URL != "https://example.com/tracks/1" {
+			t.Fatalf("unexpected title/URL: %q / %q", emb.Title, emb.URL)
+		}
+		if emb.Thumbnail != nil {
+			t.Fatalf("invalid artwork URL must be omitted, got %+v", emb.Thumbnail)
+		}
+		// Empty Album must not produce an empty Album field.
+		for _, f := range emb.Fields {
+			if f.Name == "Album" {
+				t.Fatalf("empty Album field should be omitted, got %+v", f)
+			}
+		}
+
+		// Valid artwork URL is preserved.
+		track.Spec.Metadata.ArtworkURL = "https://cdn.example.com/art.png"
+		q := presentQueue("primary", PlaybackSnapshot{
+			State:   PlaybackPlaying,
+			Current: &track,
+			Queue:   []QueueTrack{track},
+		}, PlaybackContext{ChannelName: "#music"})
+		qMsg := RenderDiscordMessage(q, false)
+		if qMsg.Embeds[0].Thumbnail == nil || qMsg.Embeds[0].Thumbnail.URL != "https://cdn.example.com/art.png" {
+			t.Fatalf("expected valid thumbnail on queue embed, got %+v", qMsg.Embeds[0].Thumbnail)
+		}
+
+		sk := presentSkip("primary", track, &track)
+		if sk.Tone != ToneInfo || sk.Title != "Skipped Track" {
+			t.Fatalf("unexpected skip presentation: %+v", sk)
+		}
+
+		er := presentError("primary", "Unable to play track.", &os.PathError{Op: "open", Path: "/secret/a.mp3", Err: os.ErrNotExist})
+		if er.Tone != ToneError || strings.Contains(er.Description, "/secret/a.mp3") {
+			t.Fatalf("unexpected error presentation: %+v", er)
+		}
+	})
+}

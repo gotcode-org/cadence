@@ -114,6 +114,7 @@ type Client struct {
 	emptyChannelGracePeriod            time.Duration
 	guildLock                          func(guildID snowflake.ID) func()
 	lookupMemberBotFn                  func(ctx context.Context, guildID, userID snowflake.ID) (bool, error)
+	createMessageFn                    func(ctx context.Context, channelID snowflake.ID, msg disgodiscord.MessageCreate) error
 	botUsers                           *botUserCache
 
 	readyOnce sync.Once
@@ -307,6 +308,13 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			return false, err
 		}
 		return member.User.Bot, nil
+	}
+	c.createMessageFn = func(ctx context.Context, channelID snowflake.ID, msg disgodiscord.MessageCreate) error {
+		if c.raw == nil || c.raw.Rest == nil {
+			return ErrClientClosed
+		}
+		_, err := c.raw.Rest.CreateMessage(channelID, msg, rest.WithCtx(ctx))
+		return err
 	}
 
 	connFactory := opts.VoiceConnFactory
@@ -775,21 +783,72 @@ func (c *Client) ChannelName(channelID snowflake.ID) string {
 	return fmt.Sprintf("#%d", channelID)
 }
 
-// Reply sends a text message to channelID using this client's REST client.
+// Reply sends a text message to channelID using this client's REST client
+// with mention parsing explicitly disabled.
 func (c *Client) Reply(ctx context.Context, channelID snowflake.ID, content string) {
-	if c == nil || c.raw == nil || c.raw.Rest == nil || channelID == 0 {
+	if c == nil || channelID == 0 {
 		return
 	}
-	if _, err := c.raw.Rest.CreateMessage(
-		channelID,
-		disgodiscord.MessageCreate{Content: content},
-		rest.WithCtx(ctx),
-	); err != nil && c.logger != nil {
+	msg := disgodiscord.MessageCreate{
+		Content:         content,
+		AllowedMentions: disabledAllowedMentions(),
+	}
+	if err := c.sendMessageCreate(ctx, channelID, msg); err != nil && c.logger != nil {
 		c.logger.Warn("failed to send command reply",
 			slog.Uint64("channel_id", uint64(channelID)),
 			slog.Any("err", err),
 		)
 	}
+}
+
+// ReplyPresentation renders and sends p to channelID, falling back to plain text
+// only when Discord definitively rejects the embed payload.
+func (c *Client) ReplyPresentation(ctx context.Context, channelID snowflake.ID, p ResponsePresentation) {
+	if c == nil || channelID == 0 {
+		return
+	}
+	msg := RenderDiscordMessage(p, false)
+	if msg.AllowedMentions == nil {
+		msg.AllowedMentions = disabledAllowedMentions()
+	}
+	err := c.sendMessageCreate(ctx, channelID, msg)
+	if err == nil {
+		return
+	}
+	if len(msg.Embeds) > 0 && isDefinitiveEmbedRejection(err) {
+		if c.logger != nil {
+			c.logger.Warn("discord rejected embed reply; falling back to plain text",
+				slog.Uint64("channel_id", uint64(channelID)),
+				slog.Any("err", err),
+			)
+		}
+		fallback := disgodiscord.MessageCreate{
+			Content:         RenderPlainText(p),
+			AllowedMentions: disabledAllowedMentions(),
+		}
+		if fbErr := c.sendMessageCreate(ctx, channelID, fallback); fbErr == nil {
+			return
+		} else {
+			err = fbErr
+		}
+	}
+	if c.logger != nil {
+		c.logger.Warn("failed to send command reply",
+			slog.Uint64("channel_id", uint64(channelID)),
+			slog.Any("err", err),
+		)
+	}
+}
+
+func (c *Client) sendMessageCreate(ctx context.Context, channelID snowflake.ID, msg disgodiscord.MessageCreate) error {
+	if c.createMessageFn != nil {
+		return c.createMessageFn(ctx, channelID, msg)
+	}
+	if c.raw == nil || c.raw.Rest == nil {
+		return ErrClientClosed
+	}
+	_, err := c.raw.Rest.CreateMessage(channelID, msg, rest.WithCtx(ctx))
+	return err
 }
 
 func (c *Client) activeVoiceSessions() int {

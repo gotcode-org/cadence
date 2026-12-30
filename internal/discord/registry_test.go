@@ -253,6 +253,9 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	router.replyFn = func(_ *Client, _ context.Context, _ snowflake.ID, content string) {
 		replies <- content
 	}
+	router.replyPresFn = func(_ *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		replies <- RenderPlainText(p)
+	}
 
 	var joinCalls atomic.Int32
 	var joinFail atomic.Bool
@@ -470,6 +473,9 @@ func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
 	router.replyFn = func(_ *Client, _ context.Context, _ snowflake.ID, content string) {
 		replies <- content
 	}
+	router.replyPresFn = func(_ *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		replies <- RenderPlainText(p)
+	}
 
 	var srcClosed atomic.Int32
 	router.newPCMFn = func(_ context.Context, _ string, _ audio.FFmpegOptions) (audio.PCMFrameSource, error) {
@@ -494,7 +500,7 @@ func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
 	ev.MessageID = 80001
 	bot1.Client.onGuildMessageCreate(ev)
 
-	if r := <-replies; !strings.Contains(r, "Voice connection was interrupted") || !strings.Contains(r, "before confirmation") {
+	if r := <-replies; !strings.Contains(r, "Voice connection was interrupted") || !strings.Contains(r, "confirmation") {
 		t.Fatalf("reply on lost reservation = %q", r)
 	}
 	if _, busy := reg.Allocator().LookupIdentity(600, "bot1"); busy {
@@ -566,6 +572,9 @@ func TestCommandRouterReplyAttributionToAssignedIdentity(t *testing.T) {
 	}
 	router.replyFn = func(client *Client, _ context.Context, _ snowflake.ID, content string) {
 		replies <- attributedReply{client: client, content: content}
+	}
+	router.replyPresFn = func(client *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		replies <- attributedReply{client: client, content: RenderPlainText(p)}
 	}
 	router.newPCMFn = func(context.Context, string, audio.FFmpegOptions) (audio.PCMFrameSource, error) {
 		return &stubPCMFrameSource{}, nil
@@ -690,6 +699,9 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 	router.replyFn = func(c *Client, _ context.Context, _ snowflake.ID, content string) {
 		prefixCh <- prefixMsg{client: c, text: content}
 	}
+	router.replyPresFn = func(c *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		prefixCh <- prefixMsg{client: c, text: RenderPlainText(p)}
+	}
 
 	type slashMsg struct {
 		source    *Client
@@ -702,6 +714,10 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 		slashCh <- slashMsg{source: c, text: content, ephemeral: ephemeral, deferred: false}
 		return nil
 	}
+	router.respondPresFn = func(c *Client, _ *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error {
+		slashCh <- slashMsg{source: c, text: RenderPlainText(p), ephemeral: ephemeral, deferred: false}
+		return nil
+	}
 	router.deferFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate) error {
 		return nil
 	}
@@ -709,10 +725,14 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 		slashCh <- slashMsg{source: c, text: content, deferred: true}
 		return nil
 	}
+	router.updatePresFn = func(c *Client, _ *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error {
+		slashCh <- slashMsg{source: c, text: RenderPlainText(p), deferred: true}
+		return nil
+	}
 
 	// Prefix !play on Channel A -> bot1 plays a.mp3, queues b.mp3.
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play a.mp3"))
-	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1] — NOW PLAYING") || !strings.Contains(m.text, "a.mp3") {
+	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1]") || !strings.Contains(m.text, "Now Playing") || !strings.Contains(m.text, "a.mp3") {
 		t.Fatalf("!play a.mp3 = %+v", m)
 	}
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play b.mp3"))
@@ -722,13 +742,13 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 
 	// Slash /play on Channel B invoked on bot2 -> bot2 owns Channel B and responds via bot2.
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 22, "play", "file", "c.mp3"))
-	if s := <-slashCh; s.source != bot2.Client || !s.deferred || !strings.Contains(s.text, "[bot2] — NOW PLAYING") || !strings.Contains(s.text, "c.mp3") {
+	if s := <-slashCh; s.source != bot2.Client || !s.deferred || !strings.Contains(s.text, "[bot2]") || !strings.Contains(s.text, "Now Playing") || !strings.Contains(s.text, "c.mp3") {
 		t.Fatalf("/play c.mp3 = %+v", s)
 	}
 
 	// Slash /nowplaying on Channel A invoked on bot2 -> responds via bot2 (interaction owner), reports bot1's track.
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
-	if s := <-slashCh; s.source != bot2.Client || s.deferred || !strings.Contains(s.text, "[bot1] — NOW PLAYING") {
+	if s := <-slashCh; s.source != bot2.Client || s.deferred || !strings.Contains(s.text, "[bot1]") || !strings.Contains(s.text, "Now Playing") {
 		t.Fatalf("/nowplaying = %+v", s)
 	}
 
@@ -745,7 +765,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 	}{
 		{"!pause", "[bot1] Playback paused."},
 		{"!resume", "[bot1] Playback resumed."},
-		{"!skip", "Now playing:\n  b.mp3"},
+		{"!skip", "Now playing: b.mp3"},
 		{"!clear", "[bot1] Playback queue is already empty."},
 		{"!stop", "[bot1] Playback stopped."},
 		{"!leave", "[bot1] Left voice channel."},
@@ -808,6 +828,10 @@ func TestCommandRouterDeferFailureAbortsExecution(t *testing.T) {
 		updated.Store(true)
 		return nil
 	}
+	router.updatePresFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate, _ ResponsePresentation) error {
+		updated.Store(true)
+		return nil
+	}
 
 	router.HandleInteraction(bot1.Client, makeTestSlashInteraction(t, 10, 500, 11, "skip", "", ""))
 	if updated.Load() {
@@ -844,6 +868,9 @@ func TestCommandRouterVersionDeduplicationWithoutVoice(t *testing.T) {
 	}
 	reg.router.replyFn = func(c *Client, _ context.Context, _ snowflake.ID, content string) {
 		replies <- verReply{client: c, content: content}
+	}
+	reg.router.replyPresFn = func(c *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		replies <- verReply{client: c, content: RenderPlainText(p)}
 	}
 
 	ev := newTestMessageEvent(10, 500, 99, false, false, "!version")

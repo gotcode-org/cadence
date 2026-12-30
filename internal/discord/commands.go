@@ -210,6 +210,7 @@ type CommandRouter struct {
 	newPCMFn       func(ctx context.Context, path string, opts audio.FFmpegOptions) (audio.PCMFrameSource, error)
 	voiceStateFn   func(source *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool)
 	replyFn        func(source *Client, ctx context.Context, channelID snowflake.ID, content string)
+	replyPresFn    func(source *Client, ctx context.Context, channelID snowflake.ID, p ResponsePresentation)
 	joinFn         func(id *BotIdentity, ctx context.Context, guildID, channelID snowflake.ID) error
 	leaveFn        func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
 	setSourceFn    func(id *BotIdentity, ctx context.Context, guildID snowflake.ID, src audio.TrackSource) error
@@ -218,8 +219,10 @@ type CommandRouter struct {
 	playbackFn     func(id *BotIdentity) *PlaybackManager
 	probeMetaFn    func(ctx context.Context, path string) audio.TrackMetadata
 	respondFn      func(source *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error
+	respondPresFn  func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error
 	deferFn        func(source *Client, e *events.ApplicationCommandInteractionCreate) error
 	updateRespFn   func(source *Client, e *events.ApplicationCommandInteractionCreate, content string) error
+	updatePresFn   func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error
 }
 
 type commandRequest struct {
@@ -233,9 +236,10 @@ type commandRequest struct {
 }
 
 type commandOutcome struct {
-	Target    *BotIdentity
-	Message   string
-	Ephemeral bool
+	Target       *BotIdentity
+	Message      string
+	Presentation *ResponsePresentation
+	Ephemeral    bool
 }
 
 func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, version string) *CommandRouter {
@@ -259,6 +263,11 @@ func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, v
 		replyFn: func(source *Client, ctx context.Context, channelID snowflake.ID, content string) {
 			if source != nil {
 				source.Reply(ctx, channelID, content)
+			}
+		},
+		replyPresFn: func(source *Client, ctx context.Context, channelID snowflake.ID, p ResponsePresentation) {
+			if source != nil {
+				source.ReplyPresentation(ctx, channelID, p)
 			}
 		},
 		joinFn: func(id *BotIdentity, ctx context.Context, guildID, channelID snowflake.ID) error {
@@ -299,11 +308,21 @@ func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, v
 		respondFn: func(_ *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 			defer cancel()
-			msg := disgodiscord.MessageCreate{Content: content}
+			msg := disgodiscord.MessageCreate{
+				Content:         content,
+				AllowedMentions: disabledAllowedMentions(),
+			}
 			if ephemeral {
 				msg.Flags = disgodiscord.MessageFlagEphemeral
 			}
 			return e.CreateMessage(msg, rest.WithCtx(ctx))
+		},
+		respondPresFn: func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error {
+			return respondInteractionPresentation(source, p, ephemeral, func(msg disgodiscord.MessageCreate) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+				defer cancel()
+				return e.CreateMessage(msg, rest.WithCtx(ctx))
+			})
 		},
 		deferFn: func(_ *Client, e *events.ApplicationCommandInteractionCreate) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
@@ -319,10 +338,29 @@ func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, v
 			_, err := source.raw.Rest.UpdateInteractionResponse(
 				source.raw.ApplicationID,
 				e.Token(),
-				disgodiscord.MessageUpdate{Content: &content},
+				disgodiscord.MessageUpdate{
+					Content:         &content,
+					AllowedMentions: disabledAllowedMentions(),
+				},
 				rest.WithCtx(ctx),
 			)
 			return err
+		},
+		updatePresFn: func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error {
+			return updateInteractionPresentation(source, p, func(upd disgodiscord.MessageUpdate) error {
+				if source == nil || source.raw == nil || source.raw.Rest == nil {
+					return ErrClientClosed
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, err := source.raw.Rest.UpdateInteractionResponse(
+					source.raw.ApplicationID,
+					e.Token(),
+					upd,
+					rest.WithCtx(ctx),
+				)
+				return err
+			})
 		},
 	}
 }
@@ -376,8 +414,11 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 			AuthorName:    authorName,
 			IsSlash:       false,
 		})
-		if out.Message != "" {
-			r.replyFn(replyClient(source, out.Target), opCtx, channelID, out.Message)
+		targetClient := replyClient(source, out.Target)
+		if out.Presentation != nil {
+			r.replyPresFn(targetClient, opCtx, channelID, *out.Presentation)
+		} else if out.Message != "" {
+			r.replyFn(targetClient, opCtx, channelID, out.Message)
 		}
 	}()
 }
@@ -398,8 +439,8 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	}
 
 	if cmd == "help" {
-		text, ok := FormatHelp(arg)
-		if err := r.respondFn(source, e, text, !ok); err != nil {
+		pres, ok := PresentHelp(arg)
+		if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: !ok}); err != nil {
 			source.logger.Warn("failed to respond to /help interaction", slog.Any("err", err))
 		}
 		return
@@ -407,7 +448,8 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 
 	guildIDPtr := e.GuildID()
 	if guildIDPtr == nil || *guildIDPtr == 0 {
-		if err := r.respondFn(source, e, wrapCodeBlock("Slash commands can only be used inside a server."), true); err != nil {
+		pres := presentStatus(ToneError, "", "Slash commands can only be used inside a server.")
+		if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
 			source.logger.Warn("failed to respond to non-guild interaction", slog.Any("err", err))
 		}
 		return
@@ -429,7 +471,11 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	// Synchronous pre-validation before any deferred acknowledgement so validation errors
 	// are always delivered ephemerally.
 	if msg, failed := r.prevalidateSlash(source, req); failed {
-		if err := r.respondFn(source, e, msg, true); err != nil {
+		pres := presentErrorReason("", "Command unavailable.", msg)
+		if msg == "Join a voice channel in this server first." || msg == "No bot identity is connected to your voice channel." || strings.HasPrefix(msg, "Usage:") {
+			pres = presentStatus(ToneError, "", msg)
+		}
+		if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
 			source.logger.Warn("failed to send ephemeral validation response", slog.String("cmd", cmd), slog.Any("err", err))
 		}
 		return
@@ -438,7 +484,7 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	// Read-only snapshot commands acquire only gp.mu and respond immediately.
 	if cmd == "nowplaying" || cmd == "queue" {
 		out := r.executeCommand(context.Background(), source, req)
-		if err := r.respondFn(source, e, out.Message, out.Ephemeral); err != nil {
+		if err := r.deliverSlashOutcome(source, e, out); err != nil {
 			source.logger.Warn("failed to respond to read-only slash command", slog.String("cmd", cmd), slog.Any("err", err))
 		}
 		return
@@ -452,7 +498,8 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 
 	opCtx, done, admitted := source.admitCommandOp(context.Background())
 	if !admitted {
-		_ = r.updateRespFn(source, e, wrapCodeBlock("Cadence is shutting down."))
+		pres := presentStatus(ToneWarning, "", "Cadence is shutting down.")
+		_ = r.deliverDeferredOutcome(source, e, commandOutcome{Presentation: &pres})
 		return
 	}
 
@@ -462,47 +509,118 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 		defer unlock()
 
 		out := r.executeCommand(opCtx, source, req)
-		if err := r.updateRespFn(source, e, out.Message); err != nil {
+		if err := r.deliverDeferredOutcome(source, e, out); err != nil {
 			source.logger.Warn("failed to update deferred slash interaction", slog.String("cmd", cmd), slog.Any("err", err))
 		}
 	}()
 }
 
+func (r *CommandRouter) deliverSlashOutcome(source *Client, e *events.ApplicationCommandInteractionCreate, out commandOutcome) error {
+	if out.Presentation != nil && r.respondPresFn != nil {
+		return r.respondPresFn(source, e, *out.Presentation, out.Ephemeral)
+	}
+	return r.respondFn(source, e, out.Message, out.Ephemeral)
+}
+
+func (r *CommandRouter) deliverDeferredOutcome(source *Client, e *events.ApplicationCommandInteractionCreate, out commandOutcome) error {
+	if out.Presentation != nil && r.updatePresFn != nil {
+		return r.updatePresFn(source, e, *out.Presentation)
+	}
+	return r.updateRespFn(source, e, out.Message)
+}
+
+func respondInteractionPresentation(
+	source *Client,
+	p ResponsePresentation,
+	ephemeral bool,
+	sendFn func(disgodiscord.MessageCreate) error,
+) error {
+	msg := RenderDiscordMessage(p, ephemeral)
+	if msg.AllowedMentions == nil {
+		msg.AllowedMentions = disabledAllowedMentions()
+	}
+	err := sendFn(msg)
+	if err != nil && len(msg.Embeds) > 0 && isDefinitiveEmbedRejection(err) {
+		if source != nil && source.logger != nil {
+			source.logger.Warn("discord rejected slash embed response; falling back to plain text", slog.Any("err", err))
+		}
+		return sendFn(disgodiscord.MessageCreate{
+			Content:         RenderPlainText(p),
+			AllowedMentions: disabledAllowedMentions(),
+			Flags:           msg.Flags,
+		})
+	}
+	return err
+}
+
+func updateInteractionPresentation(
+	source *Client,
+	p ResponsePresentation,
+	updateFn func(disgodiscord.MessageUpdate) error,
+) error {
+	upd := RenderDiscordMessageUpdate(p)
+	if upd.AllowedMentions == nil {
+		upd.AllowedMentions = disabledAllowedMentions()
+	}
+	err := updateFn(upd)
+	if err != nil && upd.Embeds != nil && len(*upd.Embeds) > 0 && isDefinitiveEmbedRejection(err) {
+		if source != nil && source.logger != nil {
+			source.logger.Warn("discord rejected deferred embed update; falling back to plain text", slog.Any("err", err))
+		}
+		return updateFn(
+			disgodiscord.NewMessageUpdate().
+				WithContent(RenderPlainText(p)).
+				ClearEmbeds().
+				WithAllowedMentions(disabledAllowedMentions()),
+		)
+	}
+	return err
+}
+
 func (r *CommandRouter) prevalidateSlash(source *Client, req commandRequest) (string, bool) {
 	vs, ok := r.voiceStateFn(source, req.GuildID, req.AuthorID)
 	if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
-		return wrapCodeBlock("Join a voice channel in this server first."), true
+		return "Join a voice channel in this server first.", true
 	}
 	targetChannel := *vs.ChannelID
 
 	if req.Command == "play" {
 		if req.Arg == "" {
-			return wrapCodeBlock("Usage: /play file:<local-file>"), true
+			return "Usage: /play file:<local-file>", true
 		}
 		if _, err := audio.ResolveMediaPath(r.mediaRootDir, req.Arg); err != nil {
-			return formatIdentityError("", "Invalid media file.", err), true
+			return presentUserError(err), true
 		}
 		return "", false
 	}
 
 	if _, assigned := r.registry.allocator.LookupChannel(req.GuildID, targetChannel); !assigned {
-		return wrapCodeBlock("No bot identity is connected to your voice channel."), true
+		return "No bot identity is connected to your voice channel.", true
 	}
 	return "", false
 }
 
+func presentOutcome(target *BotIdentity, p ResponsePresentation, ephemeral bool) commandOutcome {
+	return commandOutcome{
+		Target:       target,
+		Message:      RenderPlainText(p),
+		Presentation: &p,
+		Ephemeral:    ephemeral,
+	}
+}
+
 func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req commandRequest) commandOutcome {
 	if req.Command == "help" {
-		text, ok := FormatHelp(req.Arg)
-		return commandOutcome{Message: text, Ephemeral: !ok}
+		pres, ok := PresentHelp(req.Arg)
+		return presentOutcome(nil, pres, !ok)
 	}
 	if req.Command == "version" {
-		return commandOutcome{Message: formatVersionReport(r.version, "", nil)}
+		return presentOutcome(nil, presentVersionReport(r.version, "", nil), false)
 	}
 
 	vs, ok := r.voiceStateFn(source, req.GuildID, req.AuthorID)
 	if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
-		return commandOutcome{Message: wrapCodeBlock("Join a voice channel in this server first."), Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", "Join a voice channel in this server first."), true)
 	}
 	targetChannel := *vs.ChannelID
 
@@ -532,7 +650,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 	case "stop":
 		return r.runStop(ctx, req.GuildID, targetChannel)
 	default:
-		return commandOutcome{Message: wrapCodeBlock("Unsupported command."), Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", "Unsupported command."), true)
 	}
 }
 
@@ -588,12 +706,12 @@ func (r *CommandRouter) ensureChannelIdentityPreferring(ctx context.Context, gui
 func (r *CommandRouter) runJoin(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, existing, err := r.ensureChannelIdentity(ctx, guildID, targetChannel)
 	if err != nil {
-		return commandOutcome{Message: formatIdentityErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), Ephemeral: true}
+		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 	if existing {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Already connected in this voice channel.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Already connected in this voice channel."), false)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Joined voice channel.")}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Joined voice channel."), false)
 }
 
 type guildLeaveCleanupResult struct {
@@ -673,7 +791,7 @@ func executeGuildLeaveCleanup(
 func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 
 	res := executeGuildLeaveCleanup(
@@ -692,15 +810,15 @@ func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel sno
 		},
 	)
 	if res.cleanupPending {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Leave cleanup pending; voice identity quarantined until teardown completes."), Ephemeral: true}
+		return presentOutcome(id, presentStatus(ToneWarning, id.ID, "Leave cleanup pending; voice identity quarantined until teardown completes."), true)
 	}
 	if res.leaveErr != nil && !isNoSessionErr(res.leaveErr) {
 		if id.Client != nil && id.Client.sessions != nil {
-			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Left voice channel with cleanup warning.", res.leaveErr), Ephemeral: true}
+			return presentOutcome(id, presentError(id.ID, "Left voice channel with cleanup warning.", res.leaveErr), true)
 		}
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to leave voice channel.", res.leaveErr), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to leave voice channel.", res.leaveErr), true)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Left voice channel.")}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Left voice channel."), false)
 }
 
 func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, relPath string, isSlash bool, preferredID string) commandOutcome {
@@ -709,11 +827,11 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 		if isSlash {
 			usage = "Usage: /play file:<local-file>"
 		}
-		return commandOutcome{Message: wrapCodeBlock(usage), Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", usage), true)
 	}
 	absPath, err := audio.ResolveMediaPath(r.mediaRootDir, relPath)
 	if err != nil {
-		return commandOutcome{Message: formatIdentityError("", "Invalid media file.", err), Ephemeral: true}
+		return presentOutcome(nil, presentError("", "Invalid media file.", err), true)
 	}
 
 	var meta audio.TrackMetadata
@@ -728,7 +846,7 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 
 	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
 	if err != nil {
-		return commandOutcome{Message: formatIdentityErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), Ephemeral: true}
+		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 
 	if pb := r.playbackFn(id); pb != nil {
@@ -741,165 +859,159 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 		})
 		if err != nil {
 			if errors.Is(err, ErrQueueFull) {
-				return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Playback queue is full (maximum %s).", pluralTracks(DefaultMaxQueueLen))), Ephemeral: true}
+				return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue is full (maximum %s).", pluralTracks(DefaultMaxQueueLen))), true)
 			}
-			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to play track.", err), Ephemeral: true}
+			return presentOutcome(id, presentError(id.ID, "Unable to play track.", err), true)
 		}
 		if res.StartedNow {
-			return commandOutcome{Target: id, Message: formatPlayStartedResponse(id.ID, res, r.resolvePlaybackContext(id, guildID))}
+			return presentOutcome(id, presentPlayStarted(id.ID, res, r.resolvePlaybackContext(id, guildID)), false)
 		}
-		return commandOutcome{Target: id, Message: formatPlayQueuedResponse(id.ID, res)}
+		return presentOutcome(id, presentPlayQueued(id.ID, res), false)
 	}
 
 	// Fallback path for unit tests constructing CommandRouter without PlaybackManager.
 	pcmSrc, err := r.newPCMFn(ctx, absPath, audio.FFmpegOptions{BinaryPath: r.ffmpegPath})
 	if err != nil {
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to open media decoder.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to open media decoder.", err), true)
 	}
 	encSrc, err := audio.NewPCMEncoderSource(pcmSrc, audio.PCMEncoderOptions{})
 	if err != nil {
 		_ = pcmSrc.Close()
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to initialize Opus encoder.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to initialize Opus encoder.", err), true)
 	}
 	if err := r.setSourceFn(id, ctx, guildID, encSrc); err != nil {
 		_ = encSrc.Close()
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to start playback.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to start playback.", err), true)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Playback queued: %s", safeFilename(filepath.Base(absPath))))}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, fmt.Sprintf("Playback queued: %s", safeFilename(filepath.Base(absPath)))), false)
 }
 
 func (r *CommandRouter) runNowPlaying(guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
 	}
-	return commandOutcome{
-		Target:  id,
-		Message: formatNowPlayingResponse(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)),
-	}
+	return presentOutcome(id, presentNowPlaying(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) runQueue(guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback queue is empty.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback queue is empty."), false)
 	}
-	return commandOutcome{
-		Target:  id,
-		Message: formatQueueResponse(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)),
-	}
+	return presentOutcome(id, presentQueue(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) runSkip(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing."), Ephemeral: true}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), true)
 	}
 	skipped, next, err := pb.Skip(ctx, guildID)
 	if skipped == nil && err == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
 	}
 	if err != nil {
 		if next != nil {
-			return commandOutcome{Target: id, Message: formatSkipWarningResponse(id.ID, *skipped, *next, err), Ephemeral: true}
+			return presentOutcome(id, presentSkipWarning(id.ID, *skipped, *next, err), true)
 		}
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to skip track.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to skip track.", err), true)
 	}
-	return commandOutcome{Target: id, Message: formatSkipResponse(id.ID, *skipped, next)}
+	return presentOutcome(id, presentSkip(id.ID, *skipped, next), false)
 }
 
 func (r *CommandRouter) runPause(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing."), Ephemeral: true}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), true)
 	}
 	changed, err := pb.Pause(ctx, guildID)
 	if err != nil {
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to pause playback.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to pause playback.", err), true)
 	}
 	if !changed {
 		snap := pb.Snapshot(guildID)
 		if snap.State == PlaybackPaused {
-			return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback is already paused.")}
+			return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback is already paused."), false)
 		}
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback paused.")}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback paused."), false)
 }
 
 func (r *CommandRouter) runResume(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback is not paused."), Ephemeral: true}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback is not paused."), true)
 	}
 	changed, err := pb.Resume(ctx, guildID)
 	if err != nil {
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to resume playback.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to resume playback.", err), true)
 	}
 	if !changed {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback is not paused.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback is not paused."), false)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback resumed.")}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback resumed."), false)
 }
 
 func (r *CommandRouter) runClear(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback queue is already empty.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback queue is already empty."), false)
 	}
 	cleared, err := pb.Clear(ctx, guildID)
 	if err != nil {
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to clear queue.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to clear queue.", err), true)
 	}
 	if cleared == 0 {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback queue is already empty.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback queue is already empty."), false)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, fmt.Sprintf("Cleared %s from queue.", pluralTracks(cleared)))}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, fmt.Sprintf("Cleared %s from queue.", pluralTracks(cleared))), false)
 }
 
 func (r *CommandRouter) runStop(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return commandOutcome{Message: msg, Ephemeral: true}
+		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 	}
 	if pb := r.playbackFn(id); pb != nil {
 		if err := pb.Stop(ctx, guildID); err != nil {
-			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to stop playback.", err), Ephemeral: true}
+			return presentOutcome(id, presentError(id.ID, "Unable to stop playback.", err), true)
 		}
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback stopped.")}
+		return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback stopped."), false)
 	}
 	err := r.clearSrcFn(id, ctx, guildID)
 	if errors.Is(err, voice.ErrSessionNotFound) {
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Nothing is currently playing.")}
+		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
 	}
 	if err != nil {
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to stop playback.", err), Ephemeral: true}
+		return presentOutcome(id, presentError(id.ID, "Unable to stop playback.", err), true)
 	}
-	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Playback stopped.")}
+	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback stopped."), false)
 }
 
 func (r *CommandRouter) resolvePlaybackContext(id *BotIdentity, guildID snowflake.ID) PlaybackContext {

@@ -148,6 +148,22 @@ func isDiscordMarkdownSpecial(r rune) bool {
 	}
 }
 
+// safeInlineLabel strips control characters (including CR/LF) and trims
+// whitespace without Markdown escaping, for Discord embed slots that do not
+// parse Markdown (Author.Name and Footer.Text).
+func safeInlineLabel(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // escapeDiscordMarkdownInline strips control characters (including CR/LF) and
 // escapes Discord Markdown metacharacters for single-line embed fields/titles.
 func escapeDiscordMarkdownInline(s string) string {
@@ -374,8 +390,8 @@ func RenderDiscordMessage(p ResponsePresentation, ephemeral bool) disgodiscord.M
 	}
 
 	embed := disgodiscord.NewEmbed().WithColor(toneColor(p.Tone))
-	if id := strings.TrimSpace(p.IdentityID); id != "" {
-		embed = embed.WithAuthorName(escapeDiscordMarkdownInline(fmt.Sprintf("[%s]", id)))
+	if id := safeInlineLabel(p.IdentityID); id != "" {
+		embed = embed.WithAuthorName(fmt.Sprintf("[%s]", id))
 	}
 	if title := escapeDiscordMarkdownInline(p.Title); title != "" {
 		embed = embed.WithTitle(title)
@@ -427,7 +443,7 @@ func RenderDiscordMessage(p ResponsePresentation, ephemeral bool) disgodiscord.M
 	if img, ok := ValidateMediaURL(p.Image); ok {
 		embed = embed.WithImage(img)
 	}
-	if footer := escapeDiscordMarkdownInline(p.Footer); footer != "" {
+	if footer := safeInlineLabel(p.Footer); footer != "" {
 		embed = embed.WithFooterText(footer)
 	}
 
@@ -548,6 +564,15 @@ func presentStatus(tone ResponseTone, id, msg string) ResponsePresentation {
 	}
 }
 
+func presentStop(id string) ResponsePresentation {
+	return ResponsePresentation{
+		Tone:        ToneSuccess,
+		IdentityID:  id,
+		Title:       "Playback stopped.",
+		Description: "Playback has stopped and the pending queue has been cleared.\nVoice connection remains active.",
+	}
+}
+
 func presentError(id, summary string, err error) ResponsePresentation {
 	if err == nil {
 		return ResponsePresentation{
@@ -574,6 +599,30 @@ func presentErrorReason(id, summary, reason string) ResponsePresentation {
 }
 
 func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pctx PlaybackContext, status, upNext string) ResponsePresentation {
+	var metaLines []string
+	if artist := strings.TrimSpace(t.Spec.Metadata.Artist); artist != "" {
+		metaLines = append(metaLines, "Artist: "+artist)
+	}
+	if album := strings.TrimSpace(t.Spec.Metadata.Album); album != "" {
+		metaLines = append(metaLines, "Album: "+album)
+	}
+
+	var detailParts []string
+	if dur := formatTrackDuration(t.Spec.Metadata.Duration); dur != "" {
+		detailParts = append(detailParts, "Duration: "+dur)
+	}
+	if prov := strings.TrimSpace(t.Spec.Metadata.Provider); prov != "" {
+		detailParts = append(detailParts, "Source: "+prov)
+	}
+
+	var descParts []string
+	if len(metaLines) > 0 {
+		descParts = append(descParts, strings.Join(metaLines, "\n"))
+	}
+	if len(detailParts) > 0 {
+		descParts = append(descParts, strings.Join(detailParts, " • "))
+	}
+
 	var fields []PresentationField
 	addField := func(name, val string, inline bool) {
 		val = strings.TrimSpace(val)
@@ -583,23 +632,20 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 		fields = append(fields, PresentationField{Name: name, Value: val, Inline: inline})
 	}
 
-	addField("Artist", t.Spec.Metadata.Artist, true)
-	addField("Album", t.Spec.Metadata.Album, true)
-	addField("Duration", formatTrackDuration(t.Spec.Metadata.Duration), true)
-	addField("Source", t.Spec.Metadata.Provider, true)
 	addField("Channel", pctx.ChannelName, true)
 	addField("Requested", t.RequestedByName, true)
 	addField("Status", status, true)
 	addField("Up next", upNext, true)
 
 	return ResponsePresentation{
-		Tone:       tone,
-		IdentityID: id,
-		Title:      trackDisplayTitle(t),
-		TitleURL:   t.Spec.Metadata.SourceURL,
-		Thumbnail:  t.Spec.Metadata.ArtworkURL,
-		Fields:     fields,
-		Footer:     heading,
+		Tone:        tone,
+		IdentityID:  id,
+		Title:       trackDisplayTitle(t),
+		TitleURL:    t.Spec.Metadata.SourceURL,
+		Description: strings.Join(descParts, "\n\n"),
+		Thumbnail:   t.Spec.Metadata.ArtworkURL,
+		Fields:      fields,
+		Footer:      heading,
 	}
 }
 

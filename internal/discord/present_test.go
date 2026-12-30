@@ -123,6 +123,9 @@ func TestRenderDiscordMessageSecurityAndParity(t *testing.T) {
 		t.Fatalf("len(Embeds) = %d, want 1", len(msg.Embeds))
 	}
 	emb := msg.Embeds[0]
+	if emb.Author == nil || emb.Author.Name != "[primary]" {
+		t.Fatalf("Author = %+v, want unescaped [primary]", emb.Author)
+	}
 	if emb.Color != colorSuccess {
 		t.Fatalf("Color = %#x, want %#x", emb.Color, colorSuccess)
 	}
@@ -515,17 +518,30 @@ func TestStage3CommandPresentations(t *testing.T) {
 			t.Fatalf("expected 1 embed, got %d", len(msg.Embeds))
 		}
 		emb := msg.Embeds[0]
+		if emb.Author == nil || emb.Author.Name != "[primary]" {
+			t.Fatalf("Author.Name = %+v, want unescaped [primary]", emb.Author)
+		}
 		if emb.Title != "Midnight City" || emb.URL != "https://example.com/tracks/1" {
 			t.Fatalf("unexpected title/URL: %q / %q", emb.Title, emb.URL)
+		}
+		if !strings.Contains(emb.Description, "Artist: M83") || !strings.Contains(emb.Description, "Duration: 04:03 • Source: local") {
+			t.Fatalf("expected prominent track metadata in Description, got %q", emb.Description)
 		}
 		if emb.Thumbnail != nil {
 			t.Fatalf("invalid artwork URL must be omitted, got %+v", emb.Thumbnail)
 		}
-		// Empty Album must not produce an empty Album field.
+		// Empty Album must not produce an empty Album line or field.
+		if strings.Contains(emb.Description, "Album:") {
+			t.Fatalf("empty Album should be omitted from Description, got %q", emb.Description)
+		}
 		for _, f := range emb.Fields {
-			if f.Name == "Album" {
-				t.Fatalf("empty Album field should be omitted, got %+v", f)
+			if f.Name == "Album" || f.Name == "Artist" {
+				t.Fatalf("unexpected track metadata field %+v; should be in Description", f)
 			}
+		}
+		// Playback context fields are separated from track metadata.
+		if len(emb.Fields) != 4 || emb.Fields[0].Name != "Channel" || emb.Fields[1].Name != "Requested" {
+			t.Fatalf("unexpected playback context fields: %+v", emb.Fields)
 		}
 
 		// Valid artwork URL is preserved.
@@ -548,6 +564,39 @@ func TestStage3CommandPresentations(t *testing.T) {
 		er := presentError("primary", "Unable to play track.", &os.PathError{Op: "open", Path: "/secret/a.mp3", Err: os.ErrNotExist})
 		if er.Tone != ToneError || strings.Contains(er.Description, "/secret/a.mp3") {
 			t.Fatalf("unexpected error presentation: %+v", er)
+		}
+	})
+
+	t.Run("StopEmbedAndPlainTextFallback", func(t *testing.T) {
+		p := presentStop("primary")
+		if p.Tone != ToneSuccess || p.Style != StyleAuto {
+			t.Fatalf("presentStop() tone/style = (%v, %v), want (ToneSuccess, StyleAuto)", p.Tone, p.Style)
+		}
+		msg := RenderDiscordMessage(p, false)
+		if len(msg.Embeds) != 1 {
+			t.Fatalf("expected 1 embed for !stop, got %d", len(msg.Embeds))
+		}
+		emb := msg.Embeds[0]
+		if emb.Color != colorSuccess || emb.Title != "Playback stopped." {
+			t.Fatalf("unexpected stop embed color/title: %#x / %q", emb.Color, emb.Title)
+		}
+		if !strings.Contains(emb.Description, "Playback has stopped") ||
+			!strings.Contains(emb.Description, "pending queue has been cleared") ||
+			!strings.Contains(emb.Description, "Voice connection remains active.") {
+			t.Fatalf("unexpected stop embed description: %q", emb.Description)
+		}
+		plain := RenderPlainText(p)
+		if !strings.Contains(plain, "[primary] Playback stopped.") ||
+			!strings.Contains(plain, "pending queue has") ||
+			!strings.Contains(plain, "been cleared.") ||
+			!strings.Contains(plain, "Voice connection remains active.") {
+			t.Fatalf("unexpected stop plain-text fallback:\n%s", plain)
+		}
+		pText := p
+		pText.Style = StyleTextOnly
+		textMsg := RenderDiscordMessage(pText, false)
+		if len(textMsg.Embeds) != 0 || !strings.Contains(textMsg.Content, "Voice connection remains active.") {
+			t.Fatalf("unexpected StyleTextOnly stop message: %+v", textMsg)
 		}
 	})
 }

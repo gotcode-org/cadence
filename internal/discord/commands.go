@@ -1002,7 +1002,7 @@ func (r *CommandRouter) runStop(ctx context.Context, guildID, targetChannel snow
 		if err := pb.Stop(ctx, guildID); err != nil {
 			return presentOutcome(id, presentError(id.ID, "Unable to stop playback.", err), true)
 		}
-		return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback stopped."), false)
+		return presentOutcome(id, presentStop(id.ID), false)
 	}
 	err := r.clearSrcFn(id, ctx, guildID)
 	if errors.Is(err, voice.ErrSessionNotFound) {

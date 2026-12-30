@@ -181,31 +181,41 @@ func BuildSlashCommands() []disgodiscord.ApplicationCommandCreate {
 	return cmds
 }
 
-// FormatHelp renders the grouped command overview or detailed help for topic.
+// FormatHelp renders the grouped command overview or detailed help for topic
+// inside a Discord fenced `text` code block.
 // The boolean return is false when topic is non-empty and does not match any command.
 func FormatHelp(topic string) (string, bool) {
 	trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(topic, "!"), "/")))
 	if trimmed == "" {
 		categories := []string{"Playback", "Voice", "General"}
+		usageFor := func(def CommandDef) string {
+			if def.Slash {
+				return fmt.Sprintf("%s | /%s", def.PrefixUsage, def.Name)
+			}
+			return def.PrefixUsage
+		}
+		maxUsage := 0
+		for _, def := range commandCatalog {
+			if u := len(usageFor(def)); u > maxUsage {
+				maxUsage = u
+			}
+		}
+
 		var b strings.Builder
-		b.WriteString("**Cadence Commands**\n")
+		b.WriteString("CADENCE — COMMANDS\n")
 		for _, cat := range categories {
-			b.WriteString("\n**")
-			b.WriteString(cat)
-			b.WriteString("**\n")
+			b.WriteByte('\n')
+			b.WriteString(strings.ToUpper(cat))
+			b.WriteByte('\n')
 			for _, def := range commandCatalog {
 				if def.Category != cat {
 					continue
 				}
-				if def.SlashUsage != "" {
-					fmt.Fprintf(&b, "- `%s` | `%s` — %s\n", def.PrefixUsage, def.SlashUsage, def.Summary)
-				} else {
-					fmt.Fprintf(&b, "- `%s` — %s\n", def.PrefixUsage, def.Summary)
-				}
+				fmt.Fprintf(&b, "  %-*s  %s\n", maxUsage, usageFor(def), def.Summary)
 			}
 		}
-		b.WriteString("\nUse `!help <topic>` or `/help topic:<command>` for details.")
-		return b.String(), true
+		b.WriteString("\nUse !help <topic> or /help topic:<command> for details.")
+		return wrapCodeBlock(b.String()), true
 	}
 
 	for _, def := range commandCatalog {
@@ -223,19 +233,19 @@ func FormatHelp(topic string) (string, bool) {
 	for _, def := range commandCatalog {
 		valid = append(valid, def.Name)
 	}
-	return fmt.Sprintf("Unknown help topic %q. Valid topics: %s", strings.TrimSpace(topic), strings.Join(valid, ", ")), false
+	return wrapCodeBlock(fmt.Sprintf("Unknown help topic %q.\nValid topics: %s", strings.TrimSpace(topic), strings.Join(valid, ", "))), false
 }
 
 func formatCommandHelp(def CommandDef) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**%s** (%s)\n", def.Name, def.Category)
-	fmt.Fprintf(&b, "%s\n", def.Details)
-	fmt.Fprintf(&b, "Prefix: `%s`", def.PrefixUsage)
+	fmt.Fprintf(&b, "%s (%s)\n\n", strings.ToUpper(def.Name), def.Category)
+	fmt.Fprintf(&b, "%s\n\n", def.Details)
+	fmt.Fprintf(&b, "Prefix:   %s", def.PrefixUsage)
 	if def.SlashUsage != "" {
-		fmt.Fprintf(&b, "\nSlash: `%s`", def.SlashUsage)
+		fmt.Fprintf(&b, "\nSlash:    %s", def.SlashUsage)
 	}
 	if len(def.Aliases) > 0 {
-		fmt.Fprintf(&b, "\nAliases: `%s`", strings.Join(def.Aliases, "`, `"))
+		fmt.Fprintf(&b, "\nAliases:  %s", strings.Join(def.Aliases, ", "))
 	}
-	return b.String()
+	return wrapCodeBlock(b.String())
 }

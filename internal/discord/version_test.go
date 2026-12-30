@@ -94,17 +94,22 @@ func TestFormatVersionReport(t *testing.T) {
 			return bi, true
 		})
 
+		if !strings.HasPrefix(out, "```text\n") || !strings.HasSuffix(out, "\n```") {
+			t.Fatalf("expected fenced text code block, got:\n%s", out)
+		}
 		if !strings.Contains(out, "Cadence v0.1.0") {
 			t.Fatalf("missing app version in %q", out)
 		}
-		if !strings.Contains(out, "Go Runtime: go1.27.0") || !strings.Contains(out, "Go Toolchain: go1.27.5") {
-			t.Fatalf("missing runtime/toolchain in %q", out)
+		if !strings.Contains(out, "Go Runtime:   go1.27.0") || !strings.Contains(out, "Go Toolchain: go1.27.5") {
+			t.Fatalf("missing aligned runtime/toolchain in %q", out)
 		}
 		if strings.Contains(out, "websocket") {
 			t.Fatalf("indirect dependency websocket leaked into output:\n%s", out)
 		}
-		if !strings.Contains(out, "disgo") || !strings.Contains(out, "v0.20.1 (replaced: v0.20.1-local)") {
-			t.Fatalf("missing replaced disgo info in:\n%s", out)
+		if !strings.Contains(out, "  disgo      v0.20.1 (replaced: v0.20.1-local)") ||
+			!strings.Contains(out, "  pion/opus  v0.2.0") ||
+			!strings.Contains(out, "  yaml/v3    v3.0.6") {
+			t.Fatalf("dependencies not aligned as expected:\n%s", out)
 		}
 		if len(out) > discordMessageMaxLen {
 			t.Fatalf("output len %d exceeds %d", len(out), discordMessageMaxLen)
@@ -123,8 +128,14 @@ func TestFormatVersionReport(t *testing.T) {
 		outNoBI := formatVersionReport("dev", "go1.27.0", func() (*debug.BuildInfo, bool) {
 			return nil, false
 		})
+		if !strings.HasPrefix(outNoBI, "```text\n") || !strings.HasSuffix(outNoBI, "\n```") {
+			t.Fatalf("expected fenced text code block on unavailable build info:\n%s", outNoBI)
+		}
 		if !strings.Contains(outNoBI, "Cadence dev") || !strings.Contains(outNoBI, "Dependencies: unavailable") {
 			t.Fatalf("unexpected unavailable output:\n%s", outNoBI)
+		}
+		if len(outNoBI) > discordMessageMaxLen {
+			t.Fatalf("unavailable output len %d exceeds %d", len(outNoBI), discordMessageMaxLen)
 		}
 
 		outMainVer := formatVersionReport("dev", "go1.27.0", func() (*debug.BuildInfo, bool) {
@@ -133,8 +144,71 @@ func TestFormatVersionReport(t *testing.T) {
 				Main:      debug.Module{Version: "v0.1.0"},
 			}, true
 		})
+		if !strings.HasPrefix(outMainVer, "```text\n") || !strings.HasSuffix(outMainVer, "\n```") {
+			t.Fatalf("expected fenced text code block on empty deps:\n%s", outMainVer)
+		}
 		if !strings.Contains(outMainVer, "Cadence v0.1.0") {
 			t.Fatalf("expected Main.Version fallback in:\n%s", outMainVer)
+		}
+		if len(outMainVer) > discordMessageMaxLen {
+			t.Fatalf("empty deps output len %d exceeds %d", len(outMainVer), discordMessageMaxLen)
+		}
+	})
+
+	t.Run("TruncationPreservesClosingFenceAndMaxLen", func(t *testing.T) {
+		longReplace := strings.Repeat("a", 450)
+		deps := make([]*debug.Module, 0, len(directModulePaths))
+		for path := range directModulePaths {
+			deps = append(deps, &debug.Module{
+				Path:    path,
+				Version: "v0.1.0",
+				Replace: &debug.Module{Path: path + "/" + longReplace, Version: "v0.1.1"},
+			})
+		}
+		bi := &debug.BuildInfo{
+			GoVersion: "go1.27.5",
+			Main:      debug.Module{Path: "gotcode.org/gotcode/cadence", Version: "v0.1.0"},
+			Deps:      deps,
+		}
+
+		out := formatVersionReport("v0.1.0", "go1.27.5", func() (*debug.BuildInfo, bool) {
+			return bi, true
+		})
+		if !strings.HasPrefix(out, "```text\n") || !strings.HasSuffix(out, "\n```") {
+			t.Fatalf("expected valid fenced block after truncation:\n%s", out)
+		}
+		if !strings.Contains(out, "\n  ...\n```") {
+			t.Fatalf("expected truncation ellipsis before closing fence:\n%s", out)
+		}
+		if len(out) > discordMessageMaxLen {
+			t.Fatalf("truncated output len %d exceeds %d", len(out), discordMessageMaxLen)
+		}
+	})
+
+	t.Run("SanitizesUnusualMetadataAgainstFenceEscape", func(t *testing.T) {
+		bi := &debug.BuildInfo{
+			GoVersion: "go1.27.5 ```evil```",
+			Main:      debug.Module{Path: "gotcode.org/gotcode/cadence"},
+			Deps: []*debug.Module{
+				{
+					Path:    "github.com/disgoorg/disgo",
+					Version: "v0.20.1",
+					Replace: &debug.Module{Path: "local/```mod```", Version: "v0.0.0\n```injected"},
+				},
+			},
+		}
+		out := formatVersionReport("v0.1.0```", "go1.27.0\n```", func() (*debug.BuildInfo, bool) {
+			return bi, true
+		})
+		if !strings.HasPrefix(out, "```text\n") || !strings.HasSuffix(out, "\n```") {
+			t.Fatalf("expected fenced text code block:\n%s", out)
+		}
+		inner := strings.TrimSuffix(strings.TrimPrefix(out, "```text\n"), "\n```")
+		if strings.Contains(inner, "```") {
+			t.Fatalf("triple backtick leaked inside version block:\n%s", out)
+		}
+		if len(out) > discordMessageMaxLen {
+			t.Fatalf("output len %d exceeds %d", len(out), discordMessageMaxLen)
 		}
 	})
 }

@@ -209,7 +209,7 @@ func TestPlaybackCommandsLifecycleCleanupConcurrencyAndShutdown(t *testing.T) {
 	}
 
 	c.commands.handleGuildMessageCreate(newTestMessageEvent(7, 10, 42, false, false, "!play one.wav"))
-	if msg := <-replyCh; !strings.Contains(msg, "Failed to connect") {
+	if msg := <-replyCh; !strings.Contains(msg, "Unable to connect to voice channel.") {
 		t.Fatalf("join failure reply = %q", msg)
 	}
 	if len(created) != 1 || created[0].closeCount.Load() != 1 {
@@ -227,7 +227,7 @@ func TestPlaybackCommandsLifecycleCleanupConcurrencyAndShutdown(t *testing.T) {
 		return errors.New("move boom")
 	}
 	c.commands.handleGuildMessageCreate(newTestMessageEvent(7, 10, 42, false, false, "!play one.wav"))
-	if msg := <-replyCh; !strings.Contains(msg, "Failed to connect") {
+	if msg := <-replyCh; !strings.Contains(msg, "Unable to connect to voice channel.") {
 		t.Fatalf("move failure reply = %q", msg)
 	}
 	if len(created) != 2 || created[1].closeCount.Load() != 1 {
@@ -294,8 +294,8 @@ func TestPlaybackCommandsLifecycleCleanupConcurrencyAndShutdown(t *testing.T) {
 	}
 
 	c.commands.handleGuildMessageCreate(newTestMessageEvent(7, 10, 42, false, false, "!stop"))
-	if msg := <-replyCh; msg != "Playback stopped." {
-		t.Fatalf("stop reply = %q, want Playback stopped.", msg)
+	if msg := <-replyCh; msg != wrapCodeBlock("Playback stopped.") {
+		t.Fatalf("stop reply = %q, want fenced Playback stopped.", msg)
 	}
 	if created[3].closeCount.Load() != 1 {
 		t.Fatalf("!stop did not close active source (closeCount=%d)", created[3].closeCount.Load())
@@ -344,22 +344,27 @@ func TestHelpCatalogAndPrefixCommandParsing(t *testing.T) {
 	if !ok {
 		t.Fatal("FormatHelp(\"\") returned ok=false")
 	}
-	for _, section := range []string{"Playback", "Voice", "General", "!play", "/play", "!np", "/nowplaying"} {
+	if !strings.HasPrefix(overview, "```text\n") || !strings.HasSuffix(overview, "\n```") {
+		t.Fatalf("overview help missing fenced text block:\n%s", overview)
+	}
+	for _, section := range []string{"PLAYBACK", "VOICE", "GENERAL", "!play", "/play", "!np", "/nowplaying"} {
 		if !strings.Contains(overview, section) {
 			t.Fatalf("overview help missing %q", section)
 		}
 	}
 
 	playHelp, ok := FormatHelp("PLAY")
-	if !ok || !strings.Contains(playHelp, "!play <local-file>") || !strings.Contains(playHelp, "/play file:<local-file>") {
+	if !ok || !strings.HasPrefix(playHelp, "```text\n") || !strings.HasSuffix(playHelp, "\n```") ||
+		!strings.Contains(playHelp, "!play <local-file>") || !strings.Contains(playHelp, "/play file:<local-file>") {
 		t.Fatalf("FormatHelp(\"PLAY\") = (%q, %v)", playHelp, ok)
 	}
 	npHelp, ok := FormatHelp("np")
-	if !ok || !strings.Contains(npHelp, "nowplaying") {
+	if !ok || !strings.Contains(npHelp, "NOWPLAYING") {
 		t.Fatalf("FormatHelp(\"np\") = (%q, %v)", npHelp, ok)
 	}
 	unknownHelp, ok := FormatHelp("nonexistent")
-	if ok || !strings.Contains(unknownHelp, "Unknown help topic") || !strings.Contains(unknownHelp, "play") {
+	if ok || !strings.HasPrefix(unknownHelp, "```text\n") || !strings.HasSuffix(unknownHelp, "\n```") ||
+		!strings.Contains(unknownHelp, "Unknown help topic") || !strings.Contains(unknownHelp, "play") {
 		t.Fatalf("FormatHelp(\"nonexistent\") = (%q, %v)", unknownHelp, ok)
 	}
 

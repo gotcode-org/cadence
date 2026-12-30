@@ -71,16 +71,22 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 		resolvedApp = "dev"
 	}
 
+	sanitizeField := func(s string) string {
+		s = strings.ReplaceAll(s, "\r", " ")
+		s = strings.ReplaceAll(s, "\n", " ")
+		return sanitizeCodeBlockText(strings.TrimSpace(s))
+	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "Cadence %s\n\n", resolvedApp)
-	fmt.Fprintf(&b, "Go Runtime: %s\n", runtimeVersion)
+	fmt.Fprintf(&b, "Cadence %s\n\n", sanitizeField(resolvedApp))
+	fmt.Fprintf(&b, "Go Runtime:   %s\n", sanitizeField(runtimeVersion))
 
 	if !ok || bi == nil {
 		b.WriteString("Go Toolchain: unavailable\n\nDependencies: unavailable")
-		return b.String()
+		return wrapCodeBlock(b.String())
 	}
 
-	toolchain := strings.TrimSpace(bi.GoVersion)
+	toolchain := sanitizeField(bi.GoVersion)
 	if toolchain == "" {
 		toolchain = "unavailable"
 	}
@@ -110,6 +116,7 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 				ver = fmt.Sprintf("%s (replaced)", ver)
 			}
 		}
+		ver = sanitizeField(ver)
 		if ver == "" {
 			ver = "unknown"
 		}
@@ -129,7 +136,7 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 
 	if len(deps) == 0 {
 		b.WriteString("\nDependencies: unavailable")
-		return b.String()
+		return wrapCodeBlock(b.String())
 	}
 
 	maxLabel := 0
@@ -139,14 +146,15 @@ func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo
 		}
 	}
 
+	maxBody := discordMessageMaxLen - len(codeFenceOpen) - len(codeFenceClose)
 	b.WriteString("\nDependencies:")
 	for _, d := range deps {
 		line := fmt.Sprintf("\n  %-*s  %s", maxLabel, d.Label, d.Version)
-		if b.Len()+len(line)+len("\n  ...") > discordMessageMaxLen {
+		if b.Len()+len(line)+len("\n  ...") > maxBody {
 			b.WriteString("\n  ...")
 			break
 		}
 		b.WriteString(line)
 	}
-	return b.String()
+	return wrapCodeBlock(b.String())
 }

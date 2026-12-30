@@ -27,15 +27,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system cadence \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin cadence \
-    && mkdir -p /media \
-    && chown 10001:10001 /media
+    && mkdir -p /media /data \
+    && chown 10001:10001 /media /data
 
 COPY --from=builder /out/cadence /usr/local/bin/cadence
 
 ENV CADENCE_MEDIA_FFMPEG_PATH=/usr/bin/ffmpeg \
     CADENCE_MEDIA_ROOT_DIR=/media
 
-VOLUME ["/media"]
+VOLUME ["/media", "/data"]
 
 USER 10001:10001
 

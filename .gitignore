@@ -17,6 +17,7 @@ config.local.yml
 
 # Local runtime/database files
 /media/
+data/
 *.db
 *.sqlite
 *.sqlite3

@@ -174,7 +174,16 @@ Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `
 
    At minimum, set `CADENCE_DISCORD_TOKEN` and `CADENCE_HOST_MEDIA_DIR` in `.env`.
 
-2. Ensure the host media directory and files are readable and traversable by container UID/GID `10001` (for example, `chmod -R a+rX /path/to/your/media` or `chown -R 10001:10001 /path/to/your/media`). The media directory is mounted read-only at `/media:ro`. Media files are external runtime data (ignored by Git and `.dockerignore`) and are not included in the container image.
+2. Ensure the host media directory and files are readable and traversable by container UID/GID `10001` (for example, `chmod -R a+rX /path/to/your/media` or `chown -R 10001:10001 /path/to/your/media`). The media directory is mounted read-only at `/media:ro` and may point to a read-only NAS mount. Media files are external runtime data (ignored by Git and `.dockerignore`) and are not included in the container image.
+
+3. Create the persistent host data directory and assign ownership to UID/GID `10001` before first startup:
+
+   ```sh
+   mkdir -p ./data
+   chown -R 10001:10001 ./data
+   ```
+
+   Compose enables persistent SQLite storage by default (`CADENCE_STORAGE_DATA_DIR=/data`, `CADENCE_STORAGE_BACKUP_DIR=/data/backups`), so per-server `GuildSettings` (`!settings` / `/settings`) and `cadence backup` / `cadence restore` are active out of the box. Under `/data`, Cadence stores `cadence.db`, WAL sidecars (`cadence.db-wal`, `cadence.db-shm`), `cadence.db.lock`, and verified backups in `/data/backups/`. If `/data` is missing or unwritable by `10001:10001`, Cadence fails fast at startup rather than falling back to ephemeral storage. Because SQLite WAL mode and `flock` require a local POSIX filesystem, place `CADENCE_HOST_DATA_DIR` (and any custom `CADENCE_STORAGE_DATA_DIR` or `CADENCE_STORAGE_BACKUP_DIR` overrides) on persistent local storage rather than an NFS/SMB NAS share.
 
 ### Build, Run, Logs, and Shutdown
 
@@ -199,7 +208,7 @@ docker compose down
 Observability endpoints listen on `127.0.0.1:9090` inside the container and are not published publicly by default:
 
 - `/healthz`: Process liveness (used by the Compose `healthcheck`; returns `200 OK` while the HTTP server is alive).
-- `/readyz`: Discord gateway readiness (returns `200 OK` only when connected and ready on Discord, and `503 Service Unavailable` during startup, reconnects, or shutdown).
+- `/readyz`: Application readiness (returns `200 OK` when Discord gateways are ready and enabled SQLite storage passes its health check, and `503 Service Unavailable` during startup, reconnects, storage unavailability, or shutdown).
 
 The repository will document implementation status, development
 practices, architecture, and future plans as those materials are

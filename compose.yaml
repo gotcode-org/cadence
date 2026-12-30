@@ -10,8 +10,14 @@ services:
     environment:
       CADENCE_MEDIA_ROOT_DIR: /media
       CADENCE_MEDIA_FFMPEG_PATH: /usr/bin/ffmpeg
+      CADENCE_STORAGE_DATA_DIR: ${CADENCE_STORAGE_DATA_DIR:-/data}
+      CADENCE_STORAGE_DB_PATH: ${CADENCE_STORAGE_DB_PATH:-}
+      CADENCE_STORAGE_BACKUP_DIR: ${CADENCE_STORAGE_BACKUP_DIR:-/data/backups}
+      CADENCE_STORAGE_BACKUP_RETENTION: ${CADENCE_STORAGE_BACKUP_RETENTION:-7}
+      CADENCE_STORAGE_BUSY_TIMEOUT: ${CADENCE_STORAGE_BUSY_TIMEOUT:-5s}
     volumes:
       - ${CADENCE_HOST_MEDIA_DIR:-./media}:/media:ro
+      - ${CADENCE_HOST_DATA_DIR:-./data}:/data
     user: "10001:10001"
     init: true
     stop_grace_period: 15s

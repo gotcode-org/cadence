@@ -19,6 +19,9 @@ config.local.*
 # Operator runtime media (mounted at /media:ro, never baked into image)
 media/
 
+# Operator runtime data (mounted at /data, never baked into image)
+data/
+
 # Local binaries and build/test artifacts
 /cadence
 *.exe

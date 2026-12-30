@@ -312,6 +312,7 @@ type SessionOptions struct {
 	MoveDisconnectTimeout time.Duration
 	DetachTimeout         time.Duration
 	Logger                *slog.Logger
+	OnTrackEnded          TrackEndedFunc
 }
 
 // SessionSnapshot holds a concurrency-safe point-in-time view of a GuildSession.
@@ -384,8 +385,9 @@ func NewGuildSession(guildID snowflake.ID, connFactory ConnFactory, opts Session
 	}
 	tr := NewSwitchableTransport()
 	sender, err := NewAudioSender(tr, SenderOptions{
-		GuildID: guildID,
-		Logger:  norm.Logger,
+		GuildID:      guildID,
+		Logger:       norm.Logger,
+		OnTrackEnded: norm.OnTrackEnded,
 	})
 	if err != nil {
 		return nil, err
@@ -406,13 +408,19 @@ func NewGuildSession(guildID snowflake.ID, connFactory ConnFactory, opts Session
 
 // SetSource assigns and transfers ownership of src to the session's persistent AudioSender.
 func (s *GuildSession) SetSource(ctx context.Context, src audio.TrackSource) error {
+	return s.SetSourceWithID(ctx, 0, src)
+}
+
+// SetSourceWithID assigns and transfers ownership of src to the session's persistent
+// AudioSender and tags it with trackID for natural track-completion notifications.
+func (s *GuildSession) SetSourceWithID(ctx context.Context, trackID uint64, src audio.TrackSource) error {
 	s.mu.Lock()
 	closed := s.state == StateClosed || s.closing
 	s.mu.Unlock()
 	if closed {
 		return ErrSessionClosed
 	}
-	return s.sender.SetSource(ctx, src)
+	return s.sender.SetSourceWithID(ctx, trackID, src)
 }
 
 // ClearSource stops and closes any active TrackSource on the session's AudioSender.
@@ -424,6 +432,22 @@ func (s *GuildSession) ClearSource(ctx context.Context) error {
 		return ErrSessionClosed
 	}
 	return s.sender.ClearSource(ctx)
+}
+
+// SetPlaybackPaused sets user-initiated playback pause independently of transport lifecycle.
+func (s *GuildSession) SetPlaybackPaused(ctx context.Context, paused bool) error {
+	s.mu.Lock()
+	closed := s.state == StateClosed || s.closing
+	s.mu.Unlock()
+	if closed {
+		return ErrSessionClosed
+	}
+	return s.sender.SetPlaybackPaused(ctx, paused)
+}
+
+// PlaybackPaused reports whether user-initiated playback pause is active on the session's sender.
+func (s *GuildSession) PlaybackPaused() bool {
+	return s.sender.PlaybackPaused()
 }
 
 // GuildID returns the guild snowflake ID owned by this session.

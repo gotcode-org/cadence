@@ -60,6 +60,23 @@ var (
 	ErrEmptyAudioFrame = errors.New("voice: empty audio frame")
 )
 
+// TrackEndReason describes why an active TrackSource ended naturally.
+type TrackEndReason uint8
+
+const (
+	// TrackEndEOF indicates the TrackSource reached io.EOF.
+	TrackEndEOF TrackEndReason = iota + 1
+	// TrackEndError indicates the TrackSource returned a non-EOF read error.
+	TrackEndError
+	// TrackEndEmptyFrame indicates the TrackSource returned an empty packet without an error.
+	TrackEndEmptyFrame
+)
+
+// TrackEndedFunc is invoked outside AudioSender locks when an active TrackSource
+// ends naturally (EOF, read error, or empty frame). Implementations must return
+// promptly and must not block on AudioSender commands or FFmpeg startup.
+type TrackEndedFunc func(guildID snowflake.ID, trackID uint64, reason TrackEndReason, err error)
+
 func discordSilenceFrame() []byte {
 	return []byte{0xF8, 0xFF, 0xFE}
 }
@@ -76,6 +93,10 @@ type SenderOptions struct {
 	SilenceTrailFrames int
 	SpeakTimeout       time.Duration
 
+	// OnTrackEnded is invoked outside AudioSender locks when a TrackSource ends
+	// naturally (EOF, read error, or empty frame). Callbacks must return promptly.
+	OnTrackEnded TrackEndedFunc
+
 	// Deterministic test hooks.
 	nowFn func() time.Time
 }
@@ -85,6 +106,7 @@ type senderCmd interface {
 }
 
 type sourceCmd struct {
+	trackID  uint64
 	src      audio.TrackSource
 	clear    bool
 	mu       sync.Mutex
@@ -104,6 +126,14 @@ type pauseCmd struct {
 
 func (*pauseCmd) isSenderCmd() {}
 
+type playbackPauseCmd struct {
+	ctx  context.Context
+	done chan struct{}
+	err  error
+}
+
+func (*playbackPauseCmd) isSenderCmd() {}
+
 // ======================================================================================
 // AudioSender
 // ======================================================================================
@@ -120,20 +150,23 @@ type AudioSender struct {
 	cmdCh      chan senderCmd
 	wakeCh     chan struct{}
 
-	mu              sync.Mutex
-	started         bool
-	closing         bool
-	closed          bool
-	transportPaused bool
-	inRead          bool
-	quiescent       bool
-	pauseFaulted    bool
-	resetTick       bool
-	readCancel      context.CancelFunc
-	err             error
+	mu                sync.Mutex
+	started           bool
+	closing           bool
+	closed            bool
+	transportPaused   bool
+	playbackPaused    bool
+	pendingSourceCmds int
+	inRead            bool
+	quiescent         bool
+	pauseFaulted      bool
+	resetTick         bool
+	readCancel        context.CancelFunc
+	err               error
 
 	// Loop-private state (accessed solely by the pacing goroutine).
 	source            audio.TrackSource
+	sourceID          uint64
 	stashedFrame      []byte
 	speaking          bool
 	spokenEpoch       uint64
@@ -226,6 +259,12 @@ func (s *AudioSender) Err() error {
 // (including context cancellation before acceptance), the caller retains ownership
 // of src and must close it.
 func (s *AudioSender) SetSource(ctx context.Context, src audio.TrackSource) error {
+	return s.SetSourceWithID(ctx, 0, src)
+}
+
+// SetSourceWithID atomically transfers ownership of src to AudioSender and
+// associates trackID with it for natural track-completion notifications.
+func (s *AudioSender) SetSourceWithID(ctx context.Context, trackID uint64, src audio.TrackSource) error {
 	if src == nil {
 		return audio.ErrNilSource
 	}
@@ -242,6 +281,7 @@ func (s *AudioSender) SetSource(ctx context.Context, src audio.TrackSource) erro
 		s.mu.Unlock()
 		return ErrSenderClosed
 	}
+	s.pendingSourceCmds++
 	rc := s.readCancel
 	s.mu.Unlock()
 
@@ -250,15 +290,22 @@ func (s *AudioSender) SetSource(ctx context.Context, src audio.TrackSource) erro
 	}
 
 	cmd := &sourceCmd{
-		src:  src,
-		done: make(chan struct{}),
+		trackID: trackID,
+		src:     src,
+		done:    make(chan struct{}),
 	}
 
 	select {
 	case s.cmdCh <- cmd:
 	case <-s.doneCh:
+		s.mu.Lock()
+		s.pendingSourceCmds--
+		s.mu.Unlock()
 		return ErrSenderClosed
 	case <-ctx.Done():
+		s.mu.Lock()
+		s.pendingSourceCmds--
+		s.mu.Unlock()
 		return ctx.Err()
 	}
 
@@ -294,6 +341,7 @@ func (s *AudioSender) ClearSource(ctx context.Context) error {
 		s.mu.Unlock()
 		return ErrSenderClosed
 	}
+	s.pendingSourceCmds++
 	rc := s.readCancel
 	s.mu.Unlock()
 
@@ -309,8 +357,14 @@ func (s *AudioSender) ClearSource(ctx context.Context) error {
 	select {
 	case s.cmdCh <- cmd:
 	case <-s.doneCh:
+		s.mu.Lock()
+		s.pendingSourceCmds--
+		s.mu.Unlock()
 		return ErrSenderClosed
 	case <-ctx.Done():
+		s.mu.Lock()
+		s.pendingSourceCmds--
+		s.mu.Unlock()
 		return ctx.Err()
 	}
 
@@ -418,6 +472,72 @@ func (s *AudioSender) ResumeTransport() error {
 	return nil
 }
 
+// SetPlaybackPaused sets user-initiated playback pause independently of voice
+// transport pause (Move/Leave/Disconnect). Pausing cancels any active read
+// without closing the source and flushes silence/speaking state within ctx.
+func (s *AudioSender) SetPlaybackPaused(ctx context.Context, paused bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if !s.started {
+		s.mu.Unlock()
+		return ErrSenderNotStarted
+	}
+	if s.closing || s.closed {
+		s.mu.Unlock()
+		return ErrSenderClosed
+	}
+	if !paused {
+		s.playbackPaused = false
+		s.resetTick = true
+		s.mu.Unlock()
+		select {
+		case s.wakeCh <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	s.playbackPaused = true
+	rc := s.readCancel
+	s.mu.Unlock()
+
+	if rc != nil {
+		rc()
+	}
+
+	cmd := &playbackPauseCmd{
+		ctx:  ctx,
+		done: make(chan struct{}),
+	}
+
+	select {
+	case s.cmdCh <- cmd:
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case <-cmd.done:
+		return cmd.err
+	case <-s.doneCh:
+		return ErrSenderClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// PlaybackPaused reports whether user-initiated playback pause is currently active.
+func (s *AudioSender) PlaybackPaused() bool {
+	s.mu.Lock()
+	paused := s.playbackPaused
+	s.mu.Unlock()
+	return paused
+}
+
 // EnsureQuiescent guarantees the sender is paused and quiescent before attaching
 // a replacement transport.
 func (s *AudioSender) EnsureQuiescent(ctx context.Context) error {
@@ -487,7 +607,14 @@ func (s *AudioSender) Close(ctx context.Context) error {
 
 func (s *AudioSender) isPaused() bool {
 	s.mu.Lock()
-	p := s.transportPaused || s.closing
+	p := s.transportPaused || s.playbackPaused || s.closing
+	s.mu.Unlock()
+	return p
+}
+
+func (s *AudioSender) isPlaybackPaused() bool {
+	s.mu.Lock()
+	p := s.playbackPaused || s.closing
 	s.mu.Unlock()
 	return p
 }
@@ -581,6 +708,12 @@ func (s *AudioSender) runLoop() {
 func (s *AudioSender) handleCmd(cmd senderCmd) {
 	switch c := cmd.(type) {
 	case *sourceCmd:
+		s.mu.Lock()
+		if s.pendingSourceCmds > 0 {
+			s.pendingSourceCmds--
+		}
+		s.mu.Unlock()
+
 		c.mu.Lock()
 		if c.canceled {
 			c.mu.Unlock()
@@ -604,12 +737,28 @@ func (s *AudioSender) handleCmd(cmd senderCmd) {
 		s.writeErrLogged = false
 		if !c.clear {
 			s.source = c.src
-		} else if s.speaking {
-			ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
-			s.flushSilenceAndStopSpeaking(ctx)
-			cancel()
+			s.sourceID = c.trackID
+			s.mu.Lock()
+			s.err = nil
+			s.mu.Unlock()
+		} else {
+			s.sourceID = 0
+			if s.speaking {
+				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
+				s.flushSilenceAndStopSpeaking(ctx)
+				cancel()
+			}
 		}
 		c.err = closeErr
+		close(c.done)
+
+	case *playbackPauseCmd:
+		var err error
+		if s.speaking && s.isPlaybackPaused() {
+			err = s.flushSilenceAndStopSpeaking(c.ctx)
+		}
+		s.nextTick = time.Time{}
+		c.err = err
 		close(c.done)
 
 	case *pauseCmd:
@@ -652,7 +801,7 @@ func (s *AudioSender) stepFrame() {
 	} else if s.source != nil {
 		readCtx, readCancel := context.WithCancel(s.loopCtx)
 		s.mu.Lock()
-		if s.transportPaused || s.closing {
+		if s.transportPaused || s.playbackPaused || s.closing || s.pendingSourceCmds > 0 {
 			s.mu.Unlock()
 			readCancel()
 			return
@@ -667,39 +816,63 @@ func (s *AudioSender) stepFrame() {
 		s.mu.Lock()
 		s.readCancel = nil
 		s.inRead = false
-		pausedNow := s.transportPaused || s.closing
+		pausedNow := s.transportPaused || s.playbackPaused || s.closing
+		preemptedNow := s.pendingSourceCmds > 0
 		s.mu.Unlock()
 		readCancel()
 
 		if err != nil {
 			if errors.Is(err, context.Canceled) && pausedNow {
-				// Paused during active read; preserve s.source for ResumeTransport.
+				// Paused during active read; preserve s.source for resume.
 				return
 			}
+			if errors.Is(err, context.Canceled) && preemptedNow {
+				// Preempted by SetSource/ClearSource; close without natural-completion event.
+				if closeErr := s.source.Close(); closeErr != nil {
+					s.logger.Warn("audio source close failed after preemption", slog.Any("err", closeErr))
+				}
+				s.source = nil
+				s.sourceID = 0
+				return
+			}
+			trackID := s.sourceID
 			if closeErr := s.source.Close(); closeErr != nil {
 				s.logger.Warn("audio source close failed after read end", slog.Any("err", closeErr))
 			}
 			s.source = nil
+			s.sourceID = 0
+			var (
+				reason TrackEndReason
+				endErr error
+			)
 			if errors.Is(err, io.EOF) {
 				s.logger.Info("audio track reached end of stream")
+				reason = TrackEndEOF
 			} else {
 				s.logger.Error("audio source read failed", slog.Any("err", err))
 				s.mu.Lock()
 				s.err = err
 				s.mu.Unlock()
+				reason = TrackEndError
+				endErr = err
 			}
 			if s.speaking {
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
 				s.flushSilenceAndStopSpeaking(ctx)
 				cancel()
 			}
+			if s.opts.OnTrackEnded != nil {
+				s.opts.OnTrackEnded(s.opts.GuildID, trackID, reason, endErr)
+			}
 			return
 		}
 		if len(pkt) == 0 {
+			trackID := s.sourceID
 			if closeErr := s.source.Close(); closeErr != nil {
 				s.logger.Warn("audio source close failed after empty frame", slog.Any("err", closeErr))
 			}
 			s.source = nil
+			s.sourceID = 0
 			s.logger.Error("audio source returned empty frame", slog.Any("err", ErrEmptyAudioFrame))
 			s.mu.Lock()
 			s.err = ErrEmptyAudioFrame
@@ -708,6 +881,9 @@ func (s *AudioSender) stepFrame() {
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
 				s.flushSilenceAndStopSpeaking(ctx)
 				cancel()
+			}
+			if s.opts.OnTrackEnded != nil {
+				s.opts.OnTrackEnded(s.opts.GuildID, trackID, TrackEndEmptyFrame, ErrEmptyAudioFrame)
 			}
 			return
 		}

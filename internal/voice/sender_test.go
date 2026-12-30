@@ -30,6 +30,7 @@ import (
 	"time"
 
 	disgovoice "github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 type fakeTrackSource struct {
@@ -701,4 +702,258 @@ func TestAudioSenderDiagnostics(t *testing.T) {
 			t.Fatalf("write error log count = %d, want 1 across 4 failed frames", got)
 		}
 	})
+}
+
+type trackEndEvent struct {
+	guildID snowflake.ID
+	trackID uint64
+	reason  TrackEndReason
+	err     error
+}
+
+func TestAudioSenderPlaybackPauseAndResume(t *testing.T) {
+	st := NewSwitchableTransport()
+	tr := newFakeTransport()
+	_ = st.Attach(tr)
+
+	var endCount atomic.Int32
+	eofCh := make(chan struct{}, 1)
+	sender, err := NewAudioSender(st, SenderOptions{
+		GuildID:       501,
+		FrameInterval: 2 * time.Millisecond,
+		OnTrackEnded: func(guildID snowflake.ID, trackID uint64, reason TrackEndReason, err error) {
+			endCount.Add(1)
+			if reason == TrackEndEOF {
+				select {
+				case eofCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioSender() error: %v", err)
+	}
+	if err := sender.Start(); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	defer func() { _ = sender.Close(context.Background()) }()
+
+	// Blocking first read to verify pause cancellation does not close source or fire OnTrackEnded.
+	readStarted := make(chan struct{}, 1)
+	var gate atomic.Bool
+	var calls atomic.Int32
+	src := &fakeTrackSource{
+		nextFn: func(ctx context.Context) ([]byte, error) {
+			c := calls.Add(1)
+			if c == 1 && !gate.Load() {
+				select {
+				case readStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if c <= 3 {
+				return []byte{byte(c)}, nil
+			}
+			return nil, io.EOF
+		},
+	}
+
+	if err := sender.SetSourceWithID(context.Background(), 42, src); err != nil {
+		t.Fatalf("SetSourceWithID() error: %v", err)
+	}
+	if err := sender.ResumeTransport(); err != nil {
+		t.Fatalf("ResumeTransport() error: %v", err)
+	}
+
+	<-readStarted
+	if err := sender.SetPlaybackPaused(context.Background(), true); err != nil {
+		t.Fatalf("SetPlaybackPaused(true) error: %v", err)
+	}
+	if !sender.PlaybackPaused() {
+		t.Fatal("PlaybackPaused() = false, want true")
+	}
+	if src.closeCount.Load() != 0 {
+		t.Fatalf("source closed on pause (%d), want 0", src.closeCount.Load())
+	}
+	if endCount.Load() != 0 {
+		t.Fatalf("OnTrackEnded count on pause = %d, want 0", endCount.Load())
+	}
+
+	callsAtPause := calls.Load()
+	time.Sleep(15 * time.Millisecond)
+	if got := calls.Load(); got != callsAtPause {
+		t.Fatalf("NextFrame called while playback paused: got %d, want %d", got, callsAtPause)
+	}
+
+	gate.Store(true)
+	if err := sender.SetPlaybackPaused(context.Background(), false); err != nil {
+		t.Fatalf("SetPlaybackPaused(false) error: %v", err)
+	}
+	if sender.PlaybackPaused() {
+		t.Fatal("PlaybackPaused() = true after resume, want false")
+	}
+
+	select {
+	case <-eofCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for TrackEndEOF after resume")
+	}
+	if endCount.Load() != 1 {
+		t.Fatalf("OnTrackEnded count = %d, want 1", endCount.Load())
+	}
+	tr.mu.Lock()
+	numFrames := len(tr.frames)
+	tr.mu.Unlock()
+	if numFrames == 0 {
+		t.Fatal("expected Opus writes after resuming")
+	}
+}
+
+func TestAudioSenderTrackCompletionNotifications(t *testing.T) {
+	newSenderWithEvents := func(t *testing.T) (*AudioSender, chan trackEndEvent) {
+		t.Helper()
+		st := NewSwitchableTransport()
+		tr := newFakeTransport()
+		_ = st.Attach(tr)
+		events := make(chan trackEndEvent, 8)
+		sender, err := NewAudioSender(st, SenderOptions{
+			GuildID:       777,
+			FrameInterval: 2 * time.Millisecond,
+			OnTrackEnded: func(guildID snowflake.ID, trackID uint64, reason TrackEndReason, err error) {
+				events <- trackEndEvent{guildID: guildID, trackID: trackID, reason: reason, err: err}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioSender() error: %v", err)
+		}
+		if err := sender.Start(); err != nil {
+			t.Fatalf("Start() error: %v", err)
+		}
+		_ = sender.ResumeTransport()
+		return sender, events
+	}
+
+	t.Run("EOFAndEmptyAndErrorAndReset", func(t *testing.T) {
+		sender, events := newSenderWithEvents(t)
+		defer func() { _ = sender.Close(context.Background()) }()
+
+		// 1. Read error -> TrackEndError, AudioSender.Err() set.
+		wantErr := errors.New("boom")
+		srcErr := &fakeTrackSource{
+			nextFn: func(_ context.Context) ([]byte, error) {
+				return nil, wantErr
+			},
+		}
+		if err := sender.SetSourceWithID(context.Background(), 10, srcErr); err != nil {
+			t.Fatalf("SetSourceWithID(10) error: %v", err)
+		}
+		ev := <-events
+		if ev.guildID != 777 || ev.trackID != 10 || ev.reason != TrackEndError || !errors.Is(ev.err, wantErr) {
+			t.Fatalf("error event = %+v, want guild=777 track=10 TrackEndError", ev)
+		}
+		if !errors.Is(sender.Err(), wantErr) {
+			t.Fatalf("sender.Err() = %v, want %v", sender.Err(), wantErr)
+		}
+
+		// 2. Installing a new source resets AudioSender.Err(); EOF -> TrackEndEOF.
+		srcEOF := &fakeTrackSource{frames: [][]byte{{1, 2}}}
+		if err := sender.SetSourceWithID(context.Background(), 11, srcEOF); err != nil {
+			t.Fatalf("SetSourceWithID(11) error: %v", err)
+		}
+		ev = <-events
+		if ev.guildID != 777 || ev.trackID != 11 || ev.reason != TrackEndEOF || ev.err != nil {
+			t.Fatalf("eof event = %+v, want guild=777 track=11 TrackEndEOF nil err", ev)
+		}
+		if sender.Err() != nil {
+			t.Fatalf("sender.Err() after new source EOF = %v, want nil", sender.Err())
+		}
+
+		// 3. Empty frame -> TrackEndEmptyFrame.
+		srcEmpty := &fakeTrackSource{frames: [][]byte{{}}}
+		if err := sender.SetSourceWithID(context.Background(), 12, srcEmpty); err != nil {
+			t.Fatalf("SetSourceWithID(12) error: %v", err)
+		}
+		ev = <-events
+		if ev.guildID != 777 || ev.trackID != 12 || ev.reason != TrackEndEmptyFrame || !errors.Is(ev.err, ErrEmptyAudioFrame) {
+			t.Fatalf("empty event = %+v, want guild=777 track=12 TrackEndEmptyFrame", ev)
+		}
+	})
+
+	t.Run("ReplacementAndClearDoNotNotify", func(t *testing.T) {
+		sender, events := newSenderWithEvents(t)
+		defer func() { _ = sender.Close(context.Background()) }()
+
+		src1 := &fakeTrackSource{
+			nextFn: func(ctx context.Context) ([]byte, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		if err := sender.SetSourceWithID(context.Background(), 21, src1); err != nil {
+			t.Fatalf("SetSourceWithID(21) error: %v", err)
+		}
+
+		src2 := &fakeTrackSource{
+			nextFn: func(ctx context.Context) ([]byte, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		if err := sender.SetSourceWithID(context.Background(), 22, src2); err != nil {
+			t.Fatalf("SetSourceWithID(22) error: %v", err)
+		}
+		if err := sender.ClearSource(context.Background()); err != nil {
+			t.Fatalf("ClearSource() error: %v", err)
+		}
+
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case ev := <-events:
+			t.Fatalf("unexpected OnTrackEnded event on replace/clear: %+v", ev)
+		default:
+		}
+	})
+}
+
+func TestAudioSenderPlaybackPauseConcurrentRace(t *testing.T) {
+	st := NewSwitchableTransport()
+	tr := newFakeTransport()
+	_ = st.Attach(tr)
+
+	sender, err := NewAudioSender(st, SenderOptions{
+		GuildID:       888,
+		FrameInterval: time.Millisecond,
+		OnTrackEnded:  func(snowflake.ID, uint64, TrackEndReason, error) {},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioSender() error: %v", err)
+	}
+	if err := sender.Start(); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	defer func() { _ = sender.Close(context.Background()) }()
+	_ = sender.ResumeTransport()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id uint64) {
+			defer wg.Done()
+			for j := 0; j < 15; j++ {
+				_ = sender.SetPlaybackPaused(context.Background(), j%2 == 0)
+				src := &fakeTrackSource{frames: [][]byte{{1}, {2}}}
+				if err := sender.SetSourceWithID(context.Background(), id*100+uint64(j), src); err != nil {
+					_ = src.Close()
+				}
+				_ = sender.PlaybackPaused()
+				if j%3 == 0 {
+					_ = sender.ClearSource(context.Background())
+				}
+			}
+		}(uint64(i + 1))
+	}
+	wg.Wait()
 }

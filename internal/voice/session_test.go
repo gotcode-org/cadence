@@ -1055,3 +1055,97 @@ func TestGuildSessionJoinAndMoveSelfDeafFalse(t *testing.T) {
 		c.mu.Unlock()
 	}
 }
+
+// ======================================================================================
+// TestGuildSessionPlaybackPauseSurvivesMoveAndLeaveJoin
+// ======================================================================================
+// TestGuildSessionPlaybackPauseSurvivesMoveAndLeaveJoin verifies that user playback pause
+// persists across Move and Leave->Join transport transitions and that OnTrackEnded
+// forwards the session's GuildID and trackID upon natural completion.
+func TestGuildSessionPlaybackPauseSurvivesMoveAndLeaveJoin(t *testing.T) {
+	type endedInfo struct {
+		guildID snowflake.ID
+		trackID uint64
+		reason  TrackEndReason
+	}
+	endedCh := make(chan endedInfo, 4)
+
+	sess, err := NewGuildSession(321, func(snowflake.ID) (VoiceConn, error) {
+		c := newFakeVoiceConn()
+		c.expectAck = true
+		c.tr = newFakeTransport()
+		return c, nil
+	}, SessionOptions{
+		OnTrackEnded: func(guildID snowflake.ID, trackID uint64, reason TrackEndReason, _ error) {
+			endedCh <- endedInfo{guildID: guildID, trackID: trackID, reason: reason}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGuildSession() error: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	if err := sess.Join(context.Background(), 10); err != nil {
+		t.Fatalf("Join(10) error: %v", err)
+	}
+
+	src := &fakeTrackSource{frames: [][]byte{{1}, {2}, {3}}}
+	if err := sess.SetSourceWithID(context.Background(), 99, src); err != nil {
+		t.Fatalf("SetSourceWithID() error: %v", err)
+	}
+	if err := sess.SetPlaybackPaused(context.Background(), true); err != nil {
+		t.Fatalf("SetPlaybackPaused(true) error: %v", err)
+	}
+	if !sess.PlaybackPaused() {
+		t.Fatal("PlaybackPaused() = false, want true")
+	}
+
+	// Move must preserve user playback pause even though ResumeTransport runs.
+	moveDone := make(chan error, 1)
+	go func() {
+		moveDone <- sess.Move(context.Background(), 20)
+	}()
+	for !sess.TryAckMoveDisconnect() {
+		time.Sleep(time.Millisecond)
+	}
+	if err := <-moveDone; err != nil {
+		t.Fatalf("Move(20) error: %v", err)
+	}
+	if !sess.PlaybackPaused() {
+		t.Fatal("PlaybackPaused() = false after Move, want true")
+	}
+
+	// Leave -> Join must also preserve user playback pause.
+	leaveDone := make(chan error, 1)
+	go func() {
+		leaveDone <- sess.Leave(context.Background())
+	}()
+	for !sess.TryAckMoveDisconnect() {
+		time.Sleep(time.Millisecond)
+	}
+	if err := <-leaveDone; err != nil {
+		t.Fatalf("Leave() error: %v", err)
+	}
+	if err := sess.Join(context.Background(), 30); err != nil {
+		t.Fatalf("Join(30) error: %v", err)
+	}
+	if !sess.PlaybackPaused() {
+		t.Fatal("PlaybackPaused() = false after Leave->Join, want true")
+	}
+	if src.closeCount.Load() != 0 {
+		t.Fatalf("source closed while playback paused (%d), want 0", src.closeCount.Load())
+	}
+
+	// Resuming playback completes the track and fires OnTrackEnded with (321, 99, TrackEndEOF).
+	if err := sess.SetPlaybackPaused(context.Background(), false); err != nil {
+		t.Fatalf("SetPlaybackPaused(false) error: %v", err)
+	}
+	select {
+	case ev := <-endedCh:
+		if ev.guildID != 321 || ev.trackID != 99 || ev.reason != TrackEndEOF {
+			t.Fatalf("OnTrackEnded = %+v, want guild=321 track=99 TrackEndEOF", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnTrackEnded after resume")
+	}
+}

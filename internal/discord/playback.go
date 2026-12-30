@@ -20,6 +20,7 @@ package discord
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -32,8 +33,12 @@ import (
 	"gotcode.org/gotcode/cadence/internal/voice"
 )
 
-// DefaultMaxQueueLen is the default maximum number of pending tracks per guild.
-const DefaultMaxQueueLen = 100
+const (
+	// DefaultMaxQueueLen is the default maximum number of pending tracks per guild.
+	DefaultMaxQueueLen = 100
+	// DefaultTrackOpenTimeout bounds how long a single TrackOpener invocation may take.
+	DefaultTrackOpenTimeout = 10 * time.Second
+)
 
 var (
 	// ErrQueueFull indicates a guild's pending playback queue has reached its limit.
@@ -46,6 +51,12 @@ var (
 	ErrPlaybackTimeout = errors.New("discord: playback shutdown timed out")
 	// ErrNilVoiceTarget indicates PlaybackManager was constructed without a PlaybackVoiceTarget.
 	ErrNilVoiceTarget = errors.New("discord: playback voice target is nil")
+	// ErrTrackOpenTimeout indicates TrackOpener exceeded its per-track open timeout.
+	ErrTrackOpenTimeout = errors.New("discord: track open timed out")
+	// ErrTrackOpenInProgress indicates a previous uncooperative TrackOpener call for the guild is still wedged.
+	ErrTrackOpenInProgress = errors.New("discord: previous track open is still in progress")
+	// ErrInvalidOpenTimeout indicates PlaybackOptions.OpenTimeout is negative.
+	ErrInvalidOpenTimeout = errors.New("discord: track open timeout must be non-negative")
 )
 
 // ======================================================================================
@@ -155,6 +166,7 @@ type PlaybackVoiceTarget interface {
 type PlaybackOptions struct {
 	Voice       PlaybackVoiceTarget
 	OpenTrack   TrackOpener
+	OpenTimeout time.Duration
 	MaxQueueLen int
 	Logger      *slog.Logger
 
@@ -176,6 +188,7 @@ type trackEndEvent struct {
 type PlaybackManager struct {
 	voice       PlaybackVoiceTarget
 	openTrack   TrackOpener
+	openTimeout time.Duration
 	maxQueueLen int
 	logger      *slog.Logger
 	nowFn       func() time.Time
@@ -193,12 +206,20 @@ type PlaybackManager struct {
 
 	opWG     sync.WaitGroup
 	workerWG sync.WaitGroup
+	openWG   sync.WaitGroup
 }
 
 // NewPlaybackManager constructs an open PlaybackManager.
 func NewPlaybackManager(opts PlaybackOptions) (*PlaybackManager, error) {
 	if opts.Voice == nil {
 		return nil, ErrNilVoiceTarget
+	}
+	if opts.OpenTimeout < 0 {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidOpenTimeout, opts.OpenTimeout)
+	}
+	openTimeout := opts.OpenTimeout
+	if openTimeout == 0 {
+		openTimeout = DefaultTrackOpenTimeout
 	}
 	maxLen := opts.MaxQueueLen
 	if maxLen <= 0 {
@@ -221,6 +242,7 @@ func NewPlaybackManager(opts PlaybackOptions) (*PlaybackManager, error) {
 	return &PlaybackManager{
 		voice:           opts.Voice,
 		openTrack:       openTrack,
+		openTimeout:     openTimeout,
 		maxQueueLen:     maxLen,
 		logger:          logger,
 		nowFn:           nowFn,
@@ -371,7 +393,7 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		return EnqueueResult{}, ErrPlaybackClosed
 	}
 
-	src, err := m.openTrack(m.lifecycleCtx, spec)
+	src, err := m.openTrackBounded(ctx, gp, spec)
 	if err != nil {
 		return EnqueueResult{}, err
 	}
@@ -431,6 +453,10 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 
 	var lastOpenErr error
 	for {
+		if ctx.Err() != nil {
+			lastOpenErr = ctx.Err()
+			break
+		}
 		cand, hasNext := gp.popNextLocked()
 		if !hasNext {
 			break
@@ -438,7 +464,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		if m.lifecycleCtx.Err() != nil {
 			return nil, nil, ErrPlaybackClosed
 		}
-		src, openErr := m.openTrack(m.lifecycleCtx, cand.Spec)
+		src, openErr := m.openTrackBounded(ctx, gp, cand.Spec)
 		if openErr != nil {
 			lastOpenErr = openErr
 			m.logger.Warn("failed to open next queued track during skip",
@@ -446,6 +472,13 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", openErr),
 			)
+			if errors.Is(openErr, ErrPlaybackClosed) {
+				return nil, nil, ErrPlaybackClosed
+			}
+			if errors.Is(openErr, ErrTrackOpenInProgress) {
+				gp.prependLocked(cand)
+				break
+			}
 			continue
 		}
 		if m.lifecycleCtx.Err() != nil {
@@ -775,6 +808,7 @@ func (m *PlaybackManager) Shutdown(ctx context.Context) error {
 	go func() {
 		m.opWG.Wait()
 		m.workerWG.Wait()
+		m.openWG.Wait()
 		close(drained)
 	}()
 
@@ -804,6 +838,7 @@ type GuildPlayback struct {
 	wakeCh  chan struct{}
 
 	latestEnd atomic.Pointer[trackEndEvent]
+	opening   atomic.Bool
 
 	mu            sync.Mutex
 	state         PlaybackState
@@ -840,6 +875,12 @@ func (gp *GuildPlayback) popNextLocked() (QueueTrack, bool) {
 	gp.queue[len(gp.queue)-1] = QueueTrack{}
 	gp.queue = gp.queue[:len(gp.queue)-1]
 	return next, true
+}
+
+func (gp *GuildPlayback) prependLocked(track QueueTrack) {
+	gp.mu.Lock()
+	gp.queue = append([]QueueTrack{track}, gp.queue...)
+	gp.mu.Unlock()
 }
 
 func (gp *GuildPlayback) advanceLoop() {
@@ -888,13 +929,20 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		if gp.mgr.lifecycleCtx.Err() != nil {
 			return
 		}
-		src, err := gp.mgr.openTrack(gp.mgr.lifecycleCtx, cand.Spec)
+		src, err := gp.mgr.openTrackBounded(gp.mgr.lifecycleCtx, gp, cand.Spec)
 		if err != nil {
 			gp.mgr.logger.Warn("failed to open next queued track during advancement",
 				slog.Uint64("guild_id", uint64(gp.guildID)),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", err),
 			)
+			if errors.Is(err, ErrTrackOpenInProgress) {
+				gp.prependLocked(cand)
+				gp.mu.Lock()
+				gp.state = PlaybackIdle
+				gp.mu.Unlock()
+				return
+			}
 			continue
 		}
 		if gp.mgr.lifecycleCtx.Err() != nil {
@@ -919,6 +967,112 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		gp.state = PlaybackPlaying
 		gp.mu.Unlock()
 		return
+	}
+}
+
+type openTrackResult struct {
+	src audio.TrackSource
+	err error
+}
+
+func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildPlayback, spec TrackSpec) (audio.TrackSource, error) {
+	if m.lifecycleCtx.Err() != nil {
+		return nil, ErrPlaybackClosed
+	}
+	if callerCtx != nil && callerCtx.Err() != nil {
+		return nil, callerCtx.Err()
+	}
+	if !gp.opening.CompareAndSwap(false, true) {
+		return nil, ErrTrackOpenInProgress
+	}
+
+	openCtx, openCancel := context.WithTimeout(m.lifecycleCtx, m.openTimeout)
+	var callerStopDone chan struct{}
+	if callerCtx != nil && callerCtx != m.lifecycleCtx && callerCtx.Done() != nil {
+		callerStopDone = make(chan struct{})
+		go func() {
+			select {
+			case <-callerCtx.Done():
+				openCancel()
+			case <-callerStopDone:
+			}
+		}()
+	}
+	cleanupCtx := func() {
+		if callerStopDone != nil {
+			close(callerStopDone)
+		}
+		openCancel()
+	}
+
+	var claimed atomic.Bool
+	resCh := make(chan openTrackResult, 1)
+	goroutineDone := make(chan struct{})
+
+	m.openWG.Add(1)
+	go func() {
+		defer close(goroutineDone)
+		defer m.openWG.Done()
+		defer gp.opening.Store(false)
+		src, err := m.openTrack(openCtx, spec)
+		if claimed.CompareAndSwap(false, true) {
+			resCh <- openTrackResult{src: src, err: err}
+			return
+		}
+		if err == nil && src != nil {
+			_ = src.Close()
+		}
+	}()
+
+	waitCooperativeExit := func() {
+		t := time.NewTimer(10 * time.Millisecond)
+		defer t.Stop()
+		select {
+		case <-goroutineDone:
+		case <-t.C:
+		}
+	}
+
+	normalizeResult := func(res openTrackResult) (audio.TrackSource, error) {
+		if m.lifecycleCtx.Err() != nil {
+			if res.err == nil && res.src != nil {
+				_ = res.src.Close()
+			}
+			return nil, ErrPlaybackClosed
+		}
+		if callerCtx != nil && callerCtx.Err() != nil {
+			if res.err == nil && res.src != nil {
+				_ = res.src.Close()
+			}
+			return nil, callerCtx.Err()
+		}
+		if res.err != nil && errors.Is(res.err, context.DeadlineExceeded) && errors.Is(openCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %w", ErrTrackOpenTimeout, res.err)
+		}
+		return res.src, res.err
+	}
+
+	select {
+	case res := <-resCh:
+		cleanupCtx()
+		waitCooperativeExit()
+		return normalizeResult(res)
+	case <-openCtx.Done():
+		if !claimed.CompareAndSwap(false, true) {
+			res := <-resCh
+			cleanupCtx()
+			waitCooperativeExit()
+			return normalizeResult(res)
+		}
+		cleanupCtx()
+		waitCooperativeExit()
+		if m.lifecycleCtx.Err() != nil {
+			return nil, ErrPlaybackClosed
+		}
+		if callerCtx != nil && callerCtx.Err() != nil {
+			return nil, callerCtx.Err()
+		}
+		return nil, fmt.Errorf("%w: %w", ErrTrackOpenTimeout, openCtx.Err())
 	}
 }
 

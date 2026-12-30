@@ -27,6 +27,7 @@ voice:
   dave_ready_timeout: 15s
   dave_recovery_timeout: 10s
   empty_channel_grace_period: 30s
+  track_open_timeout: 10s
 
 logging:
   level: info

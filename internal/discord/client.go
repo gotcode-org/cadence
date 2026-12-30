@@ -82,6 +82,7 @@ type ClientOptions struct {
 	MediaRootDir                       string
 	FFmpegPath                         string
 	EmptyChannelGracePeriod            time.Duration
+	TrackOpenTimeout                   time.Duration
 	GuildLock                          func(guildID snowflake.ID) func()
 	DisableMetricsCallbacks            bool
 	OnExternalDisconnect               func(guildID snowflake.ID)
@@ -360,9 +361,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 
 	if mediaRoot != "" {
 		pb, err := NewPlaybackManager(PlaybackOptions{
-			Voice:     &clientVoiceTarget{client: c},
-			OpenTrack: LocalFileTrackOpener(opts.FFmpegPath),
-			Logger:    logger,
+			Voice:       &clientVoiceTarget{client: c},
+			OpenTrack:   LocalFileTrackOpener(opts.FFmpegPath),
+			OpenTimeout: opts.TrackOpenTimeout,
+			Logger:      logger,
 		})
 		if err != nil {
 			_ = sessions.Shutdown(context.Background())

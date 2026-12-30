@@ -69,6 +69,7 @@ type RegistryOptions struct {
 	Voice                   voice.ManagerOptions
 	DAVE                    dave.FactoryOptions
 	EmptyChannelGracePeriod time.Duration
+	TrackOpenTimeout        time.Duration
 	MediaRootDir            string
 	FFmpegPath              string
 	FFprobePath             string
@@ -381,6 +382,7 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 			MediaRootDir:            mediaRoot,
 			FFmpegPath:              opts.FFmpegPath,
 			EmptyChannelGracePeriod: opts.EmptyChannelGracePeriod,
+			TrackOpenTimeout:        opts.TrackOpenTimeout,
 			GuildLock:               guildLock,
 			DisableMetricsCallbacks: true,
 			OnExternalDisconnect: func(guildID snowflake.ID) {

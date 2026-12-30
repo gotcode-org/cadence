@@ -192,6 +192,7 @@ func runWithFactories(
 		FFmpegPath:              cfg.Media.FFmpegPath,
 		FFprobePath:             cfg.Media.FFprobePath,
 		EmptyChannelGracePeriod: cfg.Voice.EmptyChannelGracePeriod,
+		TrackOpenTimeout:        cfg.Voice.TrackOpenTimeout,
 		ClientFactory:           newClient,
 		DAVEFactory:             newDAVE,
 	})

@@ -121,6 +121,7 @@ media:
 		"CADENCE_VOICE_CLOSE_TIMEOUT":              "6s",
 		"CADENCE_VOICE_DAVE_READY_TIMEOUT":         "18s",
 		"CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD": "45s",
+		"CADENCE_VOICE_TRACK_OPEN_TIMEOUT":         "12s",
 		"CADENCE_MEDIA_FFMPEG_PATH":                "/opt/bin/ffmpeg",
 		"CADENCE_MEDIA_FFPROBE_PATH":               "/opt/bin/ffprobe",
 	}
@@ -167,6 +168,9 @@ media:
 	}
 	if cfg.Voice.EmptyChannelGracePeriod != 45*time.Second {
 		t.Fatalf("Voice.EmptyChannelGracePeriod = %s, want env override 45s", cfg.Voice.EmptyChannelGracePeriod)
+	}
+	if cfg.Voice.TrackOpenTimeout != 12*time.Second {
+		t.Fatalf("Voice.TrackOpenTimeout = %s, want env override 12s", cfg.Voice.TrackOpenTimeout)
 	}
 	if cfg.Media.RootDir != mediaDir {
 		t.Fatalf("Media.RootDir = %q, want %q", cfg.Media.RootDir, mediaDir)
@@ -283,6 +287,18 @@ func TestLoadValidationErrors(t *testing.T) {
 		{
 			name: "InvalidEmptyChannelGracePeriodEnv",
 			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD": "not-a-duration"},
+		},
+		{
+			name: "NonPositiveVoiceTrackOpenTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_TRACK_OPEN_TIMEOUT": "0s"},
+		},
+		{
+			name: "NegativeVoiceTrackOpenTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_TRACK_OPEN_TIMEOUT": "-1s"},
+		},
+		{
+			name: "InvalidTrackOpenTimeoutEnv",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_TRACK_OPEN_TIMEOUT": "not-a-duration"},
 		},
 		{
 			name: "InvalidDurationEnv",
@@ -497,6 +513,9 @@ func TestEmptyChannelGracePeriodDefaultAndZero(t *testing.T) {
 	def := Default()
 	if def.Voice.EmptyChannelGracePeriod != 30*time.Second {
 		t.Fatalf("Default().Voice.EmptyChannelGracePeriod = %s, want 30s", def.Voice.EmptyChannelGracePeriod)
+	}
+	if def.Voice.TrackOpenTimeout != 10*time.Second {
+		t.Fatalf("Default().Voice.TrackOpenTimeout = %s, want 10s", def.Voice.TrackOpenTimeout)
 	}
 
 	cfg, err := Load(nil, func(k string) string {

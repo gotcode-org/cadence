@@ -55,6 +55,7 @@ const (
 	defaultVoiceDAVEReadyTimeout        = 15 * time.Second
 	defaultVoiceDAVERecoveryTimeout     = 10 * time.Second
 	defaultVoiceEmptyChannelGracePeriod = 30 * time.Second
+	defaultVoiceTrackOpenTimeout        = 10 * time.Second
 	defaultLogLevel                     = "info"
 	defaultLogFormat                    = "json"
 	defaultObsListenAddr                = "127.0.0.1:9090"
@@ -176,6 +177,7 @@ type VoiceConfig struct {
 	DAVEReadyTimeout        time.Duration `yaml:"dave_ready_timeout"`
 	DAVERecoveryTimeout     time.Duration `yaml:"dave_recovery_timeout"`
 	EmptyChannelGracePeriod time.Duration `yaml:"empty_channel_grace_period"`
+	TrackOpenTimeout        time.Duration `yaml:"track_open_timeout"`
 }
 
 // LoggingConfig holds structured logging configuration.
@@ -254,6 +256,7 @@ func Default() Config {
 			DAVEReadyTimeout:        defaultVoiceDAVEReadyTimeout,
 			DAVERecoveryTimeout:     defaultVoiceDAVERecoveryTimeout,
 			EmptyChannelGracePeriod: defaultVoiceEmptyChannelGracePeriod,
+			TrackOpenTimeout:        defaultVoiceTrackOpenTimeout,
 		},
 		Logging: LoggingConfig{
 			Level:  defaultLogLevel,
@@ -294,6 +297,7 @@ func (c Config) LogValue() slog.Value {
 			slog.Duration("dave_ready_timeout", c.Voice.DAVEReadyTimeout),
 			slog.Duration("dave_recovery_timeout", c.Voice.DAVERecoveryTimeout),
 			slog.Duration("empty_channel_grace_period", c.Voice.EmptyChannelGracePeriod),
+			slog.Duration("track_open_timeout", c.Voice.TrackOpenTimeout),
 		),
 		slog.Group("logging",
 			slog.String("level", strings.ToLower(strings.TrimSpace(c.Logging.Level))),
@@ -571,6 +575,13 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.Voice.EmptyChannelGracePeriod = d
 	}
+	if v := getenv("CADENCE_VOICE_TRACK_OPEN_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_TRACK_OPEN_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.TrackOpenTimeout = d
+	}
 	if v := getenv("CADENCE_MEDIA_ROOT_DIR"); v != "" {
 		cfg.Media.RootDir = strings.TrimSpace(v)
 	}
@@ -641,6 +652,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Voice.EmptyChannelGracePeriod < 0 {
 		return fmt.Errorf("%w: voice.empty_channel_grace_period must be non-negative, got %s", ErrInvalidConfig, c.Voice.EmptyChannelGracePeriod)
+	}
+	if c.Voice.TrackOpenTimeout <= 0 {
+		return fmt.Errorf("%w: voice.track_open_timeout must be positive, got %s", ErrInvalidConfig, c.Voice.TrackOpenTimeout)
 	}
 
 	if _, err := c.Logging.SlogLevel(); err != nil {

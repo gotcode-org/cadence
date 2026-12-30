@@ -1,0 +1,35 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+  - repo: local
+    hooks:
+      - id: fmt-check
+        name: gofmt check
+        entry: make fmt-check
+        language: system
+        pass_filenames: false
+      - id: header-check
+        name: license header check
+        entry: make header-check
+        language: system
+        pass_filenames: false
+      - id: go-vet
+        name: go vet
+        entry: make vet
+        language: system
+        pass_filenames: false
+      - id: go-mod-verify
+        name: go mod verify
+        entry: make mod-verify
+        language: system
+        pass_filenames: false
+      - id: git-diff-check
+        name: git diff whitespace check
+        entry: git diff --check
+        language: system
+        pass_filenames: false

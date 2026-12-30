@@ -22,3 +22,8 @@ config.local.yml
 *.sqlite3
 *.sqlite-wal
 *.sqlite-shm
+
+# Local Python pre-commit and Go security tooling
+.venv/
+.pre-commit-cache/
+.tools/

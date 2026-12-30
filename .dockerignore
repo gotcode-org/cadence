@@ -24,3 +24,8 @@ media/
 *.exe
 *.out
 *.test
+
+# Local Python pre-commit and Go security tooling
+.venv/
+.pre-commit-cache/
+.tools/

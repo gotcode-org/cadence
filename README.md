@@ -123,6 +123,18 @@ CGO_ENABLED=0 go build ./cmd/cadence
 make check
 ```
 
+### Pre-Commit & Security Automation
+
+Cadence provides a manual-first Python `pre-commit` environment (`.venv/`, `.pre-commit-cache/`) and isolated Go security tooling (`.tools/go-bin/`). No Git hooks are installed automatically, and all checks are non-mutating:
+
+```sh
+make help             # List all available targets
+make precommit-setup  # Create .venv/ and install pinned Python dependencies (requires network on first run)
+make precommit        # Run manual non-mutating pre-commit checks across all files
+make security         # Run precommit + golangci-lint + gosec + test/race/cross + govulncheck (network for vuln DB)
+make security-clean   # Remove generated .venv/, .pre-commit-cache/, and .tools/ directories
+```
+
 ## Commands
 
 Prefix commands require **Message Content Intent**; equivalent slash commands are registered globally on startup.

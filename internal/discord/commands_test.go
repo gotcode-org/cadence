@@ -324,3 +324,78 @@ func TestPlaybackCommandsLifecycleCleanupConcurrencyAndShutdown(t *testing.T) {
 		t.Fatal("Shutdown returned before draining active command goroutine")
 	}
 }
+
+func TestHelpCatalogAndPrefixCommandParsing(t *testing.T) {
+	cmds := BuildSlashCommands()
+	if len(cmds) != 10 {
+		t.Fatalf("BuildSlashCommands() len = %d, want 10", len(cmds))
+	}
+	gotNames := make(map[string]bool, len(cmds))
+	for _, cmd := range cmds {
+		gotNames[cmd.CommandName()] = true
+	}
+	for _, want := range []string{"play", "nowplaying", "queue", "skip", "pause", "resume", "clear", "stop", "leave", "help"} {
+		if !gotNames[want] {
+			t.Fatalf("BuildSlashCommands() missing /%s", want)
+		}
+	}
+
+	overview, ok := FormatHelp("")
+	if !ok {
+		t.Fatal("FormatHelp(\"\") returned ok=false")
+	}
+	for _, section := range []string{"Playback", "Voice", "General", "!play", "/play", "!np", "/nowplaying"} {
+		if !strings.Contains(overview, section) {
+			t.Fatalf("overview help missing %q", section)
+		}
+	}
+
+	playHelp, ok := FormatHelp("PLAY")
+	if !ok || !strings.Contains(playHelp, "!play <local-file>") || !strings.Contains(playHelp, "/play file:<local-file>") {
+		t.Fatalf("FormatHelp(\"PLAY\") = (%q, %v)", playHelp, ok)
+	}
+	npHelp, ok := FormatHelp("np")
+	if !ok || !strings.Contains(npHelp, "nowplaying") {
+		t.Fatalf("FormatHelp(\"np\") = (%q, %v)", npHelp, ok)
+	}
+	unknownHelp, ok := FormatHelp("nonexistent")
+	if ok || !strings.Contains(unknownHelp, "Unknown help topic") || !strings.Contains(unknownHelp, "play") {
+		t.Fatalf("FormatHelp(\"nonexistent\") = (%q, %v)", unknownHelp, ok)
+	}
+
+	for _, tc := range []struct {
+		in      string
+		wantCmd string
+		wantArg string
+		wantOK  bool
+	}{
+		{"!play song.mp3", "play", "song.mp3", true},
+		{"!play", "play", "", true},
+		{"!player", "", "", false},
+		{"!np", "nowplaying", "", true},
+		{"!nowplaying", "nowplaying", "", true},
+		{"!queue", "queue", "", true},
+		{"!skip", "skip", "", true},
+		{"!pause", "pause", "", true},
+		{"!resume", "resume", "", true},
+		{"!clear", "clear", "", true},
+		{"!stop", "stop", "", true},
+		{"!leave", "leave", "", true},
+		{"!join", "join", "", true},
+		{"!help", "help", "", true},
+		{"!help skip", "help", "skip", true},
+		{"!helpful", "", "", false},
+		{"!version", "version", "", true},
+		{"!version extra", "", "", false},
+	} {
+		cmd, arg, ok := parsePlaybackCommand(tc.in)
+		if cmd != tc.wantCmd || arg != tc.wantArg || ok != tc.wantOK {
+			t.Fatalf("parsePlaybackCommand(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.in, cmd, arg, ok, tc.wantCmd, tc.wantArg, tc.wantOK)
+		}
+	}
+
+	verHelp, ok := FormatHelp("version")
+	if !ok || !strings.Contains(verHelp, "!version") {
+		t.Fatalf("FormatHelp(\"version\") = (%q, %v)", verHelp, ok)
+	}
+}

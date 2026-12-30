@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -475,4 +476,310 @@ func TestClientIdentityOptionsAndExternalDisconnectHook(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for OnExternalDisconnect")
 	}
+}
+
+func TestClientPlaybackOwnershipExternalDisconnectAndRegistration(t *testing.T) {
+	t.Run("PlaybackNilWithoutMediaRootAndPresentWithMediaRoot", func(t *testing.T) {
+		cNoMedia, err := NewClient(ClientOptions{
+			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway: newStubGateway(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient(no media) error: %v", err)
+		}
+		defer func() { _ = cNoMedia.Shutdown(context.Background()) }()
+		if cNoMedia.playback != nil {
+			t.Fatal("expected cNoMedia.playback == nil when MediaRootDir is empty")
+		}
+
+		cMedia, err := NewClient(ClientOptions{
+			Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:      newStubGateway(),
+			MediaRootDir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient(media) error: %v", err)
+		}
+		defer func() { _ = cMedia.Shutdown(context.Background()) }()
+		if cMedia.playback == nil {
+			t.Fatal("expected cMedia.playback != nil when MediaRootDir is set")
+		}
+	})
+
+	t.Run("SlashRegistrationOnceOnFirstReadyOnly", func(t *testing.T) {
+		var regCalls atomic.Int32
+		regDone := make(chan struct{}, 2)
+		c, err := NewClient(ClientOptions{
+			Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:      newStubGateway(),
+			MediaRootDir: t.TempDir(),
+			InteractionHandler: func(*Client, *events.ApplicationCommandInteractionCreate) {
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		defer func() { _ = c.Shutdown(context.Background()) }()
+
+		c.registerCommandsFn = func(context.Context) error {
+			regCalls.Add(1)
+			regDone <- struct{}{}
+			return errors.New("simulated transient reg error")
+		}
+
+		// First Ready triggers registration once; failure does not break readiness.
+		c.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 12345}})
+		select {
+		case <-regDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first-ready slash command registration")
+		}
+		// Subsequent reconnect Ready must NOT re-register.
+		c.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 12345}})
+		time.Sleep(20 * time.Millisecond)
+		if got := regCalls.Load(); got != 1 {
+			t.Fatalf("registerCommandsFn called %d times, want 1", got)
+		}
+	})
+
+	t.Run("PlaybackTimeoutDuringShutdownStillShutsDownSessions", func(t *testing.T) {
+		c, err := NewClient(ClientOptions{
+			Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:      newStubGateway(),
+			MediaRootDir: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+
+		openStarted := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		c.playback.openTrack = func(context.Context, TrackSpec) (audio.TrackSource, error) {
+			close(openStarted)
+			<-releaseOpen
+			return &fakePlaybackTrack{name: "late.mp3"}, nil
+		}
+
+		playErr := make(chan error, 1)
+		go func() {
+			_, err := c.playback.Play(context.Background(), 808, TrackSpec{Source: "late.mp3"})
+			playErr <- err
+		}()
+		<-openStarted
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		err = c.Shutdown(shutCtx)
+		if !errors.Is(err, ErrPlaybackTimeout) {
+			t.Fatalf("Client.Shutdown() = %v, want ErrPlaybackTimeout", err)
+		}
+		close(releaseOpen)
+		if err := <-playErr; !errors.Is(err, ErrPlaybackClosed) {
+			t.Fatalf("Play after Shutdown = %v, want ErrPlaybackClosed", err)
+		}
+		if joinErr := c.sessions.Join(context.Background(), 808, 1); !errors.Is(joinErr, voice.ErrManagerClosed) {
+			t.Fatalf("sessions.Join after Client.Shutdown = %v, want ErrManagerClosed", joinErr)
+		}
+	})
+
+	t.Run("ExternalDisconnectClearsPlaybackBeforeRelease", func(t *testing.T) {
+		discCh := make(chan snowflake.ID, 1)
+		c, err := NewClient(ClientOptions{
+			Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:      newStubGateway(),
+			MediaRootDir: t.TempDir(),
+			VoiceConnFactory: func(snowflake.ID) (voice.VoiceConn, error) {
+				return &integrationVoiceConn{tr: integrationTransport{}}, nil
+			},
+			OnExternalDisconnect: func(guildID snowflake.ID) {
+				discCh <- guildID
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		defer func() { _ = c.Shutdown(context.Background()) }()
+
+		c.playback.openTrack = func(context.Context, TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: "song.mp3"}, nil
+		}
+		if err := c.sessions.Join(context.Background(), 909, 10); err != nil {
+			t.Fatalf("Join() error: %v", err)
+		}
+		if _, err := c.playback.Play(context.Background(), 909, TrackSpec{Source: "song.mp3"}); err != nil {
+			t.Fatalf("Play() error: %v", err)
+		}
+
+		c.mu.Lock()
+		c.readyUserID = 999
+		c.mu.Unlock()
+		c.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
+			GenericGuildVoiceState: &events.GenericGuildVoiceState{
+				VoiceState: disgodiscord.VoiceState{GuildID: 909, UserID: 999},
+			},
+		})
+
+		select {
+		case gid := <-discCh:
+			if gid != 909 {
+				t.Fatalf("OnExternalDisconnect = %d, want 909", gid)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for OnExternalDisconnect")
+		}
+		if snap := c.playback.Snapshot(909); snap.State != PlaybackIdle || snap.Current != nil {
+			t.Fatalf("playback state after external disconnect = %+v, want PlaybackIdle/nil", snap)
+		}
+	})
+}
+
+type blockingNextTrack struct {
+	started    chan struct{}
+	release    chan struct{}
+	once       sync.Once
+	closeCount atomic.Int32
+}
+
+func (b *blockingNextTrack) NextFrame(context.Context) ([]byte, error) {
+	return nil, io.EOF
+}
+
+func (b *blockingNextTrack) Close() error {
+	b.closeCount.Add(1)
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return nil
+}
+
+func TestClientOrphanSenderCleanupOnWedgedRemove(t *testing.T) {
+	t.Run("ConcurrentRemoveAlreadyTimedOutStillQuarantinesUntilSenderDone", func(t *testing.T) {
+		c, err := NewClient(ClientOptions{
+			Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:      newStubGateway(),
+			MediaRootDir: t.TempDir(),
+			VoiceConnFactory: func(snowflake.ID) (voice.VoiceConn, error) {
+				return &integrationVoiceConn{tr: integrationTransport{}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		defer func() { _ = c.Shutdown(context.Background()) }()
+
+		src := &blockingNextTrack{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		c.playback.openTrack = func(context.Context, TrackSpec) (audio.TrackSource, error) {
+			return src, nil
+		}
+
+		const g = snowflake.ID(951)
+		if err := c.sessions.Join(context.Background(), g, 10); err != nil {
+			t.Fatalf("Join() error: %v", err)
+		}
+		sess, ok := c.sessions.Get(g)
+		if !ok {
+			t.Fatal("expected GuildSession")
+		}
+		if _, err := c.playback.Play(context.Background(), g, TrackSpec{Source: "wedged.mp3"}); err != nil {
+			t.Fatalf("Play() error: %v", err)
+		}
+
+		// Simulate an earlier Remove timing out while AudioSender is blocked closing its TrackSource.
+		remCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		remErr := c.sessions.Remove(remCtx, g)
+		cancel()
+		<-src.started
+		if !errors.Is(remErr, voice.ErrSenderShutdownTimeout) && !errors.Is(remErr, context.DeadlineExceeded) {
+			t.Fatalf("initial Remove() = %v, want timeout", remErr)
+		}
+
+		// Subsequent Remove returns nil because g is gone from m.sessions, but SenderDone is still open.
+		if removeAndConfirmSenderDone(c.sessions, g, sess, 50*time.Millisecond) {
+			t.Fatal("removeAndConfirmSenderDone() = true while SenderDone is still open")
+		}
+
+		clearedCh := make(chan struct{}, 1)
+		if !c.scheduleGuildCleanup(g, sess, func() { clearedCh <- struct{}{} }) {
+			t.Fatal("scheduleGuildCleanup() = false, want true")
+		}
+		// Duplicate schedule for the same guild must be rejected.
+		if c.scheduleGuildCleanup(g, sess, func() {}) {
+			t.Fatal("duplicate scheduleGuildCleanup() = true, want false")
+		}
+
+		select {
+		case <-clearedCh:
+			t.Fatal("onCleared ran before SenderDone closed")
+		default:
+		}
+
+		// Unblock NextFrame -> SenderDone closes -> ForceResetGuild runs -> onCleared runs.
+		close(src.release)
+		select {
+		case <-clearedCh:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for onCleared after SenderDone closed")
+		}
+		if snap := c.playback.Snapshot(g); snap.State != PlaybackIdle || snap.Current != nil {
+			t.Fatalf("playback state after cleanup = %+v, want PlaybackIdle/nil", snap)
+		}
+		if src.closeCount.Load() != 1 {
+			t.Fatalf("src closeCount = %d, want 1", src.closeCount.Load())
+		}
+	})
+
+	t.Run("ShutdownDuringOrphanSenderSkipsReleaseAndDrains", func(t *testing.T) {
+		c, err := NewClient(ClientOptions{
+			Token:        config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:      newStubGateway(),
+			MediaRootDir: t.TempDir(),
+			VoiceConnFactory: func(snowflake.ID) (voice.VoiceConn, error) {
+				return &integrationVoiceConn{tr: integrationTransport{}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+
+		src := &blockingNextTrack{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		c.playback.openTrack = func(context.Context, TrackSpec) (audio.TrackSource, error) {
+			return src, nil
+		}
+
+		const g = snowflake.ID(952)
+		_ = c.sessions.Join(context.Background(), g, 10)
+		sess, _ := c.sessions.Get(g)
+		_, _ = c.playback.Play(context.Background(), g, TrackSpec{Source: "wedged.mp3"})
+
+		remCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		_ = c.sessions.Remove(remCtx, g)
+		cancel()
+		<-src.started
+
+		var cleared atomic.Bool
+		if !c.scheduleGuildCleanup(g, sess, func() { cleared.Store(true) }) {
+			t.Fatal("scheduleGuildCleanup() = false, want true")
+		}
+
+		shutDone := make(chan error, 1)
+		go func() {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), time.Second)
+			defer shutCancel()
+			shutDone <- c.Shutdown(shutCtx)
+		}()
+
+		<-c.closingCh
+		close(src.release)
+		if err := <-shutDone; err != nil {
+			t.Fatalf("Client.Shutdown() error: %v", err)
+		}
+		if cleared.Load() {
+			t.Fatal("onCleared must not be called after Client.Shutdown began")
+		}
+	})
 }

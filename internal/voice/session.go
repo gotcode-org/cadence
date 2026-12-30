@@ -450,6 +450,12 @@ func (s *GuildSession) PlaybackPaused() bool {
 	return s.sender.PlaybackPaused()
 }
 
+// SenderDone returns the channel closed when the session's AudioSender pacing loop exits
+// and closes any owned TrackSource.
+func (s *GuildSession) SenderDone() <-chan struct{} {
+	return s.sender.Done()
+}
+
 // GuildID returns the guild snowflake ID owned by this session.
 func (s *GuildSession) GuildID() snowflake.ID {
 	return s.guildID

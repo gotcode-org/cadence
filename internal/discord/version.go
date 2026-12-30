@@ -1,0 +1,152 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package discord
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"strings"
+)
+
+const discordMessageMaxLen = 2000
+
+// directModulePaths enumerates the direct require module paths in go.mod so
+// debug.ReadBuildInfo().Deps can be filtered to direct dependencies without
+// hardcoding any dependency versions.
+var directModulePaths = map[string]string{
+	"github.com/disgoorg/disgo":           "disgo",
+	"github.com/disgoorg/godave":          "godave",
+	"github.com/disgoorg/snowflake/v2":    "snowflake/v2",
+	"github.com/pion/opus":                "pion/opus",
+	"github.com/prometheus/client_golang": "prometheus/client_golang",
+	"github.com/thomas-vilte/dave-go":     "dave-go",
+	"go.yaml.in/yaml/v3":                  "yaml/v3",
+}
+
+type depInfo struct {
+	Label   string
+	Path    string
+	Version string
+}
+
+// formatVersionReport formats Cadence build, Go runtime/toolchain, and direct
+// dependency versions from the compiled binary without exceeding Discord's 2000-char limit.
+func formatVersionReport(appVersion string, runtimeVersion string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	if strings.TrimSpace(runtimeVersion) == "" {
+		runtimeVersion = runtime.Version()
+	}
+	if readBuildInfo == nil {
+		readBuildInfo = debug.ReadBuildInfo
+	}
+
+	bi, ok := readBuildInfo()
+
+	resolvedApp := strings.TrimSpace(appVersion)
+	if resolvedApp == "" || resolvedApp == "dev" {
+		if ok && bi != nil {
+			mainVer := strings.TrimSpace(bi.Main.Version)
+			if mainVer != "" && mainVer != "(devel)" {
+				resolvedApp = mainVer
+			}
+		}
+	}
+	if resolvedApp == "" {
+		resolvedApp = "dev"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Cadence %s\n\n", resolvedApp)
+	fmt.Fprintf(&b, "Go Runtime: %s\n", runtimeVersion)
+
+	if !ok || bi == nil {
+		b.WriteString("Go Toolchain: unavailable\n\nDependencies: unavailable")
+		return b.String()
+	}
+
+	toolchain := strings.TrimSpace(bi.GoVersion)
+	if toolchain == "" {
+		toolchain = "unavailable"
+	}
+	fmt.Fprintf(&b, "Go Toolchain: %s\n", toolchain)
+
+	deps := make([]depInfo, 0, len(directModulePaths))
+	for _, mod := range bi.Deps {
+		if mod == nil {
+			continue
+		}
+		label, direct := directModulePaths[mod.Path]
+		if !direct {
+			continue
+		}
+		ver := strings.TrimSpace(mod.Version)
+		if mod.Replace != nil {
+			repPath := strings.TrimSpace(mod.Replace.Path)
+			repVer := strings.TrimSpace(mod.Replace.Version)
+			switch {
+			case repPath != "" && repPath != mod.Path && repVer != "":
+				ver = fmt.Sprintf("%s => %s %s", ver, repPath, repVer)
+			case repPath != "" && repPath != mod.Path:
+				ver = fmt.Sprintf("%s => %s", ver, repPath)
+			case repVer != "":
+				ver = fmt.Sprintf("%s (replaced: %s)", ver, repVer)
+			default:
+				ver = fmt.Sprintf("%s (replaced)", ver)
+			}
+		}
+		if ver == "" {
+			ver = "unknown"
+		}
+		deps = append(deps, depInfo{
+			Label:   label,
+			Path:    mod.Path,
+			Version: ver,
+		})
+	}
+
+	sort.Slice(deps, func(i, j int) bool {
+		if deps[i].Label != deps[j].Label {
+			return deps[i].Label < deps[j].Label
+		}
+		return deps[i].Path < deps[j].Path
+	})
+
+	if len(deps) == 0 {
+		b.WriteString("\nDependencies: unavailable")
+		return b.String()
+	}
+
+	maxLabel := 0
+	for _, d := range deps {
+		if len(d.Label) > maxLabel {
+			maxLabel = len(d.Label)
+		}
+	}
+
+	b.WriteString("\nDependencies:")
+	for _, d := range deps {
+		line := fmt.Sprintf("\n  %-*s  %s", maxLabel, d.Label, d.Version)
+		if b.Len()+len(line)+len("\n  ...") > discordMessageMaxLen {
+			b.WriteString("\n  ...")
+			break
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}

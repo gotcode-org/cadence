@@ -1,0 +1,241 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package discord
+
+import (
+	"fmt"
+	"strings"
+
+	disgodiscord "github.com/disgoorg/disgo/discord"
+)
+
+// CommandDef describes one Cadence command for both prefix and slash help, plus
+// native Discord slash command registration.
+type CommandDef struct {
+	Name        string
+	Aliases     []string
+	Category    string
+	PrefixUsage string
+	SlashUsage  string
+	Summary     string
+	Details     string
+	Slash       bool
+	Options     []disgodiscord.ApplicationCommandOption
+}
+
+var commandCatalog = []CommandDef{
+	{
+		Name:        "play",
+		Category:    "Playback",
+		PrefixUsage: "!play <local-file>",
+		SlashUsage:  "/play file:<local-file>",
+		Summary:     "Play a local audio file immediately or add it to the queue.",
+		Details:     "Validates <local-file> under the configured media root, joins your voice channel if needed, and starts playback or appends to the FIFO queue (max 100 pending tracks).",
+		Slash:       true,
+		Options: []disgodiscord.ApplicationCommandOption{
+			disgodiscord.ApplicationCommandOptionString{
+				Name:        "file",
+				Description: "Relative path to a local audio file under the media root.",
+				Required:    true,
+			},
+		},
+	},
+	{
+		Name:        "nowplaying",
+		Aliases:     []string{"np"},
+		Category:    "Playback",
+		PrefixUsage: "!np (or !nowplaying)",
+		SlashUsage:  "/nowplaying",
+		Summary:     "Show the currently playing track and playback state.",
+		Details:     "Displays the active track, whether playback is playing or paused, and how many tracks are waiting in the queue.",
+		Slash:       true,
+	},
+	{
+		Name:        "queue",
+		Category:    "Playback",
+		PrefixUsage: "!queue",
+		SlashUsage:  "/queue",
+		Summary:     "Show the current track and upcoming queued tracks.",
+		Details:     "Lists the currently active track followed by upcoming pending tracks in FIFO order.",
+		Slash:       true,
+	},
+	{
+		Name:        "skip",
+		Category:    "Playback",
+		PrefixUsage: "!skip",
+		SlashUsage:  "/skip",
+		Summary:     "Skip the current track and advance to the next queued track.",
+		Details:     "Stops the current track and starts the next playable track in the queue (resuming playback if paused), or returns to idle if the queue is empty.",
+		Slash:       true,
+	},
+	{
+		Name:        "pause",
+		Category:    "Playback",
+		PrefixUsage: "!pause",
+		SlashUsage:  "/pause",
+		Summary:     "Pause active playback.",
+		Details:     "Pauses the current track while preserving playback position and the pending queue across voice channel moves.",
+		Slash:       true,
+	},
+	{
+		Name:        "resume",
+		Category:    "Playback",
+		PrefixUsage: "!resume",
+		SlashUsage:  "/resume",
+		Summary:     "Resume paused playback.",
+		Details:     "Resumes the currently paused track from its paused position.",
+		Slash:       true,
+	},
+	{
+		Name:        "clear",
+		Category:    "Playback",
+		PrefixUsage: "!clear",
+		SlashUsage:  "/clear",
+		Summary:     "Clear all upcoming tracks from the pending queue.",
+		Details:     "Removes all pending tracks without stopping the currently playing track.",
+		Slash:       true,
+	},
+	{
+		Name:        "stop",
+		Category:    "Playback",
+		PrefixUsage: "!stop",
+		SlashUsage:  "/stop",
+		Summary:     "Stop playback and clear the pending queue.",
+		Details:     "Stops the active track, clears all pending tracks, and leaves the bot connected in the voice channel.",
+		Slash:       true,
+	},
+	{
+		Name:        "join",
+		Category:    "Voice",
+		PrefixUsage: "!join",
+		SlashUsage:  "",
+		Summary:     "Join your current voice channel.",
+		Details:     "Allocates an available bot identity and connects it to the voice channel you are currently in.",
+		Slash:       false,
+	},
+	{
+		Name:        "leave",
+		Category:    "Voice",
+		PrefixUsage: "!leave",
+		SlashUsage:  "/leave",
+		Summary:     "Stop playback, clear the queue, and disconnect from voice.",
+		Details:     "Stops any active playback, clears the pending queue, disconnects the assigned bot identity from your voice channel, and releases it.",
+		Slash:       true,
+	},
+	{
+		Name:        "help",
+		Category:    "General",
+		PrefixUsage: "!help [topic]",
+		SlashUsage:  "/help [topic:<command>]",
+		Summary:     "Show supported commands or detailed help for a topic.",
+		Details:     "Without a topic, lists all supported commands grouped by category. Provide a command name (e.g. play, np, skip) for detailed usage.",
+		Slash:       true,
+		Options: []disgodiscord.ApplicationCommandOption{
+			disgodiscord.ApplicationCommandOptionString{
+				Name:        "topic",
+				Description: "Command name to inspect (e.g. play, np, queue, skip).",
+				Required:    false,
+			},
+		},
+	},
+	{
+		Name:        "version",
+		Category:    "General",
+		PrefixUsage: "!version",
+		SlashUsage:  "",
+		Summary:     "Show Cadence, Go runtime/toolchain, and dependency versions.",
+		Details:     "Displays the running Cadence build version, Go runtime and toolchain versions, and resolved direct dependency versions from the compiled binary.",
+		Slash:       false,
+	},
+}
+
+// BuildSlashCommands returns the native Discord slash command definitions derived
+// from the centralized command catalog.
+func BuildSlashCommands() []disgodiscord.ApplicationCommandCreate {
+	cmds := make([]disgodiscord.ApplicationCommandCreate, 0, len(commandCatalog))
+	for _, def := range commandCatalog {
+		if !def.Slash {
+			continue
+		}
+		cmds = append(cmds, disgodiscord.SlashCommandCreate{
+			Name:        def.Name,
+			Description: def.Summary,
+			Options:     def.Options,
+		})
+	}
+	return cmds
+}
+
+// FormatHelp renders the grouped command overview or detailed help for topic.
+// The boolean return is false when topic is non-empty and does not match any command.
+func FormatHelp(topic string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(topic, "!"), "/")))
+	if trimmed == "" {
+		categories := []string{"Playback", "Voice", "General"}
+		var b strings.Builder
+		b.WriteString("**Cadence Commands**\n")
+		for _, cat := range categories {
+			b.WriteString("\n**")
+			b.WriteString(cat)
+			b.WriteString("**\n")
+			for _, def := range commandCatalog {
+				if def.Category != cat {
+					continue
+				}
+				if def.SlashUsage != "" {
+					fmt.Fprintf(&b, "- `%s` | `%s` — %s\n", def.PrefixUsage, def.SlashUsage, def.Summary)
+				} else {
+					fmt.Fprintf(&b, "- `%s` — %s\n", def.PrefixUsage, def.Summary)
+				}
+			}
+		}
+		b.WriteString("\nUse `!help <topic>` or `/help topic:<command>` for details.")
+		return b.String(), true
+	}
+
+	for _, def := range commandCatalog {
+		if def.Name == trimmed {
+			return formatCommandHelp(def), true
+		}
+		for _, alias := range def.Aliases {
+			if alias == trimmed {
+				return formatCommandHelp(def), true
+			}
+		}
+	}
+
+	valid := make([]string, 0, len(commandCatalog))
+	for _, def := range commandCatalog {
+		valid = append(valid, def.Name)
+	}
+	return fmt.Sprintf("Unknown help topic %q. Valid topics: %s", strings.TrimSpace(topic), strings.Join(valid, ", ")), false
+}
+
+func formatCommandHelp(def CommandDef) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**%s** (%s)\n", def.Name, def.Category)
+	fmt.Fprintf(&b, "%s\n", def.Details)
+	fmt.Fprintf(&b, "Prefix: `%s`", def.PrefixUsage)
+	if def.SlashUsage != "" {
+		fmt.Fprintf(&b, "\nSlash: `%s`", def.SlashUsage)
+	}
+	if len(def.Aliases) > 0 {
+		fmt.Fprintf(&b, "\nAliases: `%s`", strings.Join(def.Aliases, "`, `"))
+	}
+	return b.String()
+}

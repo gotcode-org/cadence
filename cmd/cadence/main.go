@@ -170,6 +170,7 @@ func runWithFactories(
 
 	registry, err := discord.NewBotRegistry(discord.RegistryOptions{
 		Identities: specs,
+		Version:    version,
 		Logger:     logger,
 		Metrics:    metrics,
 		DAVE: dave.FactoryOptions{

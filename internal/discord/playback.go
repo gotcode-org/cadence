@@ -663,6 +663,36 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 	return nil
 }
 
+// ForceResetGuild clears in-memory queue and current track state for guildID after
+// confirming the underlying voice session/sender is no longer retaining a TrackSource.
+func (m *PlaybackManager) ForceResetGuild(ctx context.Context, guildID snowflake.ID) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return err
+	}
+	defer doneOp()
+
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return nil
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	gp.queue = nil
+	gp.current = nil
+	gp.state = PlaybackIdle
+	gp.mu.Unlock()
+	return nil
+}
+
 // Snapshot returns a concurrency-safe deep copy of guildID's playback state.
 func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
 	gp, ok := m.lookupGuild(guildID)
@@ -878,5 +908,8 @@ func copyTrack(t *QueueTrack) *QueueTrack {
 }
 
 func isNoSessionErr(err error) bool {
-	return errors.Is(err, voice.ErrSessionNotFound) || errors.Is(err, voice.ErrSessionClosed) || errors.Is(err, voice.ErrManagerClosed)
+	return errors.Is(err, voice.ErrSessionNotFound) ||
+		errors.Is(err, voice.ErrSessionClosed) ||
+		errors.Is(err, voice.ErrManagerClosed) ||
+		errors.Is(err, voice.ErrSenderClosed)
 }

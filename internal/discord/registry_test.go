@@ -19,7 +19,9 @@ package discord
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +31,7 @@ import (
 	"time"
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
 
@@ -230,6 +233,7 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	defer func() { _ = reg.Shutdown(context.Background()) }()
 
 	router := reg.router
+	router.playbackFn = func(*BotIdentity) *PlaybackManager { return nil }
 	var mu sync.Mutex
 	userCh := map[snowflake.ID]snowflake.ID{
 		11: 1001, // User 11 in Voice Channel A
@@ -456,6 +460,7 @@ func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
 	defer func() { _ = reg.Shutdown(context.Background()) }()
 
 	router := reg.router
+	router.playbackFn = func(*BotIdentity) *PlaybackManager { return nil }
 	chA := snowflake.ID(2001)
 	router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
 		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &chA}, true
@@ -554,6 +559,7 @@ func TestCommandRouterReplyAttributionToAssignedIdentity(t *testing.T) {
 	}
 	replies := make(chan attributedReply, 8)
 	router := reg.router
+	router.playbackFn = func(*BotIdentity) *PlaybackManager { return nil }
 	router.voiceStateFn = func(_ *Client, _, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
 		ch := snowflake.ID(101)
 		return disgodiscord.VoiceState{ChannelID: &ch}, true
@@ -608,5 +614,260 @@ func TestCommandRouterReplyAttributionToAssignedIdentity(t *testing.T) {
 		if !strings.Contains(got.content, tc.want) {
 			t.Fatalf("%s reply content = %q, want substring %q", tc.cmd, got.content, tc.want)
 		}
+	}
+}
+
+func makeTestSlashInteraction(t *testing.T, guildID, channelID, userID snowflake.ID, name string, optName, optVal string) *events.ApplicationCommandInteractionCreate {
+	t.Helper()
+	optionsJSON := "[]"
+	if optName != "" {
+		b, err := json.Marshal([]map[string]any{
+			{"name": optName, "type": 3, "value": optVal},
+		})
+		if err != nil {
+			t.Fatalf("marshal options: %v", err)
+		}
+		optionsJSON = string(b)
+	}
+	payload := fmt.Sprintf(`{
+		"id": "1234567890",
+		"application_id": "999999",
+		"type": 2,
+		"token": "tok",
+		"version": 1,
+		"guild_id": "%d",
+		"channel": {"id": "%d", "type": 0},
+		"member": {"user": {"id": "%d", "username": "tester", "discriminator": "0001"}},
+		"data": {"id": "111", "name": "%s", "type": 1, "options": %s}
+	}`, guildID, channelID, userID, name, optionsJSON)
+
+	var inter disgodiscord.ApplicationCommandInteraction
+	if err := json.Unmarshal([]byte(payload), &inter); err != nil {
+		t.Fatalf("unmarshal ApplicationCommandInteraction: %v", err)
+	}
+	return &events.ApplicationCommandInteractionCreate{
+		ApplicationCommandInteraction: inter,
+	}
+}
+
+func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
+	mediaDir := t.TempDir()
+	for _, f := range []string{"a.mp3", "b.mp3", "c.mp3"} {
+		if err := os.WriteFile(filepath.Join(mediaDir, f), []byte("stub"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", f, err)
+		}
+	}
+
+	reg, _ := makeReadyRegistry(t, mediaDir, "bot1", "bot2")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	bot1, _ := reg.Identity("bot1")
+	bot2, _ := reg.Identity("bot2")
+	for _, bi := range []*BotIdentity{bot1, bot2} {
+		bi.Client.playback.openTrack = func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.DisplayName}, nil
+		}
+		bi.Client.playback.voice = newFakeVoiceTarget()
+	}
+
+	router := reg.router
+	userCh := map[snowflake.ID]snowflake.ID{11: 1001, 22: 1002}
+	router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+		ch := userCh[userID]
+		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &ch}, true
+	}
+	router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error { return nil }
+	router.leaveFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error { return nil }
+	router.sessionStateFn = func(_ *BotIdentity, _ snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+		return voice.StateConnected, 1001, true
+	}
+
+	type prefixMsg struct {
+		client *Client
+		text   string
+	}
+	prefixCh := make(chan prefixMsg, 16)
+	router.replyFn = func(c *Client, _ context.Context, _ snowflake.ID, content string) {
+		prefixCh <- prefixMsg{client: c, text: content}
+	}
+
+	type slashMsg struct {
+		source    *Client
+		text      string
+		ephemeral bool
+		deferred  bool
+	}
+	slashCh := make(chan slashMsg, 16)
+	router.respondFn = func(c *Client, _ *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error {
+		slashCh <- slashMsg{source: c, text: content, ephemeral: ephemeral, deferred: false}
+		return nil
+	}
+	router.deferFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate) error {
+		return nil
+	}
+	router.updateRespFn = func(c *Client, _ *events.ApplicationCommandInteractionCreate, content string) error {
+		slashCh <- slashMsg{source: c, text: content, deferred: true}
+		return nil
+	}
+
+	// Prefix !play on Channel A -> bot1 plays a.mp3, queues b.mp3.
+	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play a.mp3"))
+	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "Playing (bot1): a.mp3") {
+		t.Fatalf("!play a.mp3 = %+v", m)
+	}
+	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play b.mp3"))
+	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "Queued (bot1) #1: b.mp3") {
+		t.Fatalf("!play b.mp3 = %+v", m)
+	}
+
+	// Slash /play on Channel B invoked on bot2 -> bot2 owns Channel B and responds via bot2.
+	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 22, "play", "file", "c.mp3"))
+	if s := <-slashCh; s.source != bot2.Client || !s.deferred || !strings.Contains(s.text, "Playing (bot2): c.mp3") {
+		t.Fatalf("/play c.mp3 = %+v", s)
+	}
+
+	// Slash /nowplaying on Channel A invoked on bot2 -> responds via bot2 (interaction owner), reports bot1's track.
+	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
+	if s := <-slashCh; s.source != bot2.Client || s.deferred || !strings.Contains(s.text, "Now playing (bot1)") {
+		t.Fatalf("/nowplaying = %+v", s)
+	}
+
+	// Slash /help unknown topic -> immediate ephemeral response.
+	router.HandleInteraction(bot1.Client, makeTestSlashInteraction(t, 10, 500, 11, "help", "topic", "bogus"))
+	if s := <-slashCh; s.source != bot1.Client || !s.ephemeral || !strings.Contains(s.text, "Unknown help topic") {
+		t.Fatalf("/help bogus = %+v", s)
+	}
+
+	// Prefix !pause, !resume, !skip, !clear, !stop, !leave on Channel A leave bot2 on Channel B intact.
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{"!pause", "Playback paused (bot1)."},
+		{"!resume", "Playback resumed (bot1)."},
+		{"!skip", "Skipped (bot1): a.mp3 -> Playing: b.mp3"},
+		{"!clear", "Playback queue is already empty (bot1)."},
+		{"!stop", "Playback stopped (bot1)."},
+		{"!leave", "Left voice channel (bot1)."},
+	} {
+		router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, tc.cmd))
+		if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, tc.want) {
+			t.Fatalf("%s = %+v, want %q", tc.cmd, m, tc.want)
+		}
+	}
+
+	if snap := bot2.Client.playback.Snapshot(10); snap.State != PlaybackPlaying || snap.Current.Spec.DisplayName != "c.mp3" {
+		t.Fatalf("bot2 playback affected by bot1 operations: %+v", snap)
+	}
+}
+
+func TestIdentityAllocatorCleanupPendingQuarantine(t *testing.T) {
+	alloc := NewIdentityAllocator()
+	reg, _ := makeReadyRegistry(t, t.TempDir(), "bot1", "bot2")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	bot1, _ := reg.Identity("bot1")
+	bot2, _ := reg.Identity("bot2")
+
+	cands := []*BotIdentity{bot1, bot2}
+	alloc.MarkCleanupPending(10, "bot1")
+
+	if _, ok := alloc.LookupChannel(10, 0); ok {
+		t.Fatal("cleanup-pending entry must not match LookupChannel")
+	}
+	picked, existing, err := alloc.Reserve(10, 1001, cands)
+	if err != nil || existing || picked.ID != "bot2" {
+		t.Fatalf("Reserve with bot1 quarantined = (%v, %v, %v), want bot2", picked, existing, err)
+	}
+	alloc.Release(10, "bot1")
+	picked2, _, err := alloc.Reserve(10, 1002, cands)
+	if err != nil || picked2.ID != "bot1" {
+		t.Fatalf("Reserve after bot1 released = (%v, %v), want bot1", picked2, err)
+	}
+}
+
+func TestCommandRouterDeferFailureAbortsExecution(t *testing.T) {
+	mediaDir := t.TempDir()
+	reg, _ := makeReadyRegistry(t, mediaDir, "bot1")
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	bot1, _ := reg.Identity("bot1")
+	router := reg.router
+	ch := snowflake.ID(1001)
+	router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &ch}, true
+	}
+	// Pre-populate channel assignment so prevalidateSlash passes for /skip.
+	_, _, _ = reg.allocator.Reserve(10, ch, reg.Identities())
+	_ = reg.allocator.Confirm(10, ch, "bot1")
+
+	var updated atomic.Bool
+	router.deferFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate) error {
+		return errors.New("interaction expired")
+	}
+	router.updateRespFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate, _ string) error {
+		updated.Store(true)
+		return nil
+	}
+
+	router.HandleInteraction(bot1.Client, makeTestSlashInteraction(t, 10, 500, 11, "skip", "", ""))
+	if updated.Load() {
+		t.Fatal("updateRespFn must not be called when deferFn fails")
+	}
+}
+
+func TestCommandRouterVersionDeduplicationWithoutVoice(t *testing.T) {
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "bot1", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+			{ID: "bot2", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token2"), Gateway: newStubGateway()},
+			{ID: "bot3", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token3"), Gateway: newStubGateway()},
+		},
+		Version:      "v0.1.0",
+		MediaRootDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+
+	bot1, _ := reg.Identity("bot1")
+	bot2, _ := reg.Identity("bot2")
+	bot3, _ := reg.Identity("bot3")
+
+	type verReply struct {
+		client  *Client
+		content string
+	}
+	replies := make(chan verReply, 4)
+	reg.router.voiceStateFn = func(_ *Client, _, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
+		return disgodiscord.VoiceState{}, false // User is NOT in a voice channel.
+	}
+	reg.router.replyFn = func(c *Client, _ context.Context, _ snowflake.ID, content string) {
+		replies <- verReply{client: c, content: content}
+	}
+
+	ev := newTestMessageEvent(10, 500, 99, false, false, "!version")
+	ev.MessageID = 90001
+	reg.router.HandleMessage(bot2.Client, ev)
+	reg.router.HandleMessage(bot1.Client, ev)
+	reg.router.HandleMessage(bot3.Client, ev)
+
+	select {
+	case got := <-replies:
+		if got.client != bot2.Client {
+			t.Fatalf("!version reply client = %p, want claiming client bot2=%p", got.client, bot2.Client)
+		}
+		if !strings.Contains(got.content, "Cadence v0.1.0") || !strings.Contains(got.content, "Go Runtime:") {
+			t.Fatalf("unexpected !version reply:\n%s", got.content)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for !version reply")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case extra := <-replies:
+		t.Fatalf("unexpected duplicate !version reply: %+v", extra)
+	default:
 	}
 }

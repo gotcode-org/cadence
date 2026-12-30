@@ -123,6 +123,14 @@ CGO_ENABLED=0 go build ./cmd/cadence
 make check
 ```
 
+## Commands
+
+Prefix commands require **Message Content Intent**; equivalent slash commands are registered globally on startup.
+
+- **Playback:** `!play <local-file>` (`/play`), `!np` / `!nowplaying` (`/nowplaying`), `!queue` (`/queue`), `!skip` (`/skip`), `!pause` (`/pause`), `!resume` (`/resume`), `!clear` (`/clear`), `!stop` (`/stop`)
+- **Voice:** `!join`, `!leave` (`/leave`)
+- **General:** `!help [topic]` (`/help`), `!version`
+
 ## Docker Deployment
 
 Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `.dockerignore`, and a minimal `compose.yaml` for self-hosting with FFmpeg included and `CGO_ENABLED=0` preserved.

@@ -70,19 +70,21 @@ var (
 // ======================================================================================
 // ClientOptions configures a Discord gateway and voice Client.
 type ClientOptions struct {
-	IdentityID              string
-	Token                   config.Secret
-	Logger                  *slog.Logger
-	Metrics                 *observe.Metrics
-	DAVE                    *dave.Factory
-	Voice                   voice.ManagerOptions
-	Gateway                 gateway.Gateway
-	VoiceConnFactory        voice.ConnFactory
-	MediaRootDir            string
-	FFmpegPath              string
-	DisableMetricsCallbacks bool
-	OnExternalDisconnect    func(guildID snowflake.ID)
-	CommandHandler          func(source *Client, e *events.GuildMessageCreate)
+	IdentityID                         string
+	Token                              config.Secret
+	Logger                             *slog.Logger
+	Metrics                            *observe.Metrics
+	DAVE                               *dave.Factory
+	Voice                              voice.ManagerOptions
+	Gateway                            gateway.Gateway
+	VoiceConnFactory                   voice.ConnFactory
+	MediaRootDir                       string
+	FFmpegPath                         string
+	DisableMetricsCallbacks            bool
+	OnExternalDisconnect               func(guildID snowflake.ID)
+	OnExternalDisconnectCleanupPending func(guildID snowflake.ID)
+	CommandHandler                     func(source *Client, e *events.GuildMessageCreate)
+	InteractionHandler                 func(source *Client, e *events.ApplicationCommandInteractionCreate)
 }
 
 // ======================================================================================
@@ -91,36 +93,41 @@ type ClientOptions struct {
 // Client wraps a DisGo *bot.Client with redacted logging, gateway readiness tracking,
 // per-guild voice session management, DAVE factory ownership, and bounded shutdown.
 type Client struct {
-	identityID           string
-	raw                  *bot.Client
-	logger               *slog.Logger
-	metrics              *observe.Metrics
-	daveFactory          *dave.Factory
-	sessions             *voice.SessionManager
-	listeners            []bot.EventListener
-	intents              gateway.Intents
-	commands             *commandHandler
-	commandHandler       func(source *Client, e *events.GuildMessageCreate)
-	onExternalDisconnect func(guildID snowflake.ID)
+	identityID                         string
+	raw                                *bot.Client
+	logger                             *slog.Logger
+	metrics                            *observe.Metrics
+	daveFactory                        *dave.Factory
+	sessions                           *voice.SessionManager
+	listeners                          []bot.EventListener
+	intents                            gateway.Intents
+	commands                           *commandHandler
+	playback                           *PlaybackManager
+	commandHandler                     func(source *Client, e *events.GuildMessageCreate)
+	interactionHandler                 func(source *Client, e *events.ApplicationCommandInteractionCreate)
+	onExternalDisconnect               func(guildID snowflake.ID)
+	onExternalDisconnectCleanupPending func(guildID snowflake.ID)
+	registerCommandsFn                 func(ctx context.Context) error
 
 	readyOnce sync.Once
 	readyCh   chan struct{}
 	closingCh chan struct{}
 
-	mu           sync.Mutex
-	readySeen    bool
-	readyUserID  snowflake.ID
-	closing      bool
-	closeErr     error
-	shutdownDone chan struct{}
-	shutdownErr  error
-	asyncWG      sync.WaitGroup
-	openWG       sync.WaitGroup
-	nextOpenID   uint64
-	openCancels  map[uint64]context.CancelFunc
-	joinWG       sync.WaitGroup
-	nextJoinID   uint64
-	joinCancels  map[uint64]context.CancelFunc
+	mu              sync.Mutex
+	readySeen       bool
+	readyUserID     snowflake.ID
+	closing         bool
+	closeErr        error
+	shutdownDone    chan struct{}
+	shutdownErr     error
+	asyncWG         sync.WaitGroup
+	openWG          sync.WaitGroup
+	nextOpenID      uint64
+	openCancels     map[uint64]context.CancelFunc
+	joinWG          sync.WaitGroup
+	nextJoinID      uint64
+	joinCancels     map[uint64]context.CancelFunc
+	cleanupSessions map[snowflake.ID]*voice.GuildSession
 }
 
 // ======================================================================================
@@ -161,17 +168,20 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 
 	c := &Client{
-		identityID:           stringsTrimSpace(opts.IdentityID),
-		logger:               logger,
-		metrics:              opts.Metrics,
-		daveFactory:          daveFactory,
-		intents:              intents,
-		commandHandler:       opts.CommandHandler,
-		onExternalDisconnect: opts.OnExternalDisconnect,
-		readyCh:              make(chan struct{}),
-		closingCh:            make(chan struct{}),
-		openCancels:          make(map[uint64]context.CancelFunc),
-		joinCancels:          make(map[uint64]context.CancelFunc),
+		identityID:                         stringsTrimSpace(opts.IdentityID),
+		logger:                             logger,
+		metrics:                            opts.Metrics,
+		daveFactory:                        daveFactory,
+		intents:                            intents,
+		commandHandler:                     opts.CommandHandler,
+		interactionHandler:                 opts.InteractionHandler,
+		onExternalDisconnect:               opts.OnExternalDisconnect,
+		onExternalDisconnectCleanupPending: opts.OnExternalDisconnectCleanupPending,
+		readyCh:                            make(chan struct{}),
+		closingCh:                          make(chan struct{}),
+		openCancels:                        make(map[uint64]context.CancelFunc),
+		joinCancels:                        make(map[uint64]context.CancelFunc),
+		cleanupSessions:                    make(map[snowflake.ID]*voice.GuildSession),
 	}
 
 	botOpts := make([]bot.ConfigOpt, 0, 6)
@@ -218,12 +228,48 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if voiceOpts.Session.Logger == nil && voiceOpts.SessionOptionsForGuild == nil {
 		voiceOpts.Session.Logger = logger
 	}
+	if mediaRoot != "" {
+		onTrackEnded := func(guildID snowflake.ID, trackID uint64, reason voice.TrackEndReason, err error) {
+			if c.playback != nil {
+				c.playback.OnTrackEnded(guildID, trackID, reason, err)
+			}
+		}
+		if voiceOpts.SessionOptionsForGuild != nil {
+			origFactory := voiceOpts.SessionOptionsForGuild
+			voiceOpts.SessionOptionsForGuild = func(guildID snowflake.ID) (voice.SessionOptions, error) {
+				so, err := origFactory(guildID)
+				if err != nil {
+					return so, err
+				}
+				if so.OnTrackEnded == nil {
+					so.OnTrackEnded = onTrackEnded
+				}
+				return so, nil
+			}
+		} else if voiceOpts.Session.OnTrackEnded == nil {
+			voiceOpts.Session.OnTrackEnded = onTrackEnded
+		}
+	}
 	sessions, err := voice.NewSessionManager(connFactory, voiceOpts)
 	if err != nil {
 		rawClient.Close(context.Background())
 		return nil, fmt.Errorf("create voice session manager: %w", err)
 	}
 	c.sessions = sessions
+
+	if mediaRoot != "" {
+		pb, err := NewPlaybackManager(PlaybackOptions{
+			Voice:     &clientVoiceTarget{client: c},
+			OpenTrack: LocalFileTrackOpener(opts.FFmpegPath),
+			Logger:    logger,
+		})
+		if err != nil {
+			_ = sessions.Shutdown(context.Background())
+			rawClient.Close(context.Background())
+			return nil, fmt.Errorf("create playback manager: %w", err)
+		}
+		c.playback = pb
+	}
 
 	c.listeners = []bot.EventListener{
 		bot.NewListenerFunc(c.onReady),
@@ -239,6 +285,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		logger.Info("discord playback commands enabled (!join, !leave, !play, !stop); ensure MESSAGE CONTENT INTENT is enabled",
 			slog.String("media_root_dir", mediaRoot),
 		)
+	}
+	if opts.InteractionHandler != nil {
+		c.listeners = append(c.listeners, bot.NewListenerFunc(c.onInteractionCreate))
 	}
 	rawClient.AddEventListeners(c.listeners...)
 
@@ -698,13 +747,27 @@ func (c *Client) Shutdown(ctx context.Context) error {
 
 	var errs []error
 
+	if c.playback != nil {
+		if err := c.playback.Shutdown(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("shutdown playback: %w", err))
+		}
+	}
+
 	if c.sessions != nil {
 		active := c.activeVoiceSessions()
 		for i := 0; i < active; i++ {
 			c.metrics.RecordVoiceDisconnect("shutdown")
 		}
-		if err := c.sessions.Shutdown(ctx); err != nil {
+		sessCtx := ctx
+		var sessCancel context.CancelFunc
+		if sessCtx.Err() != nil {
+			sessCtx, sessCancel = context.WithTimeout(context.Background(), 2*time.Second)
+		}
+		if err := c.sessions.Shutdown(sessCtx); err != nil {
 			errs = append(errs, fmt.Errorf("shutdown voice sessions: %w", err))
+		}
+		if sessCancel != nil {
+			sessCancel()
 		}
 	}
 
@@ -774,6 +837,9 @@ func (c *Client) onReady(e *events.Ready) {
 	}
 	if first {
 		c.logger.Info("discord gateway ready", slog.Int64("bot_user_id", int64(e.User.ID)))
+		if !closing && c.interactionHandler != nil && (c.playback != nil || c.registerCommandsFn != nil) {
+			c.scheduleSlashCommandRegistration()
+		}
 		return
 	}
 	c.logger.Info("discord gateway reconnected", slog.Bool("resumed", false), slog.Int64("bot_user_id", int64(e.User.ID)))
@@ -841,18 +907,227 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		if c.sessions == nil {
 			return
 		}
+		sess, hasSess := c.sessions.Get(guildID)
 		wasActive := false
-		if sess, ok := c.sessions.Get(guildID); ok {
+		if hasSess {
 			wasActive = isSessionStateActive(sess.State())
 		}
 		c.sessions.HandleVoiceStateUpdate(guildID, nil)
 		if wasActive {
 			c.metrics.RecordVoiceDisconnect("external")
 		}
-		if c.onExternalDisconnect != nil {
-			c.onExternalDisconnect(guildID)
+		if c.playback == nil {
+			if c.onExternalDisconnect != nil {
+				c.onExternalDisconnect(guildID)
+			}
+			return
+		}
+
+		discCtx, discCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		pbErr := c.playback.HandleExternalDisconnect(discCtx, guildID)
+		discCancel()
+		if pbErr == nil {
+			if c.onExternalDisconnect != nil {
+				c.onExternalDisconnect(guildID)
+			}
+			return
+		}
+
+		c.logger.Warn("playback external disconnect cleanup failed; attempting session removal",
+			slog.Int64("guild_id", int64(guildID)),
+			slog.Any("err", pbErr),
+		)
+		remDone := removeAndConfirmSenderDone(c.sessions, guildID, sess, 2*time.Second)
+
+		if remDone {
+			resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			resetErr := c.playback.ForceResetGuild(resetCtx, guildID)
+			resetCancel()
+			if resetErr == nil {
+				if c.onExternalDisconnect != nil {
+					c.onExternalDisconnect(guildID)
+				}
+				return
+			}
+			c.logger.Warn("playback force reset failed after session removal; scheduling background cleanup",
+				slog.Int64("guild_id", int64(guildID)),
+				slog.Any("err", resetErr),
+			)
+		}
+
+		if c.onExternalDisconnectCleanupPending != nil {
+			c.onExternalDisconnectCleanupPending(guildID)
+		}
+		if hasSess {
+			c.scheduleGuildCleanup(guildID, sess, func() {
+				if c.onExternalDisconnect != nil {
+					c.onExternalDisconnect(guildID)
+				}
+			})
 		}
 	}()
+}
+
+func (c *Client) onInteractionCreate(e *events.ApplicationCommandInteractionCreate) {
+	if c.interactionHandler != nil {
+		c.interactionHandler(c, e)
+	}
+}
+
+func (c *Client) scheduleSlashCommandRegistration() {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return
+	}
+	regCtx, regCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	c.nextOpenID++
+	opID := c.nextOpenID
+	c.openCancels[opID] = regCancel
+	c.asyncWG.Add(1)
+	regFn := c.registerCommandsFn
+	c.mu.Unlock()
+
+	go func() {
+		defer c.asyncWG.Done()
+		defer func() {
+			regCancel()
+			c.mu.Lock()
+			delete(c.openCancels, opID)
+			c.mu.Unlock()
+		}()
+
+		var err error
+		if regFn != nil {
+			err = regFn(regCtx)
+		} else if c.raw != nil && c.raw.Rest != nil && c.raw.ApplicationID != 0 {
+			_, err = c.raw.Rest.SetGlobalCommands(c.raw.ApplicationID, BuildSlashCommands(), rest.WithCtx(regCtx))
+		}
+		if err != nil {
+			c.logger.Warn("failed to register discord slash commands", slog.Any("err", err))
+		} else {
+			c.logger.Info("registered discord slash commands")
+		}
+	}()
+}
+
+func removeAndConfirmSenderDone(sessions *voice.SessionManager, guildID snowflake.ID, sess *voice.GuildSession, timeout time.Duration) bool {
+	if sessions == nil {
+		return false
+	}
+	remCtx, remCancel := context.WithTimeout(context.Background(), timeout)
+	remErr := sessions.Remove(remCtx, guildID)
+	done := remCtx.Err() == nil && !errors.Is(remErr, voice.ErrSenderShutdownTimeout)
+	remCancel()
+	if !done {
+		return false
+	}
+	if sess != nil {
+		select {
+		case <-sess.SenderDone():
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) scheduleGuildCleanup(guildID snowflake.ID, sess *voice.GuildSession, onCleared func()) bool {
+	if sess == nil || guildID == 0 {
+		return false
+	}
+	c.mu.Lock()
+	if c.closing || c.cleanupSessions[guildID] != nil {
+		c.mu.Unlock()
+		return false
+	}
+	c.cleanupSessions[guildID] = sess
+	c.asyncWG.Add(1)
+	c.mu.Unlock()
+
+	go c.runGuildCleanup(guildID, sess, onCleared)
+	return true
+}
+
+func (c *Client) runGuildCleanup(guildID snowflake.ID, sess *voice.GuildSession, onCleared func()) {
+	defer c.asyncWG.Done()
+
+	<-sess.SenderDone()
+
+	resetSucceeded := false
+	backoff := time.Second
+	for !c.isClosing() {
+		if c.playback == nil {
+			resetSucceeded = true
+			break
+		}
+		resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := c.playback.ForceResetGuild(resetCtx, guildID)
+		cancel()
+		if err == nil {
+			resetSucceeded = true
+			break
+		}
+		if errors.Is(err, ErrPlaybackClosed) || c.isClosing() {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-c.closingCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+		}
+	}
+
+	c.mu.Lock()
+	delete(c.cleanupSessions, guildID)
+	if resetSucceeded && !c.closing && onCleared != nil {
+		onCleared()
+	}
+	c.mu.Unlock()
+}
+
+type clientVoiceTarget struct {
+	client *Client
+}
+
+func (v *clientVoiceTarget) SetSourceWithID(ctx context.Context, guildID snowflake.ID, trackID uint64, src audio.TrackSource) error {
+	if v.client == nil || v.client.sessions == nil {
+		return voice.ErrSessionNotFound
+	}
+	sess, ok := v.client.sessions.Get(guildID)
+	if !ok {
+		return voice.ErrSessionNotFound
+	}
+	return sess.SetSourceWithID(ctx, trackID, src)
+}
+
+func (v *clientVoiceTarget) ClearSource(ctx context.Context, guildID snowflake.ID) error {
+	if v.client == nil || v.client.sessions == nil {
+		return voice.ErrSessionNotFound
+	}
+	sess, ok := v.client.sessions.Get(guildID)
+	if !ok {
+		return voice.ErrSessionNotFound
+	}
+	return sess.ClearSource(ctx)
+}
+
+func (v *clientVoiceTarget) SetPlaybackPaused(ctx context.Context, guildID snowflake.ID, paused bool) error {
+	if v.client == nil || v.client.sessions == nil {
+		return voice.ErrSessionNotFound
+	}
+	sess, ok := v.client.sessions.Get(guildID)
+	if !ok {
+		return voice.ErrSessionNotFound
+	}
+	return sess.SetPlaybackPaused(ctx, paused)
 }
 
 func voiceGatewayEventHandler(logger *slog.Logger) disgovoice.EventHandlerFunc {

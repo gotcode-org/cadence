@@ -63,6 +63,7 @@ type IdentitySpec struct {
 // RegistryOptions configures a multi-identity BotRegistry.
 type RegistryOptions struct {
 	Identities    []IdentitySpec
+	Version       string
 	Logger        *slog.Logger
 	Metrics       *observe.Metrics
 	Voice         voice.ManagerOptions
@@ -83,8 +84,9 @@ type BotIdentity struct {
 }
 
 type allocationEntry struct {
-	channelID snowflake.ID
-	confirmed bool
+	channelID      snowflake.ID
+	confirmed      bool
+	cleanupPending bool
 }
 
 // ======================================================================================
@@ -110,7 +112,7 @@ func (a *IdentityAllocator) LookupChannel(guildID, channelID snowflake.ID) (stri
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for id, entry := range a.byGuild[guildID] {
-		if entry.channelID == channelID {
+		if !entry.cleanupPending && entry.channelID == channelID {
 			return id, true
 		}
 	}
@@ -131,6 +133,12 @@ func (a *IdentityAllocator) LookupIdentity(guildID snowflake.ID, identityID stri
 // Reserve atomically returns an already-assigned identity for (guildID, channelID) or
 // reserves the least-loaded ready identity not currently occupying a channel in guildID.
 func (a *IdentityAllocator) Reserve(guildID, channelID snowflake.ID, candidates []*BotIdentity) (identity *BotIdentity, existing bool, err error) {
+	return a.ReservePreferring(guildID, channelID, "", candidates)
+}
+
+// ReservePreferring behaves like Reserve, preferring preferredID when allocating a new
+// identity if it is ready and available in guildID (with lowest-or-equal load).
+func (a *IdentityAllocator) ReservePreferring(guildID, channelID snowflake.ID, preferredID string, candidates []*BotIdentity) (identity *BotIdentity, existing bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
@@ -139,6 +147,9 @@ func (a *IdentityAllocator) Reserve(guildID, channelID snowflake.ID, candidates 
 
 	guildMap := a.byGuild[guildID]
 	for id, entry := range guildMap {
+		if entry.cleanupPending {
+			continue
+		}
 		if entry.channelID == channelID {
 			if !entry.confirmed {
 				return nil, false, voice.ErrOperationInProgress
@@ -165,7 +176,7 @@ func (a *IdentityAllocator) Reserve(guildID, channelID snowflake.ID, candidates 
 			continue
 		}
 		load := a.identityLoadLocked(cand.ID)
-		if chosen == nil || load < bestLoad {
+		if chosen == nil || load < bestLoad || (load == bestLoad && preferredID != "" && cand.ID == preferredID) {
 			chosen = cand
 			bestLoad = load
 		}
@@ -228,6 +239,26 @@ func (a *IdentityAllocator) Release(guildID snowflake.ID, identityID string) {
 	if len(g) == 0 {
 		delete(a.byGuild, guildID)
 	}
+}
+
+// MarkCleanupPending quarantines identityID in guildID until background session
+// and playback cleanup completes and Release is invoked.
+func (a *IdentityAllocator) MarkCleanupPending(guildID snowflake.ID, identityID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
+	g := a.byGuild[guildID]
+	if g == nil {
+		g = make(map[string]allocationEntry)
+		a.byGuild[guildID] = g
+	}
+	entry := g[identityID]
+	entry.channelID = 0
+	entry.confirmed = false
+	entry.cleanupPending = true
+	g[identityID] = entry
 }
 
 // Close marks the allocator closed and clears all tracked assignments.
@@ -301,7 +332,7 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 
 	mediaRoot := strings.TrimSpace(opts.MediaRootDir)
 	if mediaRoot != "" {
-		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath)
+		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.Version)
 	}
 
 	for _, spec := range opts.Identities {
@@ -319,9 +350,13 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 			return nil, fmt.Errorf("create DAVE factory for %q: %w", id, err)
 		}
 
-		var cmdFn func(*Client, *events.GuildMessageCreate)
+		var (
+			cmdFn         func(*Client, *events.GuildMessageCreate)
+			interactionFn func(*Client, *events.ApplicationCommandInteractionCreate)
+		)
 		if reg.router != nil {
 			cmdFn = reg.router.HandleMessage
+			interactionFn = reg.router.HandleInteraction
 		}
 
 		client, err := clientFactory(ClientOptions{
@@ -339,7 +374,11 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 			OnExternalDisconnect: func(guildID snowflake.ID) {
 				reg.allocator.Release(guildID, id)
 			},
-			CommandHandler: cmdFn,
+			OnExternalDisconnectCleanupPending: func(guildID snowflake.ID) {
+				reg.allocator.MarkCleanupPending(guildID, id)
+			},
+			CommandHandler:     cmdFn,
+			InteractionHandler: interactionFn,
 		})
 		if err != nil {
 			_ = daveFactory.WaitAllShutdown(context.Background())

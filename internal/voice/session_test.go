@@ -1146,3 +1146,37 @@ func TestGuildSessionPlaybackPauseSurvivesMoveAndLeaveJoin(t *testing.T) {
 		t.Fatal("timed out waiting for OnTrackEnded after resume")
 	}
 }
+
+func TestGuildSessionChannelID(t *testing.T) {
+	sess, err := NewGuildSession(119, func(snowflake.ID) (VoiceConn, error) {
+		c := newFakeVoiceConn()
+		c.tr = newFakeTransport()
+		return c, nil
+	}, SessionOptions{DetachTimeout: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewGuildSession() error: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	if got := sess.ChannelID(); got != 0 {
+		t.Fatalf("initial ChannelID() = %d, want 0", got)
+	}
+	if err := sess.Join(context.Background(), 100); err != nil {
+		t.Fatalf("Join(100) error: %v", err)
+	}
+	if got := sess.ChannelID(); got != 100 {
+		t.Fatalf("after Join(100) ChannelID() = %d, want 100", got)
+	}
+	if err := sess.Move(context.Background(), 200); err != nil {
+		t.Fatalf("Move(200) error: %v", err)
+	}
+	if got := sess.ChannelID(); got != 200 {
+		t.Fatalf("after Move(200) ChannelID() = %d, want 200", got)
+	}
+	if err := sess.Leave(context.Background()); err != nil {
+		t.Fatalf("Leave() error: %v", err)
+	}
+	if got := sess.ChannelID(); got != 0 {
+		t.Fatalf("after Leave() ChannelID() = %d, want 0", got)
+	}
+}

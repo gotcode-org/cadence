@@ -596,62 +596,109 @@ func (r *CommandRouter) runJoin(ctx context.Context, guildID, targetChannel snow
 	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Joined voice channel.")}
 }
 
+type guildLeaveCleanupResult struct {
+	pbErr          error
+	leaveErr       error
+	cleanupPending bool
+}
+
+func executeGuildLeaveCleanup(
+	ctx context.Context,
+	client *Client,
+	guildID snowflake.ID,
+	pb *PlaybackManager,
+	leaveFn func(context.Context, snowflake.ID) error,
+	onReleased func(),
+	onCleanupPending func(),
+) guildLeaveCleanupResult {
+	if client != nil {
+		client.cancelEmptyChannelTimer(guildID)
+	}
+
+	var sess *voice.GuildSession
+	if client != nil && client.sessions != nil {
+		sess, _ = client.sessions.Get(guildID)
+	}
+
+	var pbErr error
+	if pb != nil {
+		pbErr = pb.HandleLeave(ctx, guildID)
+	}
+	var leaveErr error
+	if leaveFn != nil {
+		leaveErr = leaveFn(ctx, guildID)
+	}
+
+	needFallback := pbErr != nil || (leaveErr != nil && !isNoSessionErr(leaveErr))
+	if !needFallback {
+		if onReleased != nil {
+			onReleased()
+		}
+		return guildLeaveCleanupResult{pbErr: pbErr, leaveErr: leaveErr}
+	}
+
+	if client != nil && client.sessions != nil {
+		remDone := removeAndConfirmSenderDone(client.sessions, guildID, sess, 2*time.Second)
+
+		if remDone {
+			resetOK := pbErr == nil
+			if !resetOK && pb != nil {
+				resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				resetOK = pb.ForceResetGuild(resetCtx, guildID) == nil
+				resetCancel()
+			}
+			if resetOK {
+				if onReleased != nil {
+					onReleased()
+				}
+				return guildLeaveCleanupResult{pbErr: pbErr, leaveErr: leaveErr}
+			}
+		}
+
+		if onCleanupPending != nil {
+			onCleanupPending()
+		}
+		if sess != nil {
+			client.scheduleGuildCleanup(guildID, sess, onReleased)
+		}
+		return guildLeaveCleanupResult{pbErr: pbErr, leaveErr: leaveErr, cleanupPending: true}
+	}
+
+	if onReleased != nil {
+		onReleased()
+	}
+	return guildLeaveCleanupResult{pbErr: pbErr, leaveErr: leaveErr}
+}
+
 func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
 		return commandOutcome{Message: msg, Ephemeral: true}
 	}
 
-	var sess *voice.GuildSession
-	if id.Client != nil && id.Client.sessions != nil {
-		sess, _ = id.Client.sessions.Get(guildID)
-	}
-
-	var pbErr error
-	if pb := r.playbackFn(id); pb != nil {
-		pbErr = pb.HandleLeave(ctx, guildID)
-	}
-	leaveErr := r.leaveFn(id, ctx, guildID)
-
-	needFallback := pbErr != nil || (leaveErr != nil && !isNoSessionErr(leaveErr))
-	if !needFallback {
-		r.registry.allocator.Release(guildID, id.ID)
-		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Left voice channel.")}
-	}
-
-	if id.Client != nil && id.Client.sessions != nil {
-		remDone := removeAndConfirmSenderDone(id.Client.sessions, guildID, sess, 2*time.Second)
-
-		if remDone {
-			resetOK := pbErr == nil
-			if !resetOK {
-				if pb := r.playbackFn(id); pb != nil {
-					resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Second)
-					resetOK = pb.ForceResetGuild(resetCtx, guildID) == nil
-					resetCancel()
-				}
-			}
-			if resetOK {
-				r.registry.allocator.Release(guildID, id.ID)
-				if leaveErr != nil && !isNoSessionErr(leaveErr) {
-					return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Left voice channel with cleanup warning.", leaveErr), Ephemeral: true}
-				}
-				return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Left voice channel.")}
-			}
-		}
-
-		r.registry.allocator.MarkCleanupPending(guildID, id.ID)
-		if sess != nil {
-			id.Client.scheduleGuildCleanup(guildID, sess, func() {
-				r.registry.allocator.Release(guildID, id.ID)
-			})
-		}
+	res := executeGuildLeaveCleanup(
+		ctx,
+		id.Client,
+		guildID,
+		r.playbackFn(id),
+		func(leaveCtx context.Context, gID snowflake.ID) error {
+			return r.leaveFn(id, leaveCtx, gID)
+		},
+		func() {
+			r.registry.allocator.Release(guildID, id.ID)
+		},
+		func() {
+			r.registry.allocator.MarkCleanupPending(guildID, id.ID)
+		},
+	)
+	if res.cleanupPending {
 		return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Leave cleanup pending; voice identity quarantined until teardown completes."), Ephemeral: true}
 	}
-
-	r.registry.allocator.Release(guildID, id.ID)
-	if leaveErr != nil {
-		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to leave voice channel.", leaveErr), Ephemeral: true}
+	if res.leaveErr != nil && !isNoSessionErr(res.leaveErr) {
+		if id.Client != nil && id.Client.sessions != nil {
+			return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Left voice channel with cleanup warning.", res.leaveErr), Ephemeral: true}
+		}
+		return commandOutcome{Target: id, Message: formatIdentityError(id.ID, "Unable to leave voice channel.", res.leaveErr), Ephemeral: true}
 	}
 	return commandOutcome{Target: id, Message: formatIdentityMessage(id.ID, "Left voice channel.")}
 }

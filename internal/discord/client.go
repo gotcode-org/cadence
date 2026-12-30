@@ -81,6 +81,8 @@ type ClientOptions struct {
 	VoiceConnFactory                   voice.ConnFactory
 	MediaRootDir                       string
 	FFmpegPath                         string
+	EmptyChannelGracePeriod            time.Duration
+	GuildLock                          func(guildID snowflake.ID) func()
 	DisableMetricsCallbacks            bool
 	OnExternalDisconnect               func(guildID snowflake.ID)
 	OnExternalDisconnectCleanupPending func(guildID snowflake.ID)
@@ -109,26 +111,92 @@ type Client struct {
 	onExternalDisconnect               func(guildID snowflake.ID)
 	onExternalDisconnectCleanupPending func(guildID snowflake.ID)
 	registerCommandsFn                 func(ctx context.Context) error
+	emptyChannelGracePeriod            time.Duration
+	guildLock                          func(guildID snowflake.ID) func()
+	lookupMemberBotFn                  func(ctx context.Context, guildID, userID snowflake.ID) (bool, error)
+	botUsers                           *botUserCache
 
 	readyOnce sync.Once
 	readyCh   chan struct{}
 	closingCh chan struct{}
 
-	mu              sync.Mutex
-	readySeen       bool
-	readyUserID     snowflake.ID
-	closing         bool
-	closeErr        error
-	shutdownDone    chan struct{}
-	shutdownErr     error
-	asyncWG         sync.WaitGroup
-	openWG          sync.WaitGroup
-	nextOpenID      uint64
-	openCancels     map[uint64]context.CancelFunc
-	joinWG          sync.WaitGroup
-	nextJoinID      uint64
-	joinCancels     map[uint64]context.CancelFunc
-	cleanupSessions map[snowflake.ID]*voice.GuildSession
+	mu               sync.Mutex
+	readySeen        bool
+	readyUserID      snowflake.ID
+	closing          bool
+	closeErr         error
+	shutdownDone     chan struct{}
+	shutdownErr      error
+	asyncWG          sync.WaitGroup
+	openWG           sync.WaitGroup
+	nextOpenID       uint64
+	openCancels      map[uint64]context.CancelFunc
+	joinWG           sync.WaitGroup
+	nextJoinID       uint64
+	joinCancels      map[uint64]context.CancelFunc
+	cleanupSessions  map[snowflake.ID]*voice.GuildSession
+	emptyTimers      map[snowflake.ID]*emptyChannelTimer
+	nextTimerGen     uint64
+	resolvingMembers map[snowflake.ID]struct{}
+}
+
+const (
+	botUserCacheCapacity     = 4096
+	unknownMemberLookupLimit = 16
+	unknownMemberLookupWait  = 2 * time.Second
+)
+
+type emptyChannelTimer struct {
+	channelID snowflake.ID
+	gen       uint64
+	timer     *time.Timer
+}
+
+type botUserCache struct {
+	mu   sync.Mutex
+	ring []snowflake.ID
+	idx  int
+	m    map[snowflake.ID]bool
+}
+
+func newBotUserCache(capacity int) *botUserCache {
+	if capacity <= 0 {
+		capacity = botUserCacheCapacity
+	}
+	return &botUserCache{
+		ring: make([]snowflake.ID, capacity),
+		m:    make(map[snowflake.ID]bool, capacity),
+	}
+}
+
+func (c *botUserCache) Get(userID snowflake.ID) (bool, bool) {
+	if c == nil || userID == 0 {
+		return false, false
+	}
+	c.mu.Lock()
+	isBot, ok := c.m[userID]
+	c.mu.Unlock()
+	return isBot, ok
+}
+
+func (c *botUserCache) Set(userID snowflake.ID, isBot bool) {
+	if c == nil || userID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.m[userID]; exists {
+		c.m[userID] = isBot
+		return
+	}
+	if len(c.m) >= len(c.ring) {
+		if old := c.ring[c.idx]; old != 0 {
+			delete(c.m, old)
+		}
+	}
+	c.ring[c.idx] = userID
+	c.idx = (c.idx + 1) % len(c.ring)
+	c.m[userID] = isBot
 }
 
 // ======================================================================================
@@ -168,6 +236,14 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		intents = CommandIntents
 	}
 
+	if opts.EmptyChannelGracePeriod < 0 {
+		return nil, fmt.Errorf("empty channel grace period must be non-negative: %s", opts.EmptyChannelGracePeriod)
+	}
+	guildLock := opts.GuildLock
+	if guildLock == nil {
+		guildLock = newGuildLockTable().Lock
+	}
+
 	c := &Client{
 		identityID:                         stringsTrimSpace(opts.IdentityID),
 		logger:                             logger,
@@ -178,11 +254,16 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		interactionHandler:                 opts.InteractionHandler,
 		onExternalDisconnect:               opts.OnExternalDisconnect,
 		onExternalDisconnectCleanupPending: opts.OnExternalDisconnectCleanupPending,
+		emptyChannelGracePeriod:            opts.EmptyChannelGracePeriod,
+		guildLock:                          guildLock,
+		botUsers:                           newBotUserCache(botUserCacheCapacity),
 		readyCh:                            make(chan struct{}),
 		closingCh:                          make(chan struct{}),
 		openCancels:                        make(map[uint64]context.CancelFunc),
 		joinCancels:                        make(map[uint64]context.CancelFunc),
 		cleanupSessions:                    make(map[snowflake.ID]*voice.GuildSession),
+		emptyTimers:                        make(map[snowflake.ID]*emptyChannelTimer),
+		resolvingMembers:                   make(map[snowflake.ID]struct{}),
 	}
 
 	botOpts := make([]bot.ConfigOpt, 0, 6)
@@ -201,6 +282,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		botOpts = append(botOpts, bot.WithCacheConfigOpts(
 			cache.WithCaches(cache.FlagVoiceStates|cache.FlagChannels),
 		))
+	} else if opts.EmptyChannelGracePeriod > 0 {
+		botOpts = append(botOpts, bot.WithCacheConfigOpts(
+			cache.WithCaches(cache.FlagVoiceStates),
+		))
 	}
 	if opts.Gateway != nil {
 		botOpts = append(botOpts, bot.WithGateway(opts.Gateway))
@@ -216,6 +301,13 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("create disgo client: %w", err)
 	}
 	c.raw = rawClient
+	c.lookupMemberBotFn = func(ctx context.Context, guildID, userID snowflake.ID) (bool, error) {
+		member, err := rawClient.Rest.GetMember(guildID, userID, rest.WithCtx(ctx))
+		if err != nil {
+			return false, err
+		}
+		return member.User.Bot, nil
+	}
 
 	connFactory := opts.VoiceConnFactory
 	if connFactory == nil {
@@ -517,6 +609,7 @@ func (c *Client) Join(ctx context.Context, guildID, channelID snowflake.ID) erro
 		return ErrClientClosed
 	}
 	c.metrics.RecordVoiceOperation("join", "ok")
+	c.evaluateEmptyChannel(guildID)
 	return nil
 }
 
@@ -548,6 +641,7 @@ func (c *Client) Move(ctx context.Context, guildID, targetChannelID snowflake.ID
 	}
 	c.metrics.RecordVoiceOperation("move", "ok")
 	c.metrics.RecordVoiceDisconnect("move")
+	c.evaluateEmptyChannel(guildID)
 	return nil
 }
 
@@ -744,6 +838,12 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	c.shutdownDone = done
 	c.closing = true
 	c.closeSignalChannelLocked()
+	for guildID, entry := range c.emptyTimers {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(c.emptyTimers, guildID)
+	}
 	cancels := make([]context.CancelFunc, 0, len(c.openCancels)+len(c.joinCancels))
 	for _, cancel := range c.openCancels {
 		cancels = append(cancels, cancel)
@@ -894,95 +994,339 @@ func (c *Client) onVoiceServerUpdate(e *events.VoiceServerUpdate) {
 }
 
 func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
-	if e == nil || e.VoiceState.ChannelID != nil {
+	if e == nil || c.isClosing() {
 		return
 	}
-	botID := c.BotUserID()
-	if botID == 0 || e.VoiceState.UserID != botID || c.isClosing() {
-		return
+	if e.Member.User.ID != 0 {
+		c.botUsers.Set(e.Member.User.ID, e.Member.User.Bot)
 	}
 
 	guildID := e.VoiceState.GuildID
-	if c.sessions != nil {
-		if sess, ok := c.sessions.Get(guildID); ok && sess.TryAckMoveDisconnect() {
-			c.logger.Info("discord bot voice disconnect acknowledged", slog.Uint64("guild_id", uint64(guildID)))
+	botID := c.BotUserID()
+	if botID != 0 && e.VoiceState.UserID == botID && e.VoiceState.ChannelID == nil {
+		c.cancelEmptyChannelTimer(guildID)
+		if c.sessions != nil {
+			if sess, ok := c.sessions.Get(guildID); ok && sess.TryAckMoveDisconnect() {
+				c.logger.Info("discord bot voice disconnect acknowledged", slog.Uint64("guild_id", uint64(guildID)))
+				return
+			}
+		}
+
+		c.mu.Lock()
+		if c.closing {
+			c.mu.Unlock()
 			return
 		}
-	}
-
-	c.mu.Lock()
-	if c.closing {
+		c.asyncWG.Add(1)
 		c.mu.Unlock()
-		return
-	}
-	c.asyncWG.Add(1)
-	c.mu.Unlock()
 
-	c.logger.Warn("discord bot voice disconnected externally", slog.Uint64("guild_id", uint64(guildID)))
-	go func() {
-		defer c.asyncWG.Done()
-		if c.sessions == nil {
-			return
-		}
-		sess, hasSess := c.sessions.Get(guildID)
-		wasActive := false
-		if hasSess {
-			wasActive = isSessionStateActive(sess.State())
-		}
-		c.sessions.HandleVoiceStateUpdate(guildID, nil)
-		if wasActive {
-			c.metrics.RecordVoiceDisconnect("external")
-		}
-		if c.playback == nil {
-			if c.onExternalDisconnect != nil {
-				c.onExternalDisconnect(guildID)
+		c.logger.Warn("discord bot voice disconnected externally", slog.Uint64("guild_id", uint64(guildID)))
+		go func() {
+			defer c.asyncWG.Done()
+			if c.sessions == nil {
+				return
 			}
-			return
-		}
-
-		discCtx, discCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		pbErr := c.playback.HandleExternalDisconnect(discCtx, guildID)
-		discCancel()
-		if pbErr == nil {
-			if c.onExternalDisconnect != nil {
-				c.onExternalDisconnect(guildID)
+			sess, hasSess := c.sessions.Get(guildID)
+			wasActive := false
+			if hasSess {
+				wasActive = isSessionStateActive(sess.State())
 			}
-			return
-		}
-
-		c.logger.Warn("playback external disconnect cleanup failed; attempting session removal",
-			slog.Uint64("guild_id", uint64(guildID)),
-			slog.Any("err", pbErr),
-		)
-		remDone := removeAndConfirmSenderDone(c.sessions, guildID, sess, 2*time.Second)
-
-		if remDone {
-			resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			resetErr := c.playback.ForceResetGuild(resetCtx, guildID)
-			resetCancel()
-			if resetErr == nil {
+			c.sessions.HandleVoiceStateUpdate(guildID, nil)
+			if wasActive {
+				c.metrics.RecordVoiceDisconnect("external")
+			}
+			if c.playback == nil {
 				if c.onExternalDisconnect != nil {
 					c.onExternalDisconnect(guildID)
 				}
 				return
 			}
-			c.logger.Warn("playback force reset failed after session removal; scheduling background cleanup",
-				slog.Uint64("guild_id", uint64(guildID)),
-				slog.Any("err", resetErr),
-			)
-		}
 
-		if c.onExternalDisconnectCleanupPending != nil {
-			c.onExternalDisconnectCleanupPending(guildID)
-		}
-		if hasSess {
-			c.scheduleGuildCleanup(guildID, sess, func() {
+			discCtx, discCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			pbErr := c.playback.HandleExternalDisconnect(discCtx, guildID)
+			discCancel()
+			if pbErr == nil {
 				if c.onExternalDisconnect != nil {
 					c.onExternalDisconnect(guildID)
 				}
-			})
+				return
+			}
+
+			c.logger.Warn("playback external disconnect cleanup failed; attempting session removal",
+				slog.Uint64("guild_id", uint64(guildID)),
+				slog.Any("err", pbErr),
+			)
+			remDone := removeAndConfirmSenderDone(c.sessions, guildID, sess, 2*time.Second)
+
+			if remDone {
+				resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				resetErr := c.playback.ForceResetGuild(resetCtx, guildID)
+				resetCancel()
+				if resetErr == nil {
+					if c.onExternalDisconnect != nil {
+						c.onExternalDisconnect(guildID)
+					}
+					return
+				}
+				c.logger.Warn("playback force reset failed after session removal; scheduling background cleanup",
+					slog.Uint64("guild_id", uint64(guildID)),
+					slog.Any("err", resetErr),
+				)
+			}
+
+			if c.onExternalDisconnectCleanupPending != nil {
+				c.onExternalDisconnectCleanupPending(guildID)
+			}
+			if hasSess {
+				c.scheduleGuildCleanup(guildID, sess, func() {
+					if c.onExternalDisconnect != nil {
+						c.onExternalDisconnect(guildID)
+					}
+				})
+			}
+		}()
+		return
+	}
+
+	c.evaluateEmptyChannel(guildID)
+}
+
+func (c *Client) evaluateEmptyChannel(guildID snowflake.ID) {
+	if c.emptyChannelGracePeriod <= 0 || c.isClosing() || c.sessions == nil {
+		return
+	}
+	sess, ok := c.sessions.Get(guildID)
+	if !ok || !isSessionStateActive(sess.State()) {
+		c.cancelEmptyChannelTimer(guildID)
+		return
+	}
+	channelID := c.activeVoiceChannelID(guildID, sess)
+	if channelID == 0 {
+		return
+	}
+
+	knownHumans, unknownUsers := c.inspectChannelOccupants(guildID, channelID, c.BotUserID())
+	if knownHumans > 0 {
+		c.cancelEmptyChannelTimer(guildID)
+		return
+	}
+	if len(unknownUsers) > 0 {
+		c.cancelEmptyChannelTimer(guildID)
+		c.scheduleResolveUnknownMembers(guildID, channelID, unknownUsers)
+		return
+	}
+	c.ensureEmptyChannelTimer(guildID, channelID)
+}
+
+func (c *Client) activeVoiceChannelID(guildID snowflake.ID, sess *voice.GuildSession) snowflake.ID {
+	if botID := c.BotUserID(); botID != 0 && c.raw != nil {
+		if vs, ok := c.raw.Caches.VoiceState(guildID, botID); ok && vs.ChannelID != nil && *vs.ChannelID != 0 {
+			return *vs.ChannelID
+		}
+	}
+	if sess != nil {
+		return sess.ChannelID()
+	}
+	return 0
+}
+
+func (c *Client) inspectChannelOccupants(guildID, channelID, botID snowflake.ID) (knownHumans int, unknownUsers []snowflake.ID) {
+	if c.raw == nil {
+		return 0, nil
+	}
+	for state := range c.raw.Caches.VoiceStates(guildID) {
+		if state.ChannelID == nil || *state.ChannelID != channelID {
+			continue
+		}
+		if botID != 0 && state.UserID == botID {
+			continue
+		}
+		if isBot, ok := c.botUsers.Get(state.UserID); ok {
+			if !isBot {
+				knownHumans++
+			}
+			continue
+		}
+		if member, ok := c.raw.Caches.Member(guildID, state.UserID); ok {
+			c.botUsers.Set(state.UserID, member.User.Bot)
+			if !member.User.Bot {
+				knownHumans++
+			}
+			continue
+		}
+		unknownUsers = append(unknownUsers, state.UserID)
+	}
+	return knownHumans, unknownUsers
+}
+
+func (c *Client) scheduleResolveUnknownMembers(guildID, channelID snowflake.ID, userIDs []snowflake.ID) {
+	if c.lookupMemberBotFn == nil || len(userIDs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return
+	}
+	if _, inFlight := c.resolvingMembers[guildID]; inFlight {
+		c.mu.Unlock()
+		return
+	}
+	c.resolvingMembers[guildID] = struct{}{}
+	c.asyncWG.Add(1)
+	c.mu.Unlock()
+
+	if len(userIDs) > unknownMemberLookupLimit {
+		userIDs = userIDs[:unknownMemberLookupLimit]
+	}
+
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.resolvingMembers, guildID)
+			c.mu.Unlock()
+			c.asyncWG.Done()
+		}()
+		ctx, cancel := c.closingContext(unknownMemberLookupWait)
+		defer cancel()
+
+		resolvedAny := false
+		for _, uid := range userIDs {
+			if ctx.Err() != nil {
+				break
+			}
+			isBot, err := c.lookupMemberBotFn(ctx, guildID, uid)
+			if err != nil {
+				continue
+			}
+			c.botUsers.Set(uid, isBot)
+			resolvedAny = true
+		}
+		if resolvedAny && !c.isClosing() {
+			if sess, ok := c.sessions.Get(guildID); ok && isSessionStateActive(sess.State()) && c.activeVoiceChannelID(guildID, sess) == channelID {
+				c.evaluateEmptyChannel(guildID)
+			}
 		}
 	}()
+}
+
+func (c *Client) ensureEmptyChannelTimer(guildID, channelID snowflake.ID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return
+	}
+	if existing, ok := c.emptyTimers[guildID]; ok {
+		if existing.channelID == channelID {
+			return
+		}
+		if existing.timer != nil {
+			existing.timer.Stop()
+		}
+	}
+	c.nextTimerGen++
+	gen := c.nextTimerGen
+	entry := &emptyChannelTimer{
+		channelID: channelID,
+		gen:       gen,
+	}
+	entry.timer = time.AfterFunc(c.emptyChannelGracePeriod, func() {
+		c.onEmptyChannelTimerFired(guildID, channelID, gen)
+	})
+	c.emptyTimers[guildID] = entry
+}
+
+func (c *Client) cancelEmptyChannelTimer(guildID snowflake.ID) {
+	c.mu.Lock()
+	entry, ok := c.emptyTimers[guildID]
+	if ok {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(c.emptyTimers, guildID)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) onEmptyChannelTimerFired(guildID, expectedChannelID snowflake.ID, gen uint64) {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return
+	}
+	entry, ok := c.emptyTimers[guildID]
+	if !ok || entry.gen != gen || entry.channelID != expectedChannelID {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.emptyTimers, guildID)
+	c.asyncWG.Add(1)
+	c.mu.Unlock()
+
+	defer c.asyncWG.Done()
+	c.autoLeaveEmptyChannel(guildID, expectedChannelID)
+}
+
+func (c *Client) autoLeaveEmptyChannel(guildID, expectedChannelID snowflake.ID) {
+	unlock := c.guildLock(guildID)
+	defer unlock()
+
+	if c.isClosing() || c.sessions == nil {
+		return
+	}
+	sess, ok := c.sessions.Get(guildID)
+	if !ok || !isSessionStateActive(sess.State()) {
+		return
+	}
+	if c.activeVoiceChannelID(guildID, sess) != expectedChannelID {
+		return
+	}
+	knownHumans, unknownUsers := c.inspectChannelOccupants(guildID, expectedChannelID, c.BotUserID())
+	if knownHumans > 0 || len(unknownUsers) > 0 {
+		return
+	}
+
+	c.logger.Info("leaving empty voice channel after grace period",
+		slog.Uint64("guild_id", uint64(guildID)),
+		slog.Uint64("channel_id", uint64(expectedChannelID)),
+	)
+
+	leaveCtx, leaveCancel := c.closingContext(10 * time.Second)
+	defer leaveCancel()
+
+	executeGuildLeaveCleanup(
+		leaveCtx,
+		c,
+		guildID,
+		c.playback,
+		c.Leave,
+		func() {
+			if c.onExternalDisconnect != nil {
+				c.onExternalDisconnect(guildID)
+			}
+		},
+		func() {
+			if c.onExternalDisconnectCleanupPending != nil {
+				c.onExternalDisconnectCleanupPending(guildID)
+			}
+		},
+	)
+}
+
+func (c *Client) closingContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-c.closingCh:
+			cancel()
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
 }
 
 func (c *Client) onInteractionCreate(e *events.ApplicationCommandInteractionCreate) {

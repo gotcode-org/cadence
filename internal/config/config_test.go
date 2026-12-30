@@ -113,15 +113,16 @@ media:
 	}
 
 	env := map[string]string{
-		"CADENCE_CONFIG":                   yamlPath,
-		"CADENCE_DISCORD_TOKEN":            "env-synthetic-token",
-		"CADENCE_LOG_LEVEL":                "error",
-		"CADENCE_OBS_LISTEN_ADDR":          "127.0.0.1:9292",
-		"CADENCE_SHUTDOWN_TIMEOUT":         "20s",
-		"CADENCE_VOICE_CLOSE_TIMEOUT":      "6s",
-		"CADENCE_VOICE_DAVE_READY_TIMEOUT": "18s",
-		"CADENCE_MEDIA_FFMPEG_PATH":        "/opt/bin/ffmpeg",
-		"CADENCE_MEDIA_FFPROBE_PATH":       "/opt/bin/ffprobe",
+		"CADENCE_CONFIG":                           yamlPath,
+		"CADENCE_DISCORD_TOKEN":                    "env-synthetic-token",
+		"CADENCE_LOG_LEVEL":                        "error",
+		"CADENCE_OBS_LISTEN_ADDR":                  "127.0.0.1:9292",
+		"CADENCE_SHUTDOWN_TIMEOUT":                 "20s",
+		"CADENCE_VOICE_CLOSE_TIMEOUT":              "6s",
+		"CADENCE_VOICE_DAVE_READY_TIMEOUT":         "18s",
+		"CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD": "45s",
+		"CADENCE_MEDIA_FFMPEG_PATH":                "/opt/bin/ffmpeg",
+		"CADENCE_MEDIA_FFPROBE_PATH":               "/opt/bin/ffprobe",
 	}
 	getenv := func(k string) string { return env[k] }
 
@@ -163,6 +164,9 @@ media:
 	}
 	if cfg.Voice.DAVERecoveryTimeout != 8*time.Second {
 		t.Fatalf("Voice.DAVERecoveryTimeout = %s, want yaml value 8s", cfg.Voice.DAVERecoveryTimeout)
+	}
+	if cfg.Voice.EmptyChannelGracePeriod != 45*time.Second {
+		t.Fatalf("Voice.EmptyChannelGracePeriod = %s, want env override 45s", cfg.Voice.EmptyChannelGracePeriod)
 	}
 	if cfg.Media.RootDir != mediaDir {
 		t.Fatalf("Media.RootDir = %q, want %q", cfg.Media.RootDir, mediaDir)
@@ -271,6 +275,14 @@ func TestLoadValidationErrors(t *testing.T) {
 		{
 			name: "NegativeVoiceDAVERecoveryTimeout",
 			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_DAVE_RECOVERY_TIMEOUT": "-1s"},
+		},
+		{
+			name: "NegativeVoiceEmptyChannelGracePeriod",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD": "-1s"},
+		},
+		{
+			name: "InvalidEmptyChannelGracePeriodEnv",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD": "not-a-duration"},
 		},
 		{
 			name: "InvalidDurationEnv",
@@ -478,5 +490,29 @@ observability:
 				t.Fatalf("error %q did not preserve original path %q", err.Error(), tc.path)
 			}
 		})
+	}
+}
+
+func TestEmptyChannelGracePeriodDefaultAndZero(t *testing.T) {
+	def := Default()
+	if def.Voice.EmptyChannelGracePeriod != 30*time.Second {
+		t.Fatalf("Default().Voice.EmptyChannelGracePeriod = %s, want 30s", def.Voice.EmptyChannelGracePeriod)
+	}
+
+	cfg, err := Load(nil, func(k string) string {
+		switch k {
+		case "CADENCE_DISCORD_TOKEN":
+			return "tok"
+		case "CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD":
+			return "0s"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load() with 0s grace period failed: %v", err)
+	}
+	if cfg.Voice.EmptyChannelGracePeriod != 0 {
+		t.Fatalf("Voice.EmptyChannelGracePeriod = %s, want 0", cfg.Voice.EmptyChannelGracePeriod)
 	}
 }

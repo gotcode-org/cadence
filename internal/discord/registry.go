@@ -62,17 +62,18 @@ type IdentitySpec struct {
 
 // RegistryOptions configures a multi-identity BotRegistry.
 type RegistryOptions struct {
-	Identities    []IdentitySpec
-	Version       string
-	Logger        *slog.Logger
-	Metrics       *observe.Metrics
-	Voice         voice.ManagerOptions
-	DAVE          dave.FactoryOptions
-	MediaRootDir  string
-	FFmpegPath    string
-	FFprobePath   string
-	ClientFactory func(ClientOptions) (*Client, error)
-	DAVEFactory   func(dave.FactoryOptions) (*dave.Factory, error)
+	Identities              []IdentitySpec
+	Version                 string
+	Logger                  *slog.Logger
+	Metrics                 *observe.Metrics
+	Voice                   voice.ManagerOptions
+	DAVE                    dave.FactoryOptions
+	EmptyChannelGracePeriod time.Duration
+	MediaRootDir            string
+	FFmpegPath              string
+	FFprobePath             string
+	ClientFactory           func(ClientOptions) (*Client, error)
+	DAVEFactory             func(dave.FactoryOptions) (*dave.Factory, error)
 }
 
 // ======================================================================================
@@ -307,6 +308,7 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 
 	tokens := make([]string, 0, len(opts.Identities))
 	seen := make(map[string]struct{}, len(opts.Identities))
+
 	for _, spec := range opts.Identities {
 		id := strings.TrimSpace(spec.ID)
 		if id == "" {
@@ -334,6 +336,13 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 	mediaRoot := strings.TrimSpace(opts.MediaRootDir)
 	if mediaRoot != "" {
 		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.FFprobePath, opts.Version)
+	}
+
+	var guildLock func(snowflake.ID) func()
+	if reg.router != nil {
+		guildLock = reg.router.locks.Lock
+	} else {
+		guildLock = newGuildLockTable().Lock
 	}
 
 	for _, spec := range opts.Identities {
@@ -371,6 +380,8 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 			VoiceConnFactory:        spec.VoiceConnFactory,
 			MediaRootDir:            mediaRoot,
 			FFmpegPath:              opts.FFmpegPath,
+			EmptyChannelGracePeriod: opts.EmptyChannelGracePeriod,
+			GuildLock:               guildLock,
 			DisableMetricsCallbacks: true,
 			OnExternalDisconnect: func(guildID snowflake.ID) {
 				reg.allocator.Release(guildID, id)

@@ -47,21 +47,22 @@ import (
 const Redacted = "[REDACTED]"
 
 const (
-	defaultShutdownTimeout            = 10 * time.Second
-	defaultDiscordConnectTimeout      = 15 * time.Second
-	defaultVoiceCloseTimeout          = 3 * time.Second
-	defaultVoiceDetachTimeout         = 250 * time.Millisecond
-	defaultVoiceMoveDisconnectTimeout = 3 * time.Second
-	defaultVoiceDAVEReadyTimeout      = 15 * time.Second
-	defaultVoiceDAVERecoveryTimeout   = 10 * time.Second
-	defaultLogLevel                   = "info"
-	defaultLogFormat                  = "json"
-	defaultObsListenAddr              = "127.0.0.1:9090"
-	defaultObsHealthPath              = "/healthz"
-	defaultObsReadyPath               = "/readyz"
-	defaultObsMetricsPath             = "/metrics"
-	defaultReadHeaderTimeout          = 5 * time.Second
-	defaultMediaFFmpegPath            = "ffmpeg"
+	defaultShutdownTimeout              = 10 * time.Second
+	defaultDiscordConnectTimeout        = 15 * time.Second
+	defaultVoiceCloseTimeout            = 3 * time.Second
+	defaultVoiceDetachTimeout           = 250 * time.Millisecond
+	defaultVoiceMoveDisconnectTimeout   = 3 * time.Second
+	defaultVoiceDAVEReadyTimeout        = 15 * time.Second
+	defaultVoiceDAVERecoveryTimeout     = 10 * time.Second
+	defaultVoiceEmptyChannelGracePeriod = 30 * time.Second
+	defaultLogLevel                     = "info"
+	defaultLogFormat                    = "json"
+	defaultObsListenAddr                = "127.0.0.1:9090"
+	defaultObsHealthPath                = "/healthz"
+	defaultObsReadyPath                 = "/readyz"
+	defaultObsMetricsPath               = "/metrics"
+	defaultReadHeaderTimeout            = 5 * time.Second
+	defaultMediaFFmpegPath              = "ffmpeg"
 )
 
 // ErrInvalidConfig indicates that configuration loading or validation failed.
@@ -169,11 +170,12 @@ func (c DiscordConfig) ResolvedIdentities() []IdentityConfig {
 // ======================================================================================
 // VoiceConfig holds Discord voice session and DAVE lifecycle timeout settings.
 type VoiceConfig struct {
-	CloseTimeout          time.Duration `yaml:"close_timeout"`
-	DetachTimeout         time.Duration `yaml:"detach_timeout"`
-	MoveDisconnectTimeout time.Duration `yaml:"move_disconnect_timeout"`
-	DAVEReadyTimeout      time.Duration `yaml:"dave_ready_timeout"`
-	DAVERecoveryTimeout   time.Duration `yaml:"dave_recovery_timeout"`
+	CloseTimeout            time.Duration `yaml:"close_timeout"`
+	DetachTimeout           time.Duration `yaml:"detach_timeout"`
+	MoveDisconnectTimeout   time.Duration `yaml:"move_disconnect_timeout"`
+	DAVEReadyTimeout        time.Duration `yaml:"dave_ready_timeout"`
+	DAVERecoveryTimeout     time.Duration `yaml:"dave_recovery_timeout"`
+	EmptyChannelGracePeriod time.Duration `yaml:"empty_channel_grace_period"`
 }
 
 // LoggingConfig holds structured logging configuration.
@@ -246,11 +248,12 @@ func Default() Config {
 			ConnectTimeout: defaultDiscordConnectTimeout,
 		},
 		Voice: VoiceConfig{
-			CloseTimeout:          defaultVoiceCloseTimeout,
-			DetachTimeout:         defaultVoiceDetachTimeout,
-			MoveDisconnectTimeout: defaultVoiceMoveDisconnectTimeout,
-			DAVEReadyTimeout:      defaultVoiceDAVEReadyTimeout,
-			DAVERecoveryTimeout:   defaultVoiceDAVERecoveryTimeout,
+			CloseTimeout:            defaultVoiceCloseTimeout,
+			DetachTimeout:           defaultVoiceDetachTimeout,
+			MoveDisconnectTimeout:   defaultVoiceMoveDisconnectTimeout,
+			DAVEReadyTimeout:        defaultVoiceDAVEReadyTimeout,
+			DAVERecoveryTimeout:     defaultVoiceDAVERecoveryTimeout,
+			EmptyChannelGracePeriod: defaultVoiceEmptyChannelGracePeriod,
 		},
 		Logging: LoggingConfig{
 			Level:  defaultLogLevel,
@@ -290,6 +293,7 @@ func (c Config) LogValue() slog.Value {
 			slog.Duration("move_disconnect_timeout", c.Voice.MoveDisconnectTimeout),
 			slog.Duration("dave_ready_timeout", c.Voice.DAVEReadyTimeout),
 			slog.Duration("dave_recovery_timeout", c.Voice.DAVERecoveryTimeout),
+			slog.Duration("empty_channel_grace_period", c.Voice.EmptyChannelGracePeriod),
 		),
 		slog.Group("logging",
 			slog.String("level", strings.ToLower(strings.TrimSpace(c.Logging.Level))),
@@ -560,6 +564,13 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.Voice.DAVERecoveryTimeout = d
 	}
+	if v := getenv("CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD: %w", ErrInvalidConfig, err)
+		}
+		cfg.Voice.EmptyChannelGracePeriod = d
+	}
 	if v := getenv("CADENCE_MEDIA_ROOT_DIR"); v != "" {
 		cfg.Media.RootDir = strings.TrimSpace(v)
 	}
@@ -627,6 +638,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Voice.DAVERecoveryTimeout < 0 {
 		return fmt.Errorf("%w: voice.dave_recovery_timeout must be non-negative, got %s", ErrInvalidConfig, c.Voice.DAVERecoveryTimeout)
+	}
+	if c.Voice.EmptyChannelGracePeriod < 0 {
+		return fmt.Errorf("%w: voice.empty_channel_grace_period must be non-negative, got %s", ErrInvalidConfig, c.Voice.EmptyChannelGracePeriod)
 	}
 
 	if _, err := c.Logging.SlogLevel(); err != nil {

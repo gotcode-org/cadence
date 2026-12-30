@@ -188,11 +188,12 @@ func runWithFactories(
 				Logger:                logger,
 			},
 		},
-		MediaRootDir:  cfg.Media.RootDir,
-		FFmpegPath:    cfg.Media.FFmpegPath,
-		FFprobePath:   cfg.Media.FFprobePath,
-		ClientFactory: newClient,
-		DAVEFactory:   newDAVE,
+		MediaRootDir:            cfg.Media.RootDir,
+		FFmpegPath:              cfg.Media.FFmpegPath,
+		FFprobePath:             cfg.Media.FFprobePath,
+		EmptyChannelGracePeriod: cfg.Voice.EmptyChannelGracePeriod,
+		ClientFactory:           newClient,
+		DAVEFactory:             newDAVE,
 	})
 	if err != nil {
 		logger.Error("failed to initialize discord bot registry", slog.Any("err", err))

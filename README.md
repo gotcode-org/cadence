@@ -140,7 +140,7 @@ make security-clean   # Remove generated .venv/, .pre-commit-cache/, and .tools/
 Prefix commands require **Message Content Intent**; equivalent slash commands are registered globally on startup.
 
 - **Playback:** `!play <local-file>` (`/play`), `!np` / `!nowplaying` (`/nowplaying`), `!queue` (`/queue`), `!skip` (`/skip`), `!pause` (`/pause`), `!resume` (`/resume`), `!clear` (`/clear`), `!stop` (`/stop`)
-- **Voice:** `!join`, `!leave` (`/leave`)
+- **Voice:** `!join`, `!leave` (`/leave`) — Cadence also automatically stops playback, clears the queue, and leaves after `CADENCE_VOICE_EMPTY_CHANNEL_GRACE_PERIOD` (default `30s`, `0s` disables) when no human users remain in its voice channel.
 - **General:** `!help [topic]` (`/help`), `!version`
 
 ## Docker Deployment

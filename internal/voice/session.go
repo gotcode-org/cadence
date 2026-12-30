@@ -461,6 +461,14 @@ func (s *GuildSession) GuildID() snowflake.ID {
 	return s.guildID
 }
 
+// ChannelID returns the currently assigned voice channel snowflake ID.
+func (s *GuildSession) ChannelID() snowflake.ID {
+	s.mu.Lock()
+	ch := s.channelID
+	s.mu.Unlock()
+	return ch
+}
+
 // State returns the current connectivity lifecycle state.
 func (s *GuildSession) State() SessionState {
 	s.mu.Lock()

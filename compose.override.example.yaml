@@ -1,0 +1,10 @@
+# Local development Compose override example.
+# Copy to compose.override.yaml (untracked) or pass explicitly with:
+#   docker compose -f compose.yaml -f compose.override.example.yaml up -d
+#
+# Replaces the external cadence_media volume with a local ./media bind mount
+# while preserving the persistent cadence_data named volume for /data.
+services:
+  cadence:
+    volumes:
+      - ./media:/media:ro

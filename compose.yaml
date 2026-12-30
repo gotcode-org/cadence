@@ -16,9 +16,9 @@ services:
       CADENCE_STORAGE_BACKUP_RETENTION: ${CADENCE_STORAGE_BACKUP_RETENTION:-7}
       CADENCE_STORAGE_BUSY_TIMEOUT: ${CADENCE_STORAGE_BUSY_TIMEOUT:-5s}
     volumes:
-      - ${CADENCE_HOST_MEDIA_DIR:-./media}:/media:ro
-      - ${CADENCE_HOST_DATA_DIR:-./data}:/data
-    user: "10001:10001"
+      - cadence_media:/media:ro
+      - cadence_data:/data
+    user: "${CADENCE_UID:-10001}:${CADENCE_GID:-10001}"
     init: true
     stop_grace_period: 15s
     restart: unless-stopped
@@ -28,3 +28,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+volumes:
+  cadence_data:
+    name: ${CADENCE_DATA_VOLUME:-cadence_data}
+  cadence_media:
+    external: true
+    name: ${CADENCE_MEDIA_VOLUME:-cadence_media}

@@ -166,24 +166,17 @@ Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `
 
 ### Setup
 
-1. Copy `env.sample` to `.env` (`.env` is ignored by Git and `.dockerignore`) and edit `.env` to supply your own Discord bot token and host media directory before starting Compose:
+1. Copy `env.sample` to `.env` (`.env` is ignored by Git and `.dockerignore`) and configure your Discord credentials and runtime settings:
 
    ```sh
    cp env.sample .env
    ```
 
-   At minimum, set `CADENCE_DISCORD_TOKEN` and `CADENCE_HOST_MEDIA_DIR` in `.env`.
+   Edit `.env` to set your Discord bot token(s) (`CADENCE_DISCORD_IDENTITIES_*` for multi-identity or `CADENCE_DISCORD_TOKEN` for single-bot), `CADENCE_UID`/`CADENCE_GID` (numeric UID/GID, defaulting to `10001:10001`), and volume names (`CADENCE_MEDIA_VOLUME`, `CADENCE_DATA_VOLUME`). Cadence always runs as a non-root numeric `UID:GID` via Compose `user:` without a root entrypoint.
 
-2. Ensure the host media directory and files are readable and traversable by container UID/GID `10001` (for example, `chmod -R a+rX /path/to/your/media` or `chown -R 10001:10001 /path/to/your/media`). The media directory is mounted read-only at `/media:ro` and may point to a read-only NAS mount. Media files are external runtime data (ignored by Git and `.dockerignore`) and are not included in the container image.
+2. Provision the external read-only media volume (`cadence_media` by default) before starting Compose, or use the local development override (`compose.override.example.yaml`) if mounting `./media` directly. See [External NFS Media Volume](#external-nfs-media-volume) and [Local Development Override](#local-development-override).
 
-3. Create the persistent host data directory and assign ownership to UID/GID `10001` before first startup:
-
-   ```sh
-   mkdir -p ./data
-   chown -R 10001:10001 ./data
-   ```
-
-   Compose enables persistent SQLite storage by default (`CADENCE_STORAGE_DATA_DIR=/data`, `CADENCE_STORAGE_BACKUP_DIR=/data/backups`), so per-server `GuildSettings` (`!settings` / `/settings`) and `cadence backup` / `cadence restore` are active out of the box. Under `/data`, Cadence stores `cadence.db`, WAL sidecars (`cadence.db-wal`, `cadence.db-shm`), `cadence.db.lock`, and verified backups in `/data/backups/`. If `/data` is missing or unwritable by `10001:10001`, Cadence fails fast at startup rather than falling back to ephemeral storage. Because SQLite WAL mode and `flock` require a local POSIX filesystem, place `CADENCE_HOST_DATA_DIR` (and any custom `CADENCE_STORAGE_DATA_DIR` or `CADENCE_STORAGE_BACKUP_DIR` overrides) on persistent local storage rather than an NFS/SMB NAS share.
+3. If you changed `CADENCE_UID` or `CADENCE_GID` from `10001:10001`, initialize `/data` volume ownership before starting Cadence (see [UID/GID Ownership Management](#uidgid-ownership-management)). With default `10001:10001`, Docker initializes a fresh `cadence_data` volume with matching ownership automatically.
 
 ### Build, Run, Logs, and Shutdown
 
@@ -196,10 +189,11 @@ docker compose up -d --build
 # Build and start with an explicit version embedded for !version
 VERSION=v0.1.0 docker compose up -d --build
 
-# Follow structured logs
+# Check container status and follow structured logs
+docker compose ps
 docker compose logs -f cadence
 
-# Graceful shutdown (sends SIGTERM; stop_grace_period is 15s)
+# Graceful shutdown (sends SIGTERM; stop_grace_period is 15s; preserves named volumes)
 docker compose down
 ```
 
@@ -209,6 +203,140 @@ Observability endpoints listen on `127.0.0.1:9090` inside the container and are 
 
 - `/healthz`: Process liveness (used by the Compose `healthcheck`; returns `200 OK` while the HTTP server is alive).
 - `/readyz`: Application readiness (returns `200 OK` when Discord gateways are ready and enabled SQLite storage passes its health check, and `503 Service Unavailable` during startup, reconnects, storage unavailability, or shutdown).
+
+Verify both inside the running container:
+
+```sh
+docker compose exec cadence wget -qO- http://127.0.0.1:9090/healthz
+docker compose exec cadence wget -qO- http://127.0.0.1:9090/readyz
+```
+
+### External NFS Media Volume
+
+`compose.yaml` mounts `${CADENCE_MEDIA_VOLUME:-cadence_media}` read-only at `/media` (`cadence_media:/media:ro`) and declares it `external: true`. The volume is managed independently of the Cadence Compose project and **must exist before running `docker compose up`** (Compose does not create it or silently fall back to `./media`).
+
+Example provisioning an NFSv4 read-only volume with Docker's local driver:
+
+```sh
+docker volume create \
+  --driver local \
+  --opt type=nfs \
+  --opt "o=addr=<nas-ip>,ro,nfsvers=4" \
+  --opt "device=:/export/music" \
+  cadence_media
+```
+
+NFS permission notes:
+- Set `CADENCE_UID` and `CADENCE_GID` in `.env` to a numeric identity permitted to traverse directories and read files on the NFS export.
+- NFS server settings such as `root_squash`, `all_squash`, export ACLs, and mapped identities affect container access; changing `CADENCE_UID`/`CADENCE_GID` does not alter ownership on the NFS server.
+- Mounting `/media:ro` inside Cadence prevents container writes but does not replace proper NFS server-side read permissions.
+
+### Persistent Database Volume
+
+`compose.yaml` mounts the Compose-managed named volume `cadence_data` (configurable via `CADENCE_DATA_VOLUME`) at `/data` using Docker's default local volume driver, with storage enabled by default (`CADENCE_STORAGE_DATA_DIR=/data`, `CADENCE_STORAGE_BACKUP_DIR=/data/backups`).
+
+Under `/data`, Cadence stores:
+- `cadence.db` (SQLite database)
+- `cadence.db-wal` and `cadence.db-shm` (WAL sidecars)
+- `cadence.db.lock` (cross-process advisory lockfile)
+- `/data/backups/` (verified SQLite backups)
+
+Operational requirements:
+- Keep `cadence_data` on local POSIX storage suitable for SQLite WAL and cross-process `flock`; **never** place the SQLite database volume on NFS or SMB.
+- `docker compose down` preserves named volumes, whereas `docker compose down -v` removes Compose-managed named volumes—do not run `down -v` casually, and never delete `cadence_data` as a routine troubleshooting step.
+
+### UID/GID Ownership Management
+
+The image creates `/data` owned by `10001:10001`, so a newly created `cadence_data` volume receives `10001:10001` ownership automatically on first use. Changing `CADENCE_UID` or `CADENCE_GID` does **not** automatically re-own an existing (or already-initialized) volume. If `/data` is not writable by the configured `UID:GID`, Cadence fails fast at startup rather than silently disabling storage.
+
+When using a custom `CADENCE_UID`/`CADENCE_GID`, run this one-time initialization/re-ownership procedure while Cadence is stopped:
+
+```sh
+docker compose stop cadence
+docker compose run --rm --no-deps --user 0:0 --entrypoint chown cadence -R "${CADENCE_UID}:${CADENCE_GID}" /data
+docker compose up -d
+```
+
+Note that `${CADENCE_UID}` and `${CADENCE_GID}` in the `chown` arguments are expanded by your host shell, and values defined only in Compose's `.env` file are not automatically exported into the shell—either export both variables first or substitute the numeric UID/GID directly (for example, `1000:1000`).
+
+Then verify readiness via `/readyz`. Note that `chown -R` recursively updates ownership of everything under `/data`, including `/data/backups`; always stop Cadence before running it.
+
+### Backup Integration
+
+Create a consistent, verified online backup at any time using Cadence's SQLite-aware backup command:
+
+```sh
+docker compose exec cadence cadence backup
+```
+
+This writes a verified backup file into `/data/backups/` and applies `CADENCE_STORAGE_BACKUP_RETENTION`.
+
+An external backup container can mount `cadence_data:/data:ro` to archive **completed** backup files from `/data/backups/` to an off-host destination. Do **not** copy `/data/cadence.db` directly while Cadence is running—even a read-only mount does not make a raw file copy of a live WAL-mode database consistent—and never modify or delete Cadence's live database, lockfile, or WAL files from an external tool.
+
+### Restore Procedure
+
+Restoring requires stopping Cadence so the cross-process database lock is released (never run restore concurrently with the running bot or manually overwrite a live SQLite file):
+
+```sh
+# 1. Identify a verified backup under /data/backups/
+docker compose exec cadence ls -la /data/backups
+
+# 2. Stop Cadence, run offline restore, and restart
+docker compose stop cadence
+docker compose run --rm --no-deps cadence restore -backup /data/backups/<backup-file>
+docker compose up -d
+
+# 3. Verify /healthz and /readyz
+docker compose exec cadence wget -qO- http://127.0.0.1:9090/readyz
+```
+
+### Migrating from Bind-Mount Deployments
+
+Previous deployments mounted host directories `./data:/data` and `./media:/media:ro`. The current `compose.yaml` uses the `cadence_data` named volume and the external `cadence_media` volume. To migrate safely without losing data:
+
+1. Create an online backup while the old deployment is running (recommended):
+   ```sh
+   docker compose exec cadence cadence backup
+   ```
+2. Stop the existing deployment cleanly so SQLite and its WAL/lock files are quiescent:
+   ```sh
+   docker compose down
+   ```
+3. Provision the external `cadence_media` volume (see [External NFS Media Volume](#external-nfs-media-volume)) or prepare `compose.override.example.yaml` if keeping `./media`.
+4. Create the named database volume and copy your existing `./data` contents into it while Cadence is stopped (preserving original `./data` untouched):
+   ```sh
+   docker volume create cadence_data
+   # Default 10001:10001:
+   docker run --rm -v "$(pwd)/data:/src:ro" -v cadence_data:/dst debian:bookworm-slim \
+     sh -c 'cp -a /src/. /dst/ && chown -R 10001:10001 /dst'
+   # Or, if using custom CADENCE_UID / CADENCE_GID:
+   # docker run --rm -v "$(pwd)/data:/src:ro" -v cadence_data:/dst debian:bookworm-slim \
+   #   sh -c "cp -a /src/. /dst/ && chown -R ${CADENCE_UID}:${CADENCE_GID} /dst"
+   ```
+5. Update `.env` (from `env.sample`), start the new deployment (`docker compose up -d --build`), and verify `/healthz`, `/readyz`, and persisted server settings (`!settings` / `/settings`).
+6. Keep the original `./data` directory intact until migration is verified. Note that reverting `compose.yaml` alone will not carry back changes written to `cadence_data` after cutover; to roll back with post-cutover data, take a backup or copy from `cadence_data` while stopped.
+
+### Local Development Override
+
+`compose.override.example.yaml` is intentionally named as an example so Docker Compose does not load it automatically. To use a local `./media:/media:ro` bind mount during development while keeping persistent SQLite storage on `cadence_data`:
+
+```sh
+docker compose -f compose.yaml -f compose.override.example.yaml --env-file .env up -d
+```
+
+### Docker Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CADENCE_UID` | `10001` | Runtime numeric UID |
+| `CADENCE_GID` | `10001` | Runtime numeric GID |
+| `CADENCE_DATA_VOLUME` | `cadence_data` | Named SQLite database volume |
+| `CADENCE_MEDIA_VOLUME` | `cadence_media` | External read-only media volume |
+| `CADENCE_STORAGE_DATA_DIR` | `/data` | SQLite storage directory |
+| `CADENCE_STORAGE_DB_PATH` | *(empty)* | Optional explicit database file path override |
+| `CADENCE_STORAGE_BACKUP_DIR` | `/data/backups` | Verified backup destination |
+| `CADENCE_STORAGE_BACKUP_RETENTION` | `7` | Retained backup count (`0` keeps all) |
+| `CADENCE_STORAGE_BUSY_TIMEOUT` | `5s` | SQLite busy timeout |
 
 The repository will document implementation status, development
 practices, architecture, and future plans as those materials are

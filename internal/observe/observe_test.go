@@ -21,7 +21,10 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -280,5 +283,130 @@ func TestDynamicReadinessAndGatewayMetrics(t *testing.T) {
 		if !strings.Contains(vText, want) {
 			t.Fatalf("/metrics missing voice metric %q:\n%s", want, vText)
 		}
+	}
+}
+
+func scrapeMetrics(t *testing.T, m *Metrics) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	m.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+func TestStorageMetricsStatesAndCallbackReplacement(t *testing.T) {
+	m := NewMetrics("6.0.0-test")
+	m.storageProbeCacheTTL = time.Minute
+
+	// Disabled storage: enabled=0, healthy=0, schema_version=0.
+	out := scrapeMetrics(t, m)
+	for _, want := range []string{
+		`cadence_storage_enabled 0`,
+		`cadence_storage_healthy 0`,
+		`cadence_storage_schema_version 0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("disabled metrics missing %q:\n%s", want, out)
+		}
+	}
+
+	// Enabled & healthy storage.
+	m.SetStorageCheck(true, func(context.Context) (bool, int) {
+		return true, 3
+	})
+	out = scrapeMetrics(t, m)
+	for _, want := range []string{
+		`cadence_storage_enabled 1`,
+		`cadence_storage_healthy 1`,
+		`cadence_storage_schema_version 3`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("healthy metrics missing %q:\n%s", want, out)
+		}
+	}
+
+	// Callback replacement immediately invalidates cached probe.
+	m.SetStorageCheck(true, func(context.Context) (bool, int) {
+		return false, 0
+	})
+	out = scrapeMetrics(t, m)
+	for _, want := range []string{
+		`cadence_storage_enabled 1`,
+		`cadence_storage_healthy 0`,
+		`cadence_storage_schema_version 0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("unhealthy metrics missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestStorageMetricsConcurrencyCoalescingAndTimeout(t *testing.T) {
+	m := NewMetrics("6.0.0-test")
+	m.storageProbeTimeout = 50 * time.Millisecond
+	m.storageProbeCacheTTL = time.Second
+
+	// 1. Concurrent scrape storm coalesces onto 1 probe invocation.
+	var calls atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m.SetStorageCheck(true, func(context.Context) (bool, int) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return true, 1
+	})
+
+	const scrapes = 16
+	var wg sync.WaitGroup
+	for range scrapes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out := scrapeMetrics(t, m)
+			if !strings.Contains(out, `cadence_storage_healthy 1`) {
+				t.Errorf("unexpected scrape output:\n%s", out)
+			}
+		}()
+	}
+
+	<-started
+	// Metrics.mu must NOT be held during the blocked DB probe.
+	doneNonBlocking := make(chan struct{})
+	go func() {
+		m.SetReady(true)
+		m.RecordHTTPRequest("/healthz", "200")
+		close(doneNonBlocking)
+	}()
+	select {
+	case <-doneNonBlocking:
+	case <-time.After(time.Second):
+		t.Fatal("Metrics.mu blocked while storage probe was running")
+	}
+
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("probe calls during concurrent scrape storm = %d, want 1", got)
+	}
+
+	// 2. Hung probe honors bounded probe timeout and reports unhealthy.
+	m.SetStorageCheck(true, func(ctx context.Context) (bool, int) {
+		<-ctx.Done()
+		return false, 0
+	})
+	start := time.Now()
+	out := scrapeMetrics(t, m)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("hung probe took %v, expected bounded timeout near 50ms", elapsed)
+	}
+	if !strings.Contains(out, `cadence_storage_enabled 1`) || !strings.Contains(out, `cadence_storage_healthy 0`) {
+		t.Fatalf("timed-out probe output unexpected:\n%s", out)
 	}
 }

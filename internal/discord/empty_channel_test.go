@@ -18,9 +18,12 @@
 package discord
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -676,5 +679,139 @@ func TestBotUserCacheBoundedEviction(t *testing.T) {
 		if !ok || got != tc.bot {
 			t.Fatalf("Get(%d) = (%v, %v), want (%v, true)", tc.id, got, ok, tc.bot)
 		}
+	}
+}
+
+type fakeGuildSettingsStore struct {
+	mu      sync.Mutex
+	records map[string]GuildSettings
+	getErr  error
+	setErr  error
+}
+
+func newFakeGuildSettingsStore() *fakeGuildSettingsStore {
+	return &fakeGuildSettingsStore{
+		records: make(map[string]GuildSettings),
+	}
+}
+
+func (f *fakeGuildSettingsStore) GetGuildSettings(_ context.Context, guildID string) (GuildSettings, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return GuildSettings{}, false, f.getErr
+	}
+	gs, ok := f.records[guildID]
+	if !ok {
+		return GuildSettings{}, false, nil
+	}
+	return gs, true, nil
+}
+
+func (f *fakeGuildSettingsStore) SetEmptyChannelGraceMs(_ context.Context, guildID string, graceMs *int64) (GuildSettings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.setErr != nil {
+		return GuildSettings{}, f.setErr
+	}
+	gs := f.records[guildID]
+	if graceMs == nil {
+		gs.EmptyChannelGraceMs = nil
+	} else {
+		v := *graceMs
+		gs.EmptyChannelGraceMs = &v
+	}
+	gs.UpdatedAt = time.Now().UTC()
+	f.records[guildID] = gs
+	return gs, nil
+}
+
+func TestEmptyChannelGracePeriodPerGuildOverrideAndFallback(t *testing.T) {
+	const (
+		guildID snowflake.ID = 77701
+		botID   snowflake.ID = 99901
+	)
+	channelID := snowflake.ID(88801)
+	store := newFakeGuildSettingsStore()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	released := make(chan snowflake.ID, 1)
+	c := newEmptyChannelTestClient(t, botID, 60*time.Millisecond, func(g snowflake.ID) {
+		released <- g
+	})
+	defer func() { _ = c.Shutdown(context.Background()) }()
+	c.logger = logger
+	c.guildSettings = store
+
+	if err := c.Join(context.Background(), guildID, channelID); err != nil {
+		t.Fatalf("Join() error: %v", err)
+	}
+	simVoiceStateEvent(c, guildID, botID, &channelID, true)
+
+	// 1. Explicitly stored 0 disables auto-leave.
+	zero := int64(0)
+	_, _ = store.SetEmptyChannelGraceMs(context.Background(), guildID.String(), &zero)
+	c.evaluateEmptyChannel(guildID)
+	select {
+	case g := <-released:
+		t.Fatalf("unexpected release %d when guild empty_channel_grace_ms=0", g)
+	case <-time.After(110 * time.Millisecond):
+	}
+
+	// 2. Database error falls back to global default and rate-limits warning logs.
+	store.mu.Lock()
+	store.getErr = errors.New("sqlite busy")
+	store.mu.Unlock()
+	c.logGuildSettingsLookupError(guildID, errors.New("sqlite busy"))
+	c.logGuildSettingsLookupError(guildID, errors.New("sqlite busy"))
+	if count := strings.Count(logBuf.String(), "failed to load guild settings"); count != 1 {
+		t.Fatalf("rate-limited log count = %d, want 1\nlogs:\n%s", count, logBuf.String())
+	}
+
+	// 3. Clearing error and setting 25ms override triggers departure quickly.
+	store.mu.Lock()
+	store.getErr = nil
+	store.mu.Unlock()
+	shortMs := int64(25)
+	_, _ = store.SetEmptyChannelGraceMs(context.Background(), guildID.String(), &shortMs)
+	c.evaluateEmptyChannel(guildID)
+
+	select {
+	case g := <-released:
+		if g != guildID {
+			t.Fatalf("released guild = %d, want %d", g, guildID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected session to disconnect after per-guild 25ms grace period")
+	}
+}
+
+func TestEmptyChannelTimerReevaluationCancelsOnZero(t *testing.T) {
+	const (
+		guildID snowflake.ID = 77702
+		botID   snowflake.ID = 99902
+	)
+	channelID := snowflake.ID(88802)
+	store := newFakeGuildSettingsStore()
+	c := newEmptyChannelTestClient(t, botID, 120*time.Millisecond, nil)
+	defer func() { _ = c.Shutdown(context.Background()) }()
+	c.guildSettings = store
+
+	if err := c.Join(context.Background(), guildID, channelID); err != nil {
+		t.Fatalf("Join() error: %v", err)
+	}
+	simVoiceStateEvent(c, guildID, botID, &channelID, true)
+
+	// Timer should now be scheduled at 120ms. Update to 0 and re-evaluate immediately.
+	zero := int64(0)
+	_, _ = store.SetEmptyChannelGraceMs(context.Background(), guildID.String(), &zero)
+	c.evaluateEmptyChannel(guildID)
+
+	c.mu.Lock()
+	_, hasTimer := c.emptyTimers[guildID]
+	c.mu.Unlock()
+	if hasTimer {
+		t.Fatal("expected active empty-channel timer to be cancelled after setting grace to 0")
 	}
 }

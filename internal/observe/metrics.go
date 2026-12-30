@@ -18,6 +18,7 @@
 package observe
 
 import (
+	"context"
 	"net/http"
 	"runtime"
 	"sync"
@@ -27,6 +28,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+const (
+	defaultStorageProbeTimeout  = time.Second
+	defaultStorageProbeCacheTTL = time.Second
+)
+
+// StorageProbeFunc evaluates live storage health and schema version within ctx.
+type StorageProbeFunc func(ctx context.Context) (healthy bool, schemaVersion int)
 
 // Metrics owns an isolated Prometheus registry and core Cadence application metrics.
 //
@@ -48,6 +57,17 @@ type Metrics struct {
 	gatewayReadyFn   func() bool
 	gatewayLatencyFn func() time.Duration
 	voiceActiveCheck func() int
+	storageEnabled   bool
+	storageProbeFn   StorageProbeFunc
+	storageProbeGen  uint64
+
+	storageProbeTimeout  time.Duration
+	storageProbeCacheTTL time.Duration
+	storageProbeMu       sync.Mutex
+	storageCachedGen     uint64
+	storageCachedAt      time.Time
+	storageCachedHealthy bool
+	storageCachedSchema  int
 }
 
 // ======================================================================================
@@ -111,12 +131,14 @@ func NewMetrics(version string) *Metrics {
 	)
 
 	m := &Metrics{
-		registry:         reg,
-		buildInfo:        buildInfo,
-		httpRequests:     httpRequests,
-		gatewayEvents:    gatewayEvents,
-		voiceOperations:  voiceOperations,
-		voiceDisconnects: voiceDisconnects,
+		registry:             reg,
+		buildInfo:            buildInfo,
+		httpRequests:         httpRequests,
+		gatewayEvents:        gatewayEvents,
+		voiceOperations:      voiceOperations,
+		voiceDisconnects:     voiceDisconnects,
+		storageProbeTimeout:  defaultStorageProbeTimeout,
+		storageProbeCacheTTL: defaultStorageProbeCacheTTL,
 	}
 
 	appReady := prometheus.NewGaugeFunc(
@@ -159,6 +181,45 @@ func NewMetrics(version string) *Metrics {
 			return float64(m.activeVoiceSessions())
 		},
 	)
+	storageEnabled := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_storage_enabled",
+			Help: "Indicates whether persistent storage is enabled (1) or disabled (0).",
+		},
+		func() float64 {
+			enabled, _, _ := m.probeStorage()
+			if enabled {
+				return 1
+			}
+			return 0
+		},
+	)
+	storageHealthy := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_storage_healthy",
+			Help: "Indicates whether enabled persistent storage is healthy (1) or unhealthy/disabled (0).",
+		},
+		func() float64 {
+			enabled, healthy, _ := m.probeStorage()
+			if enabled && healthy {
+				return 1
+			}
+			return 0
+		},
+	)
+	storageSchemaVersion := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Name: "cadence_storage_schema_version",
+			Help: "Current applied SQLite schema migration version (0 when disabled or unavailable).",
+		},
+		func() float64 {
+			enabled, _, ver := m.probeStorage()
+			if !enabled || ver <= 0 {
+				return 0
+			}
+			return float64(ver)
+		},
+	)
 
 	reg.MustRegister(
 		buildInfo,
@@ -170,6 +231,9 @@ func NewMetrics(version string) *Metrics {
 		voiceSessionsActive,
 		voiceOperations,
 		voiceDisconnects,
+		storageEnabled,
+		storageHealthy,
+		storageSchemaVersion,
 	)
 	buildInfo.WithLabelValues(version, runtime.Version()).Set(1)
 
@@ -276,6 +340,59 @@ func (m *Metrics) SetVoiceSessionsCheck(fn func() int) {
 	m.mu.Lock()
 	m.voiceActiveCheck = fn
 	m.mu.Unlock()
+}
+
+// ======================================================================================
+// Metrics.SetStorageCheck
+// ======================================================================================
+// SetStorageCheck configures storage enabled state and the scrape-time storage probe.
+// Metrics.mu is never held while executing fn.
+func (m *Metrics) SetStorageCheck(enabled bool, fn StorageProbeFunc) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.storageEnabled = enabled
+	m.storageProbeFn = fn
+	m.storageProbeGen++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) probeStorage() (enabled, healthy bool, schemaVersion int) {
+	m.mu.RLock()
+	enabled = m.storageEnabled
+	fn := m.storageProbeFn
+	gen := m.storageProbeGen
+	timeout := m.storageProbeTimeout
+	ttl := m.storageProbeCacheTTL
+	m.mu.RUnlock()
+
+	if !enabled || fn == nil {
+		return enabled, false, 0
+	}
+	if timeout <= 0 {
+		timeout = defaultStorageProbeTimeout
+	}
+
+	m.storageProbeMu.Lock()
+	defer m.storageProbeMu.Unlock()
+
+	if m.storageCachedGen == gen && !m.storageCachedAt.IsZero() && ttl > 0 && time.Since(m.storageCachedAt) < ttl {
+		return true, m.storageCachedHealthy, m.storageCachedSchema
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	healthy, schemaVersion = fn(ctx)
+	if schemaVersion < 0 {
+		schemaVersion = 0
+	}
+	m.storageCachedGen = gen
+	m.storageCachedAt = time.Now()
+	m.storageCachedHealthy = healthy
+	m.storageCachedSchema = schemaVersion
+	return true, healthy, schemaVersion
 }
 
 // ======================================================================================

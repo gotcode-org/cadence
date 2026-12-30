@@ -189,6 +189,16 @@ func parsePlaybackCommand(content string) (cmd, arg string, ok bool) {
 		}
 		return "help", strings.TrimSpace(rest), true
 	}
+	if trimmed == "!settings" {
+		return "settings", "", true
+	}
+	if strings.HasPrefix(trimmed, "!settings") {
+		rest := strings.TrimPrefix(trimmed, "!settings")
+		if rest[0] != ' ' && rest[0] != '\t' {
+			return "", "", false
+		}
+		return "settings", strings.TrimSpace(rest), true
+	}
 	return "", "", false
 }
 
@@ -199,40 +209,44 @@ func parsePlaybackCommand(content string) (cmd, arg string, ok bool) {
 // and routes !join, !leave, !play, and !stop to the identity assigned to the caller's
 // voice channel.
 type CommandRouter struct {
-	registry     *BotRegistry
-	mediaRootDir string
-	ffmpegPath   string
-	version      string
-	dedupe       *messageDeduper
-	locks        *guildLockTable
+	registry                 *BotRegistry
+	mediaRootDir             string
+	ffmpegPath               string
+	version                  string
+	guildSettings            GuildSettingsStore
+	defaultEmptyChannelGrace time.Duration
+	dedupe                   *messageDeduper
+	locks                    *guildLockTable
 
 	// Testable seams for unit tests without live Discord REST or FFmpeg.
-	newPCMFn       func(ctx context.Context, path string, opts audio.FFmpegOptions) (audio.PCMFrameSource, error)
-	voiceStateFn   func(source *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool)
-	replyFn        func(source *Client, ctx context.Context, channelID snowflake.ID, content string)
-	replyPresFn    func(source *Client, ctx context.Context, channelID snowflake.ID, p ResponsePresentation)
-	joinFn         func(id *BotIdentity, ctx context.Context, guildID, channelID snowflake.ID) error
-	leaveFn        func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
-	setSourceFn    func(id *BotIdentity, ctx context.Context, guildID snowflake.ID, src audio.TrackSource) error
-	clearSrcFn     func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
-	sessionStateFn func(id *BotIdentity, guildID snowflake.ID) (voice.SessionState, snowflake.ID, bool)
-	playbackFn     func(id *BotIdentity) *PlaybackManager
-	probeMetaFn    func(ctx context.Context, path string) audio.TrackMetadata
-	respondFn      func(source *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error
-	respondPresFn  func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error
-	deferFn        func(source *Client, e *events.ApplicationCommandInteractionCreate) error
-	updateRespFn   func(source *Client, e *events.ApplicationCommandInteractionCreate, content string) error
-	updatePresFn   func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error
+	newPCMFn         func(ctx context.Context, path string, opts audio.FFmpegOptions) (audio.PCMFrameSource, error)
+	voiceStateFn     func(source *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool)
+	canManageGuildFn func(source *Client, guildID, userID snowflake.ID, member *disgodiscord.Member) bool
+	replyFn          func(source *Client, ctx context.Context, channelID snowflake.ID, content string)
+	replyPresFn      func(source *Client, ctx context.Context, channelID snowflake.ID, p ResponsePresentation)
+	joinFn           func(id *BotIdentity, ctx context.Context, guildID, channelID snowflake.ID) error
+	leaveFn          func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
+	setSourceFn      func(id *BotIdentity, ctx context.Context, guildID snowflake.ID, src audio.TrackSource) error
+	clearSrcFn       func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
+	sessionStateFn   func(id *BotIdentity, guildID snowflake.ID) (voice.SessionState, snowflake.ID, bool)
+	playbackFn       func(id *BotIdentity) *PlaybackManager
+	probeMetaFn      func(ctx context.Context, path string) audio.TrackMetadata
+	respondFn        func(source *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error
+	respondPresFn    func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error
+	deferFn          func(source *Client, e *events.ApplicationCommandInteractionCreate) error
+	updateRespFn     func(source *Client, e *events.ApplicationCommandInteractionCreate, content string) error
+	updatePresFn     func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error
 }
 
 type commandRequest struct {
-	Command       string
-	Arg           string
-	GuildID       snowflake.ID
-	TextChannelID snowflake.ID
-	AuthorID      snowflake.ID
-	AuthorName    string
-	IsSlash       bool
+	Command        string
+	Arg            string
+	GuildID        snowflake.ID
+	TextChannelID  snowflake.ID
+	AuthorID       snowflake.ID
+	AuthorName     string
+	CanManageGuild bool
+	IsSlash        bool
 }
 
 type commandOutcome struct {
@@ -260,6 +274,7 @@ func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, v
 			}
 			return source.VoiceState(guildID, userID)
 		},
+		canManageGuildFn: defaultCanManageGuild,
 		replyFn: func(source *Client, ctx context.Context, channelID snowflake.ID, content string) {
 			if source != nil {
 				source.Reply(ctx, channelID, content)
@@ -399,6 +414,7 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 	channelID := e.ChannelID
 	authorID := author.ID
 	authorName := effectiveMessageAuthorName(author, e.Message.Member)
+	canManage := r.canManageGuildFn(source, guildID, authorID, e.Message.Member)
 
 	go func() {
 		defer done()
@@ -406,13 +422,14 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 		defer unlock()
 
 		out := r.executeCommand(opCtx, source, commandRequest{
-			Command:       cmd,
-			Arg:           arg,
-			GuildID:       guildID,
-			TextChannelID: channelID,
-			AuthorID:      authorID,
-			AuthorName:    authorName,
-			IsSlash:       false,
+			Command:        cmd,
+			Arg:            arg,
+			GuildID:        guildID,
+			TextChannelID:  channelID,
+			AuthorID:       authorID,
+			AuthorName:     authorName,
+			CanManageGuild: canManage,
+			IsSlash:        false,
 		})
 		targetClient := replyClient(source, out.Target)
 		if out.Presentation != nil {
@@ -436,6 +453,17 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 		arg = strings.TrimSpace(data.String("file"))
 	case "help":
 		arg = strings.TrimSpace(data.String("topic"))
+	case "settings":
+		if data.SubCommandName != nil {
+			switch *data.SubCommandName {
+			case "show":
+				arg = "show"
+			case "empty-channel-grace":
+				arg = "empty-channel-grace " + strings.TrimSpace(data.String("duration"))
+			default:
+				arg = *data.SubCommandName
+			}
+		}
 	}
 
 	if cmd == "help" {
@@ -457,28 +485,40 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	guildID := *guildIDPtr
 	authorID := e.User().ID
 	authorName := effectiveInteractionUserName(e.User(), e.Member())
+	canManage := false
+	if member := e.Member(); member != nil {
+		canManage = member.Permissions.Has(disgodiscord.PermissionManageGuild) || member.Permissions.Has(disgodiscord.PermissionAdministrator)
+	}
+	if !canManage && source.raw != nil {
+		if guild, ok := source.raw.Caches.Guild(guildID); ok && guild.OwnerID == authorID {
+			canManage = true
+		}
+	}
 
 	req := commandRequest{
-		Command:       cmd,
-		Arg:           arg,
-		GuildID:       guildID,
-		TextChannelID: e.Channel().ID(),
-		AuthorID:      authorID,
-		AuthorName:    authorName,
-		IsSlash:       true,
+		Command:        cmd,
+		Arg:            arg,
+		GuildID:        guildID,
+		TextChannelID:  e.Channel().ID(),
+		AuthorID:       authorID,
+		AuthorName:     authorName,
+		CanManageGuild: canManage,
+		IsSlash:        true,
 	}
 
 	// Synchronous pre-validation before any deferred acknowledgement so validation errors
 	// are always delivered ephemerally.
-	if msg, failed := r.prevalidateSlash(source, req); failed {
-		pres := presentErrorReason("", "Command unavailable.", msg)
-		if msg == "Join a voice channel in this server first." || msg == "No bot identity is connected to your voice channel." || strings.HasPrefix(msg, "Usage:") {
-			pres = presentStatus(ToneError, "", msg)
+	if cmd != "settings" {
+		if msg, failed := r.prevalidateSlash(source, req); failed {
+			pres := presentErrorReason("", "Command unavailable.", msg)
+			if msg == "Join a voice channel in this server first." || msg == "No bot identity is connected to your voice channel." || strings.HasPrefix(msg, "Usage:") {
+				pres = presentStatus(ToneError, "", msg)
+			}
+			if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
+				source.logger.Warn("failed to send ephemeral validation response", slog.String("cmd", cmd), slog.Any("err", err))
+			}
+			return
 		}
-		if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
-			source.logger.Warn("failed to send ephemeral validation response", slog.String("cmd", cmd), slog.Any("err", err))
-		}
-		return
 	}
 
 	// Read-only snapshot commands acquire only gp.mu and respond immediately.
@@ -616,6 +656,9 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 	}
 	if req.Command == "version" {
 		return presentOutcome(nil, presentVersionReport(r.version, "", nil), false)
+	}
+	if req.Command == "settings" {
+		return r.runSettings(ctx, source, req)
 	}
 
 	vs, ok := r.voiceStateFn(source, req.GuildID, req.AuthorID)
@@ -1260,4 +1303,196 @@ func (h *commandHandler) executeStop(ctx context.Context, guildID, textChannelID
 		return
 	}
 	h.replyFn(ctx, textChannelID, wrapCodeBlock("Playback stopped."))
+}
+
+const maxEmptyChannelGrace = 24 * time.Hour
+
+func defaultCanManageGuild(source *Client, guildID, userID snowflake.ID, member *disgodiscord.Member) bool {
+	if source == nil || source.raw == nil || guildID == 0 || userID == 0 {
+		return false
+	}
+	guild, guildOK := source.raw.Caches.Guild(guildID)
+	if !guildOK {
+		return false
+	}
+	if guild.OwnerID == userID {
+		return true
+	}
+	if member == nil {
+		cached, ok := source.raw.Caches.Member(guildID, userID)
+		if !ok {
+			return false
+		}
+		member = &cached
+	}
+	perms := source.raw.Caches.MemberPermissions(*member)
+	return perms.Has(disgodiscord.PermissionManageGuild) || perms.Has(disgodiscord.PermissionAdministrator)
+}
+
+func formatGraceDuration(d time.Duration) string {
+	if d <= 0 {
+		return "disabled (0s)"
+	}
+	return d.String()
+}
+
+func parseEmptyChannelGraceInput(raw string) (*int64, string, bool) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return nil, "Usage: !settings empty-channel-grace <duration|default> or /settings empty-channel-grace duration:<duration|default>", false
+	}
+	lower := strings.ToLower(val)
+	if lower == "default" || lower == "reset" {
+		return nil, "", true
+	}
+	if lower == "0" {
+		zero := int64(0)
+		return &zero, "", true
+	}
+	d, err := time.ParseDuration(val)
+	if err != nil {
+		return nil, fmt.Sprintf("Invalid duration %q. Use a Go duration such as 30s, 2m, 0s, or default.", val), false
+	}
+	if d < 0 {
+		return nil, "Empty-channel grace period cannot be negative.", false
+	}
+	if d > maxEmptyChannelGrace {
+		return nil, fmt.Sprintf("Empty-channel grace period cannot exceed %s.", maxEmptyChannelGrace), false
+	}
+	if d > 0 && d < time.Millisecond {
+		return nil, "Empty-channel grace period must be 0s or at least 1ms.", false
+	}
+	ms := d.Milliseconds()
+	return &ms, "", true
+}
+
+func (r *CommandRouter) runSettings(ctx context.Context, source *Client, req commandRequest) commandOutcome {
+	fields := strings.Fields(strings.TrimSpace(req.Arg))
+	sub := "show"
+	var rest string
+	if len(fields) > 0 {
+		sub = strings.ToLower(fields[0])
+		if len(fields) > 1 {
+			rest = strings.Join(fields[1:], " ")
+		}
+	}
+
+	switch sub {
+	case "show":
+		return r.runSettingsShow(ctx, source, req)
+	case "empty-channel-grace":
+		return r.runSettingsEmptyChannelGrace(ctx, source, req, rest)
+	default:
+		return presentOutcome(nil, presentStatus(ToneError, "", "Usage: !settings [show|empty-channel-grace <duration|default>]"), true)
+	}
+}
+
+func (r *CommandRouter) runSettingsShow(ctx context.Context, source *Client, req commandRequest) commandOutcome {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	storageStatus := "disabled"
+	var (
+		hasOverride bool
+		overrideMs  int64
+		readErr     error
+	)
+	if r.guildSettings != nil {
+		storageStatus = "enabled"
+		lookupCtx, cancel := context.WithTimeout(ctx, guildSettingsLookupWait)
+		settings, found, err := r.guildSettings.GetGuildSettings(lookupCtx, req.GuildID.String())
+		cancel()
+		if err != nil {
+			readErr = err
+			if source != nil && source.logger != nil {
+				source.logger.Warn("failed to read guild settings for settings show",
+					slog.String("guild_id", req.GuildID.String()),
+					slog.Any("err", err),
+				)
+			}
+		} else if found && settings.EmptyChannelGraceMs != nil {
+			hasOverride = true
+			overrideMs = *settings.EmptyChannelGraceMs
+		}
+	}
+
+	effective := r.defaultEmptyChannelGrace
+	sourceLabel := "global default"
+	if hasOverride {
+		sourceLabel = "server override"
+		if overrideMs <= 0 {
+			effective = 0
+		} else {
+			effective = time.Duration(overrideMs) * time.Millisecond
+		}
+	}
+
+	graceText := fmt.Sprintf("%s (%s)", formatGraceDuration(effective), sourceLabel)
+	globalText := formatGraceDuration(r.defaultEmptyChannelGrace)
+	if readErr != nil {
+		graceText = fmt.Sprintf("%s (fallback; storage read error)", globalText)
+	}
+
+	pres := ResponsePresentation{
+		Tone:  ToneInfo,
+		Title: "Server Settings",
+		Fields: []PresentationField{
+			{Name: "Empty Channel Grace", Value: graceText, Inline: false},
+			{Name: "Global Default", Value: globalText, Inline: true},
+			{Name: "Storage", Value: storageStatus, Inline: true},
+		},
+	}
+	return presentOutcome(nil, pres, false)
+}
+
+func (r *CommandRouter) runSettingsEmptyChannelGrace(ctx context.Context, source *Client, req commandRequest, rawVal string) commandOutcome {
+	if !req.CanManageGuild {
+		return presentOutcome(nil, presentStatus(ToneError, "", "You need the Manage Server permission to update server settings."), true)
+	}
+	if r.guildSettings == nil {
+		return presentOutcome(nil, presentStatus(ToneWarning, "", "Persistent server settings require storage to be enabled."), true)
+	}
+
+	gracePtr, errMsg, ok := parseEmptyChannelGraceInput(rawVal)
+	if !ok {
+		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	updated, err := r.guildSettings.SetEmptyChannelGraceMs(writeCtx, req.GuildID.String(), gracePtr)
+	cancel()
+	if err != nil {
+		if source != nil && source.logger != nil {
+			source.logger.Warn("failed to persist guild settings",
+				slog.String("guild_id", req.GuildID.String()),
+				slog.Any("err", err),
+			)
+		}
+		return presentOutcome(nil, presentStatus(ToneError, "", "Failed to save server settings. Please try again later."), true)
+	}
+
+	if r.registry != nil {
+		r.registry.EvaluateEmptyChannel(req.GuildID)
+	}
+
+	var valueText string
+	if updated.EmptyChannelGraceMs == nil {
+		valueText = fmt.Sprintf("%s (global default)", formatGraceDuration(r.defaultEmptyChannelGrace))
+	} else if *updated.EmptyChannelGraceMs <= 0 {
+		valueText = "disabled (0s)"
+	} else {
+		valueText = (time.Duration(*updated.EmptyChannelGraceMs) * time.Millisecond).String()
+	}
+
+	pres := ResponsePresentation{
+		Tone:  ToneSuccess,
+		Title: "Server Settings Updated",
+		Fields: []PresentationField{
+			{Name: "Empty Channel Grace", Value: valueText, Inline: false},
+		},
+	}
+	return presentOutcome(nil, pres, false)
 }

@@ -898,3 +898,157 @@ func TestCommandRouterVersionDeduplicationWithoutVoice(t *testing.T) {
 	default:
 	}
 }
+
+func TestSettingsCommandShowUpdatePermissionsAndValidation(t *testing.T) {
+	store := newFakeGuildSettingsStore()
+	vol := 70
+	store.records["10"] = GuildSettings{
+		DefaultVolume: &vol,
+	}
+
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+			{ID: "secondary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token2"), Gateway: newStubGateway()},
+		},
+		Version:                 "v0.1.0",
+		MediaRootDir:            t.TempDir(),
+		GuildSettings:           store,
+		EmptyChannelGracePeriod: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	bot1, _ := reg.Identity("primary")
+
+	var replies []ResponsePresentation
+	var mu sync.Mutex
+	reg.router.voiceStateFn = func(_ *Client, _, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
+		return disgodiscord.VoiceState{}, false // Not in voice; !settings must still work.
+	}
+	reg.router.replyPresFn = func(_ *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		mu.Lock()
+		replies = append(replies, p)
+		mu.Unlock()
+	}
+
+	canManage := false
+	reg.router.canManageGuildFn = func(_ *Client, _, _ snowflake.ID, _ *disgodiscord.Member) bool {
+		return canManage
+	}
+
+	// 1. Regular member can view !settings.
+	out := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:       "settings",
+		Arg:           "show",
+		GuildID:       10,
+		TextChannelID: 500,
+		AuthorID:      99,
+	})
+	if out.Presentation == nil || out.Presentation.Tone != ToneInfo || !strings.Contains(RenderPlainText(*out.Presentation), "30s (global default)") {
+		t.Fatalf("show outcome = %+v", out.Presentation)
+	}
+
+	// 2. Regular member without Manage Server cannot update.
+	out = reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:        "settings",
+		Arg:            "empty-channel-grace 45s",
+		GuildID:        10,
+		TextChannelID:  500,
+		AuthorID:       99,
+		CanManageGuild: false,
+	})
+	if out.Presentation == nil || out.Presentation.Tone != ToneError || !out.Ephemeral {
+		t.Fatalf("unauthorized update outcome = %+v", out)
+	}
+
+	// 3. Manager updates to 45s -> persisted and DefaultVolume preserved.
+	out = reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:        "settings",
+		Arg:            "empty-channel-grace 45s",
+		GuildID:        10,
+		TextChannelID:  500,
+		AuthorID:       99,
+		CanManageGuild: true,
+	})
+	if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
+		t.Fatalf("authorized update outcome = %+v", out.Presentation)
+	}
+	gs, found, err := store.GetGuildSettings(context.Background(), "10")
+	if err != nil || !found || gs.EmptyChannelGraceMs == nil || *gs.EmptyChannelGraceMs != 45000 {
+		t.Fatalf("persisted guild settings = (%+v, %v, %v), want 45000ms", gs, found, err)
+	}
+	if gs.DefaultVolume == nil || *gs.DefaultVolume != 70 {
+		t.Fatalf("DefaultVolume = %v, want 70 preserved", gs.DefaultVolume)
+	}
+
+	// 4. Invalid/negative/excessive durations rejected.
+	for _, bad := range []string{"-5s", "notaduration", "48h", "500us", ""} {
+		badOut := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+			Command:        "settings",
+			Arg:            "empty-channel-grace " + bad,
+			GuildID:        10,
+			TextChannelID:  500,
+			AuthorID:       99,
+			CanManageGuild: true,
+		})
+		if badOut.Presentation == nil || badOut.Presentation.Tone != ToneError {
+			t.Fatalf("bad duration %q outcome = %+v, want ToneError", bad, badOut.Presentation)
+		}
+	}
+
+	// 5. "0s" disables, "default" clears back to nil.
+	out = reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:        "settings",
+		Arg:            "empty-channel-grace 0s",
+		GuildID:        10,
+		CanManageGuild: true,
+	})
+	if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
+		t.Fatalf("0s update outcome = %+v", out.Presentation)
+	}
+	gs, _, _ = store.GetGuildSettings(context.Background(), "10")
+	if gs.EmptyChannelGraceMs == nil || *gs.EmptyChannelGraceMs != 0 {
+		t.Fatalf("0s persisted = %v, want 0", gs.EmptyChannelGraceMs)
+	}
+
+	out = reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:        "settings",
+		Arg:            "empty-channel-grace default",
+		GuildID:        10,
+		CanManageGuild: true,
+	})
+	if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
+		t.Fatalf("default reset outcome = %+v", out.Presentation)
+	}
+	gs, _, _ = store.GetGuildSettings(context.Background(), "10")
+	if gs.EmptyChannelGraceMs != nil {
+		t.Fatalf("default reset persisted = %v, want nil", gs.EmptyChannelGraceMs)
+	}
+
+	// 6. Storage disabled allows show and rejects updates cleanly.
+	reg.router.guildSettings = nil
+	showNoStorage := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command: "settings",
+		Arg:     "show",
+		GuildID: 10,
+	})
+	if showNoStorage.Presentation == nil || showNoStorage.Presentation.Tone != ToneInfo {
+		t.Fatalf("show without storage = %+v", showNoStorage.Presentation)
+	}
+	updateNoStorage := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:        "settings",
+		Arg:            "empty-channel-grace 15s",
+		GuildID:        10,
+		CanManageGuild: true,
+	})
+	if updateNoStorage.Presentation == nil || updateNoStorage.Presentation.Tone != ToneWarning {
+		t.Fatalf("update without storage = %+v", updateNoStorage.Presentation)
+	}
+
+	// 7. Fail-closed defaultCanManageGuild when caches are unavailable.
+	if defaultCanManageGuild(bot1.Client, 10, 99, nil) {
+		t.Fatal("defaultCanManageGuild must fail closed when cache is unavailable")
+	}
+}

@@ -162,6 +162,32 @@ var commandCatalog = []CommandDef{
 		Details:     "Displays the running Cadence build version, Go runtime and toolchain versions, and resolved direct dependency versions from the compiled binary.",
 		Slash:       false,
 	},
+	{
+		Name:        "settings",
+		Category:    "General",
+		PrefixUsage: "!settings [show|empty-channel-grace <duration|default>]",
+		SlashUsage:  "/settings <show|empty-channel-grace duration:<duration|default>>",
+		Summary:     "View or update persistent per-server settings.",
+		Details:     "View current server settings with !settings or /settings show. Server managers (Manage Server permission) can set empty-channel auto-leave grace period (e.g. 30s, 2m, 0s to disable, or default to inherit global config).",
+		Slash:       true,
+		Options: []disgodiscord.ApplicationCommandOption{
+			disgodiscord.ApplicationCommandOptionSubCommand{
+				Name:        "show",
+				Description: "Show the current server settings.",
+			},
+			disgodiscord.ApplicationCommandOptionSubCommand{
+				Name:        "empty-channel-grace",
+				Description: "Set or reset the empty voice channel departure grace period.",
+				Options: []disgodiscord.ApplicationCommandOption{
+					disgodiscord.ApplicationCommandOptionString{
+						Name:        "duration",
+						Description: "Duration (e.g. 30s, 2m, 0s to disable, or default to inherit global).",
+						Required:    true,
+					},
+				},
+			},
+		},
+	},
 }
 
 // BuildSlashCommands returns the native Discord slash command definitions derived

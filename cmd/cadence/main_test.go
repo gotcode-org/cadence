@@ -839,3 +839,30 @@ func TestRunStartupFailuresAndShutdownTimeoutPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestMakeReadinessCheckStorageStates(t *testing.T) {
+	// 1. Storage disabled (nil store): ready.
+	checkDisabled := makeReadinessCheck(nil, nil, nil)
+	if ok, reason := checkDisabled(); !ok || reason != "ready" {
+		t.Fatalf("disabled check = (%v, %q), want (true, ready)", ok, reason)
+	}
+
+	// 2. Enabled healthy storage: ready; closed storage: not ready with sanitized reason.
+	dbPath := filepath.Join(t.TempDir(), "ready.db")
+	s, err := storage.Open(context.Background(), storage.Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	checkEnabled := makeReadinessCheck(nil, s, nil)
+	if ok, reason := checkEnabled(); !ok || reason != "ready" {
+		t.Fatalf("healthy check = (%v, %q), want (true, ready)", ok, reason)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+	ok, reason := checkEnabled()
+	if ok || reason != "storage unavailable" || strings.Contains(reason, dbPath) {
+		t.Fatalf("closed check = (%v, %q), want (false, \"storage unavailable\") without dbPath leak", ok, reason)
+	}
+}

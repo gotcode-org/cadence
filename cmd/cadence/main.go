@@ -26,12 +26,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -160,6 +162,20 @@ func runWithFactories(
 	}
 
 	metrics := observe.NewMetrics(version)
+	if store != nil {
+		metrics.SetStorageCheck(true, func(probeCtx context.Context) (bool, int) {
+			if err := store.HealthCheck(probeCtx); err != nil {
+				return false, 0
+			}
+			ver, err := store.SchemaVersion(probeCtx)
+			if err != nil {
+				return false, 0
+			}
+			return true, ver
+		})
+	} else {
+		metrics.SetStorageCheck(false, nil)
+	}
 	readiness := observe.NewReadiness(metrics)
 	readiness.SetReady(false, "connecting to discord")
 
@@ -221,6 +237,7 @@ func runWithFactories(
 		FFprobePath:             cfg.Media.FFprobePath,
 		EmptyChannelGracePeriod: cfg.Voice.EmptyChannelGracePeriod,
 		TrackOpenTimeout:        cfg.Voice.TrackOpenTimeout,
+		GuildSettings:           newGuildSettingsAdapter(store),
 		ClientFactory:           newClient,
 		DAVEFactory:             newDAVE,
 	})
@@ -245,7 +262,7 @@ func runWithFactories(
 	}
 	connectCancel()
 
-	readiness.SetCheck(registry.ReadyStatus)
+	readiness.SetCheck(makeReadinessCheck(registry, store, logger))
 	readiness.SetReady(true, "ready")
 	logger.Info("cadence started",
 		slog.String("version", version),
@@ -439,4 +456,79 @@ func runRestoreCommand(ctx context.Context, args []string, getenv func(string) s
 	_, _ = fmt.Fprintf(stderr, "restore completed: %s (from=%s schema_version=%d recovered_interrupted=%t)\n",
 		res.DBPath, res.BackupPath, res.SchemaVersion, res.RecoveredInterrupted)
 	return 0
+}
+
+const readinessStorageTimeout = time.Second
+
+func makeReadinessCheck(registry *discord.BotRegistry, store *storage.Store, logger *slog.Logger) func() (bool, string) {
+	var (
+		mu             sync.Mutex
+		lastStorageErr time.Time
+	)
+	return func() (bool, string) {
+		if registry != nil {
+			if ready, reason := registry.ReadyStatus(); !ready {
+				return false, reason
+			}
+		}
+		if store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), readinessStorageTimeout)
+			err := store.HealthCheck(ctx)
+			cancel()
+			if err != nil {
+				if logger != nil {
+					now := time.Now()
+					mu.Lock()
+					shouldLog := lastStorageErr.IsZero() || now.Sub(lastStorageErr) >= 30*time.Second
+					if shouldLog {
+						lastStorageErr = now
+					}
+					mu.Unlock()
+					if shouldLog {
+						logger.Warn("storage readiness check failed", slog.Any("err", err))
+					}
+				}
+				return false, "storage unavailable"
+			}
+		}
+		return true, "ready"
+	}
+}
+
+type guildSettingsStoreAdapter struct {
+	store *storage.Store
+}
+
+func newGuildSettingsAdapter(store *storage.Store) discord.GuildSettingsStore {
+	if store == nil {
+		return nil
+	}
+	return &guildSettingsStoreAdapter{store: store}
+}
+
+func (a *guildSettingsStoreAdapter) GetGuildSettings(ctx context.Context, guildID string) (discord.GuildSettings, bool, error) {
+	s, err := a.store.GetGuildSettings(ctx, guildID)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return discord.GuildSettings{}, false, nil
+		}
+		return discord.GuildSettings{}, false, err
+	}
+	return toDiscordGuildSettings(s), true, nil
+}
+
+func (a *guildSettingsStoreAdapter) SetEmptyChannelGraceMs(ctx context.Context, guildID string, graceMs *int64) (discord.GuildSettings, error) {
+	s, err := a.store.SetEmptyChannelGraceMs(ctx, guildID, graceMs)
+	if err != nil {
+		return discord.GuildSettings{}, err
+	}
+	return toDiscordGuildSettings(s), nil
+}
+
+func toDiscordGuildSettings(s storage.GuildSettings) discord.GuildSettings {
+	return discord.GuildSettings{
+		DefaultVolume:       s.DefaultVolume,
+		EmptyChannelGraceMs: s.EmptyChannelGraceMs,
+		UpdatedAt:           s.UpdatedAt,
+	}
 }

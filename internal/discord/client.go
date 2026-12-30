@@ -66,6 +66,19 @@ var (
 	ErrShutdownTimeout = errors.New("discord: shutdown timed out")
 )
 
+// GuildSettings holds per-guild runtime configuration independent of storage internals.
+type GuildSettings struct {
+	DefaultVolume       *int
+	EmptyChannelGraceMs *int64
+	UpdatedAt           time.Time
+}
+
+// GuildSettingsStore provides bounded access to per-guild persistent settings.
+type GuildSettingsStore interface {
+	GetGuildSettings(ctx context.Context, guildID string) (settings GuildSettings, found bool, err error)
+	SetEmptyChannelGraceMs(ctx context.Context, guildID string, graceMs *int64) (GuildSettings, error)
+}
+
 // ======================================================================================
 // ClientOptions
 // ======================================================================================
@@ -83,6 +96,7 @@ type ClientOptions struct {
 	FFmpegPath                         string
 	EmptyChannelGracePeriod            time.Duration
 	TrackOpenTimeout                   time.Duration
+	GuildSettings                      GuildSettingsStore
 	GuildLock                          func(guildID snowflake.ID) func()
 	DisableMetricsCallbacks            bool
 	OnExternalDisconnect               func(guildID snowflake.ID)
@@ -113,6 +127,7 @@ type Client struct {
 	onExternalDisconnectCleanupPending func(guildID snowflake.ID)
 	registerCommandsFn                 func(ctx context.Context) error
 	emptyChannelGracePeriod            time.Duration
+	guildSettings                      GuildSettingsStore
 	guildLock                          func(guildID snowflake.ID) func()
 	lookupMemberBotFn                  func(ctx context.Context, guildID, userID snowflake.ID) (bool, error)
 	createMessageFn                    func(ctx context.Context, channelID snowflake.ID, msg disgodiscord.MessageCreate) error
@@ -122,34 +137,38 @@ type Client struct {
 	readyCh   chan struct{}
 	closingCh chan struct{}
 
-	mu               sync.Mutex
-	readySeen        bool
-	readyUserID      snowflake.ID
-	closing          bool
-	closeErr         error
-	shutdownDone     chan struct{}
-	shutdownErr      error
-	asyncWG          sync.WaitGroup
-	openWG           sync.WaitGroup
-	nextOpenID       uint64
-	openCancels      map[uint64]context.CancelFunc
-	joinWG           sync.WaitGroup
-	nextJoinID       uint64
-	joinCancels      map[uint64]context.CancelFunc
-	cleanupSessions  map[snowflake.ID]*voice.GuildSession
-	emptyTimers      map[snowflake.ID]*emptyChannelTimer
-	nextTimerGen     uint64
-	resolvingMembers map[snowflake.ID]struct{}
+	mu                 sync.Mutex
+	readySeen          bool
+	readyUserID        snowflake.ID
+	closing            bool
+	closeErr           error
+	shutdownDone       chan struct{}
+	shutdownErr        error
+	asyncWG            sync.WaitGroup
+	openWG             sync.WaitGroup
+	nextOpenID         uint64
+	openCancels        map[uint64]context.CancelFunc
+	joinWG             sync.WaitGroup
+	nextJoinID         uint64
+	joinCancels        map[uint64]context.CancelFunc
+	cleanupSessions    map[snowflake.ID]*voice.GuildSession
+	emptyTimers        map[snowflake.ID]*emptyChannelTimer
+	nextTimerGen       uint64
+	resolvingMembers   map[snowflake.ID]struct{}
+	lastSettingsErrLog map[snowflake.ID]time.Time
 }
 
 const (
 	botUserCacheCapacity     = 4096
 	unknownMemberLookupLimit = 16
 	unknownMemberLookupWait  = 2 * time.Second
+	guildSettingsLookupWait  = 500 * time.Millisecond
+	settingsErrLogInterval   = 60 * time.Second
 )
 
 type emptyChannelTimer struct {
 	channelID snowflake.ID
+	grace     time.Duration
 	gen       uint64
 	timer     *time.Timer
 }
@@ -257,6 +276,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		onExternalDisconnect:               opts.OnExternalDisconnect,
 		onExternalDisconnectCleanupPending: opts.OnExternalDisconnectCleanupPending,
 		emptyChannelGracePeriod:            opts.EmptyChannelGracePeriod,
+		guildSettings:                      opts.GuildSettings,
 		guildLock:                          guildLock,
 		botUsers:                           newBotUserCache(botUserCacheCapacity),
 		readyCh:                            make(chan struct{}),
@@ -266,6 +286,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		cleanupSessions:                    make(map[snowflake.ID]*voice.GuildSession),
 		emptyTimers:                        make(map[snowflake.ID]*emptyChannelTimer),
 		resolvingMembers:                   make(map[snowflake.ID]struct{}),
+		lastSettingsErrLog:                 make(map[snowflake.ID]time.Time),
 	}
 
 	botOpts := make([]bot.ConfigOpt, 0, 6)
@@ -282,9 +303,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	)
 	if commandsEnabled {
 		botOpts = append(botOpts, bot.WithCacheConfigOpts(
-			cache.WithCaches(cache.FlagVoiceStates|cache.FlagChannels),
+			cache.WithCaches(cache.FlagVoiceStates|cache.FlagChannels|cache.FlagGuilds|cache.FlagRoles),
 		))
-	} else if opts.EmptyChannelGracePeriod > 0 {
+	} else if opts.EmptyChannelGracePeriod > 0 || opts.GuildSettings != nil {
 		botOpts = append(botOpts, bot.WithCacheConfigOpts(
 			cache.WithCaches(cache.FlagVoiceStates),
 		))
@@ -1153,11 +1174,19 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 }
 
 func (c *Client) evaluateEmptyChannel(guildID snowflake.ID) {
-	if c.emptyChannelGracePeriod <= 0 || c.isClosing() || c.sessions == nil {
+	if c.isClosing() || c.sessions == nil {
+		return
+	}
+	if c.emptyChannelGracePeriod <= 0 && c.guildSettings == nil {
 		return
 	}
 	sess, ok := c.sessions.Get(guildID)
 	if !ok || !isSessionStateActive(sess.State()) {
+		c.cancelEmptyChannelTimer(guildID)
+		return
+	}
+	grace := c.effectiveEmptyChannelGracePeriod(guildID)
+	if grace <= 0 {
 		c.cancelEmptyChannelTimer(guildID)
 		return
 	}
@@ -1176,7 +1205,52 @@ func (c *Client) evaluateEmptyChannel(guildID snowflake.ID) {
 		c.scheduleResolveUnknownMembers(guildID, channelID, unknownUsers)
 		return
 	}
-	c.ensureEmptyChannelTimer(guildID, channelID)
+	c.ensureEmptyChannelTimer(guildID, channelID, grace)
+}
+
+func (c *Client) effectiveEmptyChannelGracePeriod(guildID snowflake.ID) time.Duration {
+	fallback := c.emptyChannelGracePeriod
+	if c.guildSettings == nil || guildID == 0 {
+		return fallback
+	}
+	ctx, cancel := c.closingContext(guildSettingsLookupWait)
+	defer cancel()
+
+	settings, found, err := c.guildSettings.GetGuildSettings(ctx, guildID.String())
+	if err != nil {
+		c.logGuildSettingsLookupError(guildID, err)
+		return fallback
+	}
+	if !found || settings.EmptyChannelGraceMs == nil {
+		return fallback
+	}
+	if *settings.EmptyChannelGraceMs <= 0 {
+		return 0
+	}
+	return time.Duration(*settings.EmptyChannelGraceMs) * time.Millisecond
+}
+
+func (c *Client) logGuildSettingsLookupError(guildID snowflake.ID, err error) {
+	if c.logger == nil {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if c.lastSettingsErrLog == nil {
+		c.lastSettingsErrLog = make(map[snowflake.ID]time.Time)
+	}
+	last, ok := c.lastSettingsErrLog[guildID]
+	shouldLog := !ok || now.Sub(last) >= settingsErrLogInterval
+	if shouldLog {
+		c.lastSettingsErrLog[guildID] = now
+	}
+	c.mu.Unlock()
+	if shouldLog {
+		c.logger.Warn("failed to load guild settings; using global empty_channel_grace_period fallback",
+			slog.String("guild_id", guildID.String()),
+			slog.Any("err", err),
+		)
+	}
 }
 
 func (c *Client) activeVoiceChannelID(guildID snowflake.ID, sess *voice.GuildSession) snowflake.ID {
@@ -1271,14 +1345,14 @@ func (c *Client) scheduleResolveUnknownMembers(guildID, channelID snowflake.ID, 
 	}()
 }
 
-func (c *Client) ensureEmptyChannelTimer(guildID, channelID snowflake.ID) {
+func (c *Client) ensureEmptyChannelTimer(guildID, channelID snowflake.ID, grace time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closing {
+	if c.closing || grace <= 0 {
 		return
 	}
 	if existing, ok := c.emptyTimers[guildID]; ok {
-		if existing.channelID == channelID {
+		if existing.channelID == channelID && existing.grace == grace {
 			return
 		}
 		if existing.timer != nil {
@@ -1289,9 +1363,10 @@ func (c *Client) ensureEmptyChannelTimer(guildID, channelID snowflake.ID) {
 	gen := c.nextTimerGen
 	entry := &emptyChannelTimer{
 		channelID: channelID,
+		grace:     grace,
 		gen:       gen,
 	}
-	entry.timer = time.AfterFunc(c.emptyChannelGracePeriod, func() {
+	entry.timer = time.AfterFunc(grace, func() {
 		c.onEmptyChannelTimerFired(guildID, channelID, gen)
 	})
 	c.emptyTimers[guildID] = entry

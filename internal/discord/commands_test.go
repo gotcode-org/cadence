@@ -327,14 +327,14 @@ func TestPlaybackCommandsLifecycleCleanupConcurrencyAndShutdown(t *testing.T) {
 
 func TestHelpCatalogAndPrefixCommandParsing(t *testing.T) {
 	cmds := BuildSlashCommands()
-	if len(cmds) != 10 {
-		t.Fatalf("BuildSlashCommands() len = %d, want 10", len(cmds))
+	if len(cmds) != 11 {
+		t.Fatalf("BuildSlashCommands() len = %d, want 11", len(cmds))
 	}
 	gotNames := make(map[string]bool, len(cmds))
 	for _, cmd := range cmds {
 		gotNames[cmd.CommandName()] = true
 	}
-	for _, want := range []string{"play", "nowplaying", "queue", "skip", "pause", "resume", "clear", "stop", "leave", "help"} {
+	for _, want := range []string{"play", "nowplaying", "queue", "skip", "pause", "resume", "clear", "stop", "leave", "help", "settings"} {
 		if !gotNames[want] {
 			t.Fatalf("BuildSlashCommands() missing /%s", want)
 		}

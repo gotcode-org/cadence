@@ -160,3 +160,68 @@ func (s *Store) UpsertGuildSettings(ctx context.Context, settings GuildSettings)
 	}
 	return clean, nil
 }
+
+// SetEmptyChannelGraceMs atomically updates empty_channel_grace_ms for guildID,
+// inserting a row with NULL default_volume if absent or preserving any existing
+// default_volume on conflict, and returns the resulting GuildSettings.
+func (s *Store) SetEmptyChannelGraceMs(ctx context.Context, guildID string, graceMs *int64) (GuildSettings, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return GuildSettings{}, err
+	}
+	id, err := validateGuildID(guildID)
+	if err != nil {
+		return GuildSettings{}, err
+	}
+	var graceVal sql.NullInt64
+	if graceMs != nil {
+		if *graceMs < 0 {
+			return GuildSettings{}, fmt.Errorf("%w: empty_channel_grace_ms must be non-negative, got %d", ErrInvalidConfig, *graceMs)
+		}
+		graceVal = sql.NullInt64{Int64: *graceMs, Valid: true}
+	}
+
+	now := time.Now().UTC()
+	var (
+		volOut       sql.NullInt64
+		graceOut     sql.NullInt64
+		updatedAtStr string
+	)
+	if err := s.WithImmediateTx(ctx, func(tx *sql.Tx) error {
+		scanErr := tx.QueryRowContext(ctx, `
+			INSERT INTO guild_settings (guild_id, default_volume, empty_channel_grace_ms, updated_at)
+			VALUES (?, NULL, ?, ?)
+			ON CONFLICT(guild_id) DO UPDATE SET
+				empty_channel_grace_ms = excluded.empty_channel_grace_ms,
+				updated_at = excluded.updated_at
+			RETURNING default_volume, empty_channel_grace_ms, updated_at;`,
+			id, graceVal, now.Format(time.RFC3339Nano),
+		).Scan(&volOut, &graceOut, &updatedAtStr)
+		if scanErr != nil {
+			return fmt.Errorf("storage: set empty_channel_grace_ms %q: %w", id, scanErr)
+		}
+		return nil
+	}); err != nil {
+		return GuildSettings{}, err
+	}
+
+	ts, err := time.Parse(time.RFC3339Nano, updatedAtStr)
+	if err != nil {
+		return GuildSettings{}, fmt.Errorf("storage: parse updated_at for %q: %w", id, err)
+	}
+	out := GuildSettings{
+		GuildID:   id,
+		UpdatedAt: ts,
+	}
+	if volOut.Valid {
+		v := int(volOut.Int64)
+		out.DefaultVolume = &v
+	}
+	if graceOut.Valid {
+		g := graceOut.Int64
+		out.EmptyChannelGraceMs = &g
+	}
+	return out, nil
+}

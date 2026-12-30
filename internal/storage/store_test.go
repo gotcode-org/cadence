@@ -502,3 +502,127 @@ func TestStoreSpecialCharacterPathsAndDSN(t *testing.T) {
 		})
 	}
 }
+
+func TestSetEmptyChannelGraceMs(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "grace.db")
+	s, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx := context.Background()
+
+	// Missing record: creates row with nil DefaultVolume.
+	grace := int64(45000)
+	created, err := s.SetEmptyChannelGraceMs(ctx, "1001", &grace)
+	if err != nil {
+		t.Fatalf("SetEmptyChannelGraceMs(create) error: %v", err)
+	}
+	if created.DefaultVolume != nil || created.EmptyChannelGraceMs == nil || *created.EmptyChannelGraceMs != 45000 {
+		t.Fatalf("created = %+v, want DefaultVolume=nil, EmptyChannelGraceMs=45000", created)
+	}
+
+	// Existing record with DefaultVolume set: preserves DefaultVolume atomically.
+	vol := 85
+	if _, err := s.UpsertGuildSettings(ctx, GuildSettings{
+		GuildID:             "2002",
+		DefaultVolume:       &vol,
+		EmptyChannelGraceMs: &grace,
+	}); err != nil {
+		t.Fatalf("UpsertGuildSettings() error: %v", err)
+	}
+
+	zero := int64(0)
+	updatedZero, err := s.SetEmptyChannelGraceMs(ctx, "2002", &zero)
+	if err != nil {
+		t.Fatalf("SetEmptyChannelGraceMs(zero) error: %v", err)
+	}
+	if updatedZero.DefaultVolume == nil || *updatedZero.DefaultVolume != 85 {
+		t.Fatalf("updatedZero.DefaultVolume = %v, want 85", updatedZero.DefaultVolume)
+	}
+	if updatedZero.EmptyChannelGraceMs == nil || *updatedZero.EmptyChannelGraceMs != 0 {
+		t.Fatalf("updatedZero.EmptyChannelGraceMs = %v, want 0", updatedZero.EmptyChannelGraceMs)
+	}
+
+	// Clearing to nil preserves DefaultVolume.
+	cleared, err := s.SetEmptyChannelGraceMs(ctx, "2002", nil)
+	if err != nil {
+		t.Fatalf("SetEmptyChannelGraceMs(nil) error: %v", err)
+	}
+	if cleared.DefaultVolume == nil || *cleared.DefaultVolume != 85 || cleared.EmptyChannelGraceMs != nil {
+		t.Fatalf("cleared = %+v, want DefaultVolume=85, EmptyChannelGraceMs=nil", cleared)
+	}
+
+	got, err := s.GetGuildSettings(ctx, "2002")
+	if err != nil {
+		t.Fatalf("GetGuildSettings(2002) error: %v", err)
+	}
+	if got.DefaultVolume == nil || *got.DefaultVolume != 85 || got.EmptyChannelGraceMs != nil {
+		t.Fatalf("got = %+v, want DefaultVolume=85, EmptyChannelGraceMs=nil", got)
+	}
+
+	// Validation & context cancellation.
+	badGrace := int64(-1)
+	if _, err := s.SetEmptyChannelGraceMs(ctx, "bad", &grace); !errors.Is(err, ErrInvalidGuildID) {
+		t.Fatalf("invalid guild err = %v, want ErrInvalidGuildID", err)
+	}
+	if _, err := s.SetEmptyChannelGraceMs(ctx, "2002", &badGrace); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("negative grace err = %v, want ErrInvalidConfig", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.SetEmptyChannelGraceMs(cctx, "2002", &grace); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+	}
+
+	// Closed store.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if _, err := s.SetEmptyChannelGraceMs(ctx, "2002", &grace); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("after Close err = %v, want ErrStoreClosed", err)
+	}
+}
+
+func TestSetEmptyChannelGraceMsConcurrency(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "grace_concurrent.db")
+	s, err := Open(context.Background(), Options{
+		DBPath:      dbPath,
+		BusyTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	vol := 90
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{
+		GuildID:       "3003",
+		DefaultVolume: &vol,
+	}); err != nil {
+		t.Fatalf("seed UpsertGuildSettings error: %v", err)
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			for j := range 5 {
+				g := int64((n*10 + j) * 1000)
+				res, err := s.SetEmptyChannelGraceMs(context.Background(), "3003", &g)
+				if err != nil {
+					t.Errorf("SetEmptyChannelGraceMs error: %v", err)
+					return
+				}
+				if res.DefaultVolume == nil || *res.DefaultVolume != 90 {
+					t.Errorf("DefaultVolume lost during concurrent update: %v", res.DefaultVolume)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}

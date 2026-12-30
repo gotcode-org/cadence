@@ -70,6 +70,7 @@ type RegistryOptions struct {
 	DAVE                    dave.FactoryOptions
 	EmptyChannelGracePeriod time.Duration
 	TrackOpenTimeout        time.Duration
+	GuildSettings           GuildSettingsStore
 	MediaRootDir            string
 	FFmpegPath              string
 	FFprobePath             string
@@ -337,6 +338,8 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 	mediaRoot := strings.TrimSpace(opts.MediaRootDir)
 	if mediaRoot != "" {
 		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.FFprobePath, opts.Version)
+		reg.router.guildSettings = opts.GuildSettings
+		reg.router.defaultEmptyChannelGrace = opts.EmptyChannelGracePeriod
 	}
 
 	var guildLock func(snowflake.ID) func()
@@ -383,6 +386,7 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 			FFmpegPath:              opts.FFmpegPath,
 			EmptyChannelGracePeriod: opts.EmptyChannelGracePeriod,
 			TrackOpenTimeout:        opts.TrackOpenTimeout,
+			GuildSettings:           opts.GuildSettings,
 			GuildLock:               guildLock,
 			DisableMetricsCallbacks: true,
 			OnExternalDisconnect: func(guildID snowflake.ID) {
@@ -509,6 +513,19 @@ func (r *BotRegistry) ReadyStatus() (bool, string) {
 func (r *BotRegistry) IsReady() bool {
 	ready, _ := r.ReadyStatus()
 	return ready
+}
+
+// EvaluateEmptyChannel re-evaluates empty-channel departure timers across all identities
+// for guildID (for example, after per-guild settings change).
+func (r *BotRegistry) EvaluateEmptyChannel(guildID snowflake.ID) {
+	if r == nil || guildID == 0 {
+		return
+	}
+	for _, bi := range r.identities {
+		if bi != nil && bi.Client != nil {
+			bi.Client.evaluateEmptyChannel(guildID)
+		}
+	}
 }
 
 // Latency returns the maximum heartbeat latency across all configured identities.

@@ -535,3 +535,93 @@ func TestEmptyChannelGracePeriodDefaultAndZero(t *testing.T) {
 		t.Fatalf("Voice.EmptyChannelGracePeriod = %s, want 0", cfg.Voice.EmptyChannelGracePeriod)
 	}
 }
+
+func TestStorageConfigDefaultsValidationAndRelativePaths(t *testing.T) {
+	def := Default()
+	if def.Storage.Enabled() {
+		t.Fatal("Default().Storage.Enabled() = true, want false")
+	}
+	if def.Storage.BackupRetention != 7 {
+		t.Fatalf("Default().Storage.BackupRetention = %d, want 7", def.Storage.BackupRetention)
+	}
+	if def.Storage.BusyTimeout != 5*time.Second {
+		t.Fatalf("Default().Storage.BusyTimeout = %s, want 5s", def.Storage.BusyTimeout)
+	}
+
+	// DataDir derives DBPath and BackupDir without mutating relative paths.
+	cfg, err := Load(nil, func(k string) string {
+		switch k {
+		case "CADENCE_DISCORD_TOKEN":
+			return "tok"
+		case "CADENCE_STORAGE_DATA_DIR":
+			return "./var/cadence/"
+		case "CADENCE_STORAGE_BACKUP_RETENTION":
+			return "14"
+		case "CADENCE_STORAGE_BUSY_TIMEOUT":
+			return "3s"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load(DataDir) failed: %v", err)
+	}
+	if !cfg.Storage.Enabled() {
+		t.Fatal("Storage.Enabled() = false, want true")
+	}
+	if cfg.Storage.DataDir != filepath.Clean("./var/cadence/") {
+		t.Fatalf("Storage.DataDir = %q, want %q", cfg.Storage.DataDir, filepath.Clean("./var/cadence/"))
+	}
+	if cfg.Storage.DBPath != filepath.Join("var", "cadence", "cadence.db") {
+		t.Fatalf("Storage.DBPath = %q, want %q", cfg.Storage.DBPath, filepath.Join("var", "cadence", "cadence.db"))
+	}
+	if cfg.Storage.BackupDir != filepath.Join("var", "cadence", "backups") {
+		t.Fatalf("Storage.BackupDir = %q, want %q", cfg.Storage.BackupDir, filepath.Join("var", "cadence", "backups"))
+	}
+	if cfg.Storage.BackupRetention != 14 || cfg.Storage.BusyTimeout != 3*time.Second {
+		t.Fatalf("Storage retention/timeout = (%d, %s), want (14, 3s)", cfg.Storage.BackupRetention, cfg.Storage.BusyTimeout)
+	}
+
+	// DBPath alone enables storage without requiring DataDir.
+	cfgDBOnly, err := Load(nil, func(k string) string {
+		switch k {
+		case "CADENCE_DISCORD_TOKEN":
+			return "tok"
+		case "CADENCE_STORAGE_DB_PATH":
+			return "./state/custom.db"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load(DBPath only) failed: %v", err)
+	}
+	if !cfgDBOnly.Storage.Enabled() || cfgDBOnly.Storage.DBPath != filepath.Join("state", "custom.db") {
+		t.Fatalf("Storage(DBPath only) = %+v", cfgDBOnly.Storage)
+	}
+
+	// Invalid cases.
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "BackupDirWithoutStorage", env: map[string]string{"CADENCE_STORAGE_BACKUP_DIR": "/tmp/backups"}},
+		{name: "NegativeBackupRetention", env: map[string]string{"CADENCE_STORAGE_DATA_DIR": "/tmp/d", "CADENCE_STORAGE_BACKUP_RETENTION": "-1"}},
+		{name: "NonPositiveBusyTimeout", env: map[string]string{"CADENCE_STORAGE_DATA_DIR": "/tmp/d", "CADENCE_STORAGE_BUSY_TIMEOUT": "0s"}},
+		{name: "InvalidRetentionEnv", env: map[string]string{"CADENCE_STORAGE_BACKUP_RETENTION": "abc"}},
+		{name: "InvalidBusyTimeoutEnv", env: map[string]string{"CADENCE_STORAGE_BUSY_TIMEOUT": "bad"}},
+		{name: "NullByteInDBPath", env: map[string]string{"CADENCE_STORAGE_DB_PATH": "bad\x00.db"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(nil, func(k string) string {
+				if k == "CADENCE_DISCORD_TOKEN" {
+					return "tok"
+				}
+				return tc.env[k]
+			})
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("Load(%s) = %v, want ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
+}

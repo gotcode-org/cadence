@@ -23,6 +23,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +37,7 @@ import (
 
 	"gotcode.org/gotcode/cadence/internal/dave"
 	"gotcode.org/gotcode/cadence/internal/discord"
+	"gotcode.org/gotcode/cadence/internal/storage"
 	"gotcode.org/gotcode/cadence/internal/voice"
 )
 
@@ -639,5 +642,128 @@ func TestRunStartupFailuresAndShutdownTimeoutPropagation(t *testing.T) {
 				t.Fatalf("logs leaked secret %q", secret)
 			}
 		}
+	})
+
+	t.Run("StorageLifecycleInitializedAndClosedCleanly", func(t *testing.T) {
+		dataDir := t.TempDir()
+		env := baseEnv()
+		env["CADENCE_STORAGE_DATA_DIR"] = dataDir
+
+		var stderr syncBuffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		readyCh := make(chan string, 1)
+		codeCh := make(chan int, 1)
+		go func() {
+			codeCh <- runWithFactories(
+				ctx,
+				nil,
+				func(k string) string { return env[k] },
+				&stderr,
+				func(addr string) { readyCh <- addr },
+				nil,
+				func(opts discord.ClientOptions) (*discord.Client, error) {
+					stub := &stubGateway{status: gateway.StatusUnconnected}
+					opts.Gateway = stub
+					c, err := discord.NewClient(opts)
+					if err != nil {
+						return nil, err
+					}
+					stub.openFn = func(context.Context) error {
+						stub.mu.Lock()
+						stub.status = gateway.StatusReady
+						stub.mu.Unlock()
+						go func() {
+							c.Raw().EventManager.HandleGatewayEvent(stub, gateway.EventTypeReady, 1, gateway.EventReady{
+								User: disgodiscord.OAuth2User{ID: snowflake.ID(700)},
+							})
+						}()
+						return nil
+					}
+					return c, nil
+				},
+			)
+		}()
+
+		<-readyCh
+		cancel()
+		if code := <-codeCh; code != 0 {
+			t.Fatalf("run() exit code = %d, want 0", code)
+		}
+
+		dbPath := filepath.Join(dataDir, "cadence.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			t.Fatalf("expected database at %q: %v", dbPath, err)
+		}
+	})
+
+	t.Run("StorageClosedOnObservabilityStartFailure", func(t *testing.T) {
+		dataDir := t.TempDir()
+		env := baseEnv()
+		env["CADENCE_STORAGE_DATA_DIR"] = dataDir
+		// Passes net.SplitHostPort in config.Validate, fails in srv.Start (invalid port).
+		env["CADENCE_OBSERVABILITY_LISTEN_ADDR"] = "127.0.0.1:99999"
+
+		var stderr syncBuffer
+		code := runWithFactories(
+			context.Background(),
+			nil,
+			func(k string) string { return env[k] },
+			&stderr,
+			nil,
+			nil,
+			nil,
+		)
+		if code != 1 {
+			t.Fatalf("run() exit code = %d, want 1", code)
+		}
+		dbPath := filepath.Join(dataDir, "cadence.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			t.Fatalf("expected database at %q to have been opened: %v", dbPath, err)
+		}
+		if walInfo, err := os.Stat(dbPath + "-wal"); err == nil && walInfo.Size() != 0 {
+			t.Fatalf("expected WAL file to be checkpointed/truncated on cleanup, got size %d", walInfo.Size())
+		}
+		// Verify DB reopens cleanly after failed startup cleanup.
+		s, err := storage.Open(context.Background(), storage.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("reopen after failed startup: %v", err)
+		}
+		_ = s.Close()
+	})
+
+	t.Run("StorageClosedOnBotRegistryFailure", func(t *testing.T) {
+		dataDir := t.TempDir()
+		env := baseEnv()
+		env["CADENCE_STORAGE_DATA_DIR"] = dataDir
+
+		var stderr syncBuffer
+		code := runWithFactories(
+			context.Background(),
+			nil,
+			func(k string) string { return env[k] },
+			&stderr,
+			nil,
+			nil,
+			func(discord.ClientOptions) (*discord.Client, error) {
+				return nil, errors.New("client init failed")
+			},
+		)
+		if code != 1 {
+			t.Fatalf("run() exit code = %d, want 1", code)
+		}
+		dbPath := filepath.Join(dataDir, "cadence.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			t.Fatalf("expected database at %q to have been opened: %v", dbPath, err)
+		}
+		if walInfo, err := os.Stat(dbPath + "-wal"); err == nil && walInfo.Size() != 0 {
+			t.Fatalf("expected WAL file to be checkpointed/truncated on cleanup, got size %d", walInfo.Size())
+		}
+		s, err := storage.Open(context.Background(), storage.Options{DBPath: dbPath})
+		if err != nil {
+			t.Fatalf("reopen after BotRegistry failure: %v", err)
+		}
+		_ = s.Close()
 	})
 }

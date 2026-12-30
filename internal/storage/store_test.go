@@ -1,0 +1,439 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "nested", "cadence.db")
+	s, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open(%q) failed: %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		_ = s.Close()
+	})
+	return s
+}
+
+func TestStoreOpenPragmasReopenAndCloseLifecycle(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state", "cadence.db")
+	s, err := Open(context.Background(), Options{DBPath: dbPath, BusyTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+
+	if err := s.HealthCheck(context.Background()); err != nil {
+		t.Fatalf("HealthCheck() failed: %v", err)
+	}
+	ver, err := s.SchemaVersion(context.Background())
+	if err != nil || ver != 1 {
+		t.Fatalf("SchemaVersion() = (%d, %v), want (1, nil)", ver, err)
+	}
+
+	// Verify per-connection PRAGMAs via SQLite queries.
+	var journalMode string
+	var foreignKeys int
+	var busyTimeout int
+	if err := s.db.QueryRow("PRAGMA journal_mode;").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode failed: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+	if err := s.db.QueryRow("PRAGMA foreign_keys;").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+		t.Fatalf("foreign_keys = (%d, %v), want (1, nil)", foreignKeys, err)
+	}
+	if err := s.db.QueryRow("PRAGMA busy_timeout;").Scan(&busyTimeout); err != nil || busyTimeout != 2000 {
+		t.Fatalf("busy_timeout = (%d, %v), want (2000, nil)", busyTimeout, err)
+	}
+
+	vol := 80
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{
+		GuildID:       "123456789012345678",
+		DefaultVolume: &vol,
+	}); err != nil {
+		t.Fatalf("UpsertGuildSettings() failed: %v", err)
+	}
+
+	// Close is idempotent and rejects subsequent operations.
+	if err := s.Close(); err != nil {
+		t.Fatalf("first Close() failed: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close() failed: %v", err)
+	}
+	if err := s.HealthCheck(context.Background()); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("HealthCheck after Close = %v, want ErrStoreClosed", err)
+	}
+	if _, err := s.SchemaVersion(context.Background()); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("SchemaVersion after Close = %v, want ErrStoreClosed", err)
+	}
+	if _, err := s.GetGuildSettings(context.Background(), "123456789012345678"); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("GetGuildSettings after Close = %v, want ErrStoreClosed", err)
+	}
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{GuildID: "123456789012345678"}); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("UpsertGuildSettings after Close = %v, want ErrStoreClosed", err)
+	}
+
+	// Reopen existing database: migrations are idempotent and data persists.
+	s2, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("reopen Open() failed: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	got, err := s2.GetGuildSettings(context.Background(), "123456789012345678")
+	if err != nil {
+		t.Fatalf("GetGuildSettings after reopen failed: %v", err)
+	}
+	if got.DefaultVolume == nil || *got.DefaultVolume != 80 {
+		t.Fatalf("DefaultVolume = %v, want 80", got.DefaultVolume)
+	}
+}
+
+func TestStoreMigrationsRollbackAndFutureVersionRejection(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+	s, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+
+	// Partial/failing migration must roll back without advancing schema_migrations.
+	badMigrations := append(append([]migration{}, schemaMigrations...), migration{
+		version: 2,
+		name:    "0002_broken",
+		sql:     "CREATE TABLE ok_table (id INTEGER); THIS IS INVALID SQL;",
+	})
+	if err := s.migrateWith(context.Background(), badMigrations); err == nil {
+		t.Fatal("expected error from broken migration, got nil")
+	}
+	ver, err := s.SchemaVersion(context.Background())
+	if err != nil || ver != 1 {
+		t.Fatalf("SchemaVersion after failed migration = (%d, %v), want (1, nil)", ver, err)
+	}
+
+	// Simulate a future schema version written to schema_migrations.
+	if err := s.WithImmediateTx(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO schema_migrations (version, name, applied_at) VALUES (99, '0099_future', '2026-01-01T00:00:00Z');")
+		return err
+	}); err != nil {
+		t.Fatalf("insert future migration failed: %v", err)
+	}
+	_ = s.Close()
+
+	if _, err := Open(context.Background(), Options{DBPath: dbPath}); !errors.Is(err, ErrIncompatibleSchema) {
+		t.Fatalf("Open(future schema) = %v, want ErrIncompatibleSchema", err)
+	}
+}
+
+func TestStoreImmediateTransactionLockingAndContextCancellation(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "txlock.db")
+	s1, err := Open(context.Background(), Options{DBPath: dbPath, BusyTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Open(s1) failed: %v", err)
+	}
+	defer func() { _ = s1.Close() }()
+
+	s2, err := Open(context.Background(), Options{DBPath: dbPath, BusyTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Open(s2) failed: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	inTx := make(chan struct{})
+	releaseTx := make(chan struct{})
+	tx1Err := make(chan error, 1)
+	go func() {
+		tx1Err <- s1.WithImmediateTx(context.Background(), func(_ *sql.Tx) error {
+			close(inTx)
+			<-releaseTx
+			return nil
+		})
+	}()
+	<-inTx
+
+	// Because _txlock=immediate is active, s2's immediate transaction cannot begin
+	// while s1 holds the write lock (even before s2 executes any write statement).
+	err2 := s2.WithImmediateTx(context.Background(), func(_ *sql.Tx) error {
+		return nil
+	})
+	if err2 == nil {
+		t.Fatal("expected busy error on second immediate transaction while first holds write lock")
+	}
+	close(releaseTx)
+	if err := <-tx1Err; err != nil {
+		t.Fatalf("tx1 error: %v", err)
+	}
+
+	// Canceled context is rejected cleanly.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s1.GetGuildSettings(cctx, "12345"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetGuildSettings(canceled) = %v, want context.Canceled", err)
+	}
+	if err := s1.WithImmediateTx(cctx, func(_ *sql.Tx) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WithImmediateTx(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestStoreCloseWaitsForActiveOperationAndConcurrentAccess(t *testing.T) {
+	s := openTestStore(t)
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			gid := fmt.Sprintf("1000000000000000%02d", idx)
+			vol := 50 + idx
+			if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{
+				GuildID:       gid,
+				DefaultVolume: &vol,
+			}); err != nil {
+				t.Errorf("UpsertGuildSettings(%s) error: %v", gid, err)
+				return
+			}
+			got, err := s.GetGuildSettings(context.Background(), gid)
+			if err != nil {
+				t.Errorf("GetGuildSettings(%s) error: %v", gid, err)
+				return
+			}
+			if got.DefaultVolume == nil || *got.DefaultVolume != vol {
+				t.Errorf("DefaultVolume(%s) = %v, want %d", gid, got.DefaultVolume, vol)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Close waits for an active WithImmediateTx to complete.
+	inTx := make(chan struct{})
+	releaseTx := make(chan struct{})
+	txDone := make(chan error, 1)
+	go func() {
+		txDone <- s.WithImmediateTx(context.Background(), func(_ *sql.Tx) error {
+			close(inTx)
+			<-releaseTx
+			return nil
+		})
+	}()
+	<-inTx
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- s.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned (%v) while transaction was still active", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(releaseTx)
+	if err := <-txDone; err != nil {
+		t.Fatalf("txDone error: %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("closeDone error: %v", err)
+	}
+}
+
+func TestGuildSettingsCRUDAndValidation(t *testing.T) {
+	s := openTestStore(t)
+
+	if _, err := s.GetGuildSettings(context.Background(), "999999"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetGuildSettings(missing) = %v, want ErrNotFound", err)
+	}
+
+	vol := 100
+	grace := int64(30000)
+	created, err := s.UpsertGuildSettings(context.Background(), GuildSettings{
+		GuildID:             "42",
+		DefaultVolume:       &vol,
+		EmptyChannelGraceMs: &grace,
+	})
+	if err != nil {
+		t.Fatalf("UpsertGuildSettings(create) error: %v", err)
+	}
+	if created.UpdatedAt.IsZero() {
+		t.Fatal("expected non-zero UpdatedAt")
+	}
+
+	// Update with nullable fields cleared to nil.
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{
+		GuildID: "42",
+	}); err != nil {
+		t.Fatalf("UpsertGuildSettings(clear) error: %v", err)
+	}
+	got, err := s.GetGuildSettings(context.Background(), "42")
+	if err != nil {
+		t.Fatalf("GetGuildSettings(42) error: %v", err)
+	}
+	if got.DefaultVolume != nil || got.EmptyChannelGraceMs != nil {
+		t.Fatalf("expected nil nullable fields after update, got (%v, %v)", got.DefaultVolume, got.EmptyChannelGraceMs)
+	}
+
+	// Validation errors.
+	badVol := 201
+	badGrace := int64(-1)
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{GuildID: "abc"}); !errors.Is(err, ErrInvalidGuildID) {
+		t.Fatalf("invalid guild id err = %v, want ErrInvalidGuildID", err)
+	}
+	if _, err := s.GetGuildSettings(context.Background(), ""); !errors.Is(err, ErrInvalidGuildID) {
+		t.Fatalf("empty guild id err = %v, want ErrInvalidGuildID", err)
+	}
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{GuildID: "42", DefaultVolume: &badVol}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("invalid volume err = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := s.UpsertGuildSettings(context.Background(), GuildSettings{GuildID: "42", EmptyChannelGraceMs: &badGrace}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("invalid grace err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestStoreConcurrentOpenOnFreshDatabase(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "concurrent", "cadence.db")
+	const workers = 6
+
+	start := make(chan struct{})
+	stores := make(chan *Store, workers)
+	errs := make(chan error, workers)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s, err := Open(context.Background(), Options{
+				DBPath:      dbPath,
+				BusyTimeout: 5 * time.Second,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			stores <- s
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(stores)
+
+	for err := range errs {
+		t.Fatalf("concurrent Open() failed: %v", err)
+	}
+
+	var opened []*Store
+	for s := range stores {
+		opened = append(opened, s)
+	}
+	if len(opened) != workers {
+		t.Fatalf("opened %d stores, want %d", len(opened), workers)
+	}
+	defer func() {
+		for _, s := range opened {
+			_ = s.Close()
+		}
+	}()
+
+	ver, err := opened[0].SchemaVersion(context.Background())
+	if err != nil || ver != 1 {
+		t.Fatalf("SchemaVersion() = (%d, %v), want (1, nil)", ver, err)
+	}
+	vol := 75
+	if _, err := opened[0].UpsertGuildSettings(context.Background(), GuildSettings{
+		GuildID:       "101010",
+		DefaultVolume: &vol,
+	}); err != nil {
+		t.Fatalf("UpsertGuildSettings after concurrent Open failed: %v", err)
+	}
+}
+
+func TestStoreSpecialCharacterPathsAndDSN(t *testing.T) {
+	// Verify Windows drive-letter DSN keeps drive prefix while escaping '#' and spaces.
+	winDSN := buildSQLiteDSN("C:/Users/my user/dir#1/cadence.db", 5*time.Second)
+	if !strings.HasPrefix(winDSN, "file:C:/Users/my%20user/dir%231/cadence.db?") {
+		t.Fatalf("buildSQLiteDSN(windows) = %q, unexpected prefix", winDSN)
+	}
+
+	root := t.TempDir()
+	cases := []struct {
+		name      string
+		relDir    string
+		filename  string
+		truncated string
+	}{
+		{name: "Spaces", relDir: "my dir", filename: "my db.db"},
+		{name: "Hash", relDir: "dir#1", filename: "db#2.db", truncated: "dir"},
+		{name: "QuestionMark", relDir: "dir?1", filename: "db?2.db", truncated: "dir"},
+		{name: "Percent", relDir: "100%dir", filename: "db%20.db"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(root, tc.relDir, tc.filename)
+			s, err := Open(context.Background(), Options{
+				DBPath:      dbPath,
+				BusyTimeout: 2 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("Open(%q) failed: %v", dbPath, err)
+			}
+			defer func() { _ = s.Close() }()
+
+			if _, err := os.Stat(dbPath); err != nil {
+				t.Fatalf("expected database file at %q: %v", dbPath, err)
+			}
+			if tc.truncated != "" {
+				truncPath := filepath.Join(root, tc.truncated)
+				if _, err := os.Stat(truncPath); !os.IsNotExist(err) {
+					t.Fatalf("unexpected truncated file/dir created at %q (err=%v)", truncPath, err)
+				}
+			}
+
+			var journalMode string
+			var foreignKeys int
+			var busyTimeout int
+			if err := s.db.QueryRow("PRAGMA journal_mode;").Scan(&journalMode); err != nil || journalMode != "wal" {
+				t.Fatalf("journal_mode = (%q, %v), want (wal, nil)", journalMode, err)
+			}
+			if err := s.db.QueryRow("PRAGMA foreign_keys;").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+				t.Fatalf("foreign_keys = (%d, %v), want (1, nil)", foreignKeys, err)
+			}
+			if err := s.db.QueryRow("PRAGMA busy_timeout;").Scan(&busyTimeout); err != nil || busyTimeout != 2000 {
+				t.Fatalf("busy_timeout = (%d, %v), want (2000, nil)", busyTimeout, err)
+			}
+		})
+	}
+}

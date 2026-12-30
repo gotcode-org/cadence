@@ -38,6 +38,7 @@ import (
 	"gotcode.org/gotcode/cadence/internal/dave"
 	"gotcode.org/gotcode/cadence/internal/discord"
 	"gotcode.org/gotcode/cadence/internal/observe"
+	"gotcode.org/gotcode/cadence/internal/storage"
 	"gotcode.org/gotcode/cadence/internal/voice"
 )
 
@@ -133,6 +134,19 @@ func runWithFactories(
 		observe.WithSecretValues(secrets...),
 	)
 
+	var store *storage.Store
+	if cfg.Storage.Enabled() {
+		store, err = storage.Open(ctx, storage.Options{
+			DBPath:      cfg.Storage.DBPath,
+			BusyTimeout: cfg.Storage.BusyTimeout,
+		})
+		if err != nil {
+			logger.Error("failed to initialize storage", slog.Any("err", err))
+			return 1
+		}
+		logger.Info("storage initialized", slog.String("db_path", store.DBPath()))
+	}
+
 	metrics := observe.NewMetrics(version)
 	readiness := observe.NewReadiness(metrics)
 	readiness.SetReady(false, "connecting to discord")
@@ -149,10 +163,12 @@ func runWithFactories(
 		}, logger, metrics, readiness)
 		if err != nil {
 			logger.Error("failed to initialize observability server", slog.Any("err", err))
+			shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, nil, nil, store)
 			return 1
 		}
 		if err := srv.Start(ctx); err != nil {
 			logger.Error("failed to start observability server", slog.Any("err", err))
+			shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, nil, nil, store)
 			return 1
 		}
 		if addr := srv.Addr(); addr != nil {
@@ -198,7 +214,7 @@ func runWithFactories(
 	})
 	if err != nil {
 		logger.Error("failed to initialize discord bot registry", slog.Any("err", err))
-		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, nil, srv)
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, nil, srv, store)
 		return 1
 	}
 
@@ -206,13 +222,13 @@ func runWithFactories(
 	if err := registry.Open(connectCtx); err != nil {
 		connectCancel()
 		logger.Error("failed to open discord gateways", slog.Any("err", err))
-		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, registry, srv)
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, registry, srv, store)
 		return 1
 	}
 	if err := registry.WaitReady(connectCtx); err != nil {
 		connectCancel()
 		logger.Error("discord gateways did not become ready", slog.Any("err", err))
-		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, registry, srv)
+		shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, registry, srv, store)
 		return 1
 	}
 	connectCancel()
@@ -232,7 +248,7 @@ func runWithFactories(
 	<-ctx.Done()
 	logger.Info("cadence shutting down")
 
-	exitCode := shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, registry, srv)
+	exitCode := shutdownResources(logger, cfg.App.ShutdownTimeout, readiness, registry, srv, store)
 	logger.Info("cadence stopped")
 	return exitCode
 }
@@ -243,6 +259,7 @@ func shutdownResources(
 	readiness *observe.Readiness,
 	registry *discord.BotRegistry,
 	srv *observe.Server,
+	store *storage.Store,
 ) int {
 	if readiness != nil {
 		readiness.SetReady(false, "shutting down")
@@ -261,6 +278,12 @@ func shutdownResources(
 	if srv != nil {
 		if err := srv.Shutdown(shutCtx); err != nil {
 			logger.Error("observability server shutdown error", slog.Any("err", err))
+			exitCode = 1
+		}
+	}
+	if store != nil {
+		if err := store.Close(); err != nil {
+			logger.Error("storage close error", slog.Any("err", err))
 			exitCode = 1
 		}
 	}

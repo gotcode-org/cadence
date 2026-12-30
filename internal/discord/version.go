@@ -47,6 +47,7 @@ var directModulePaths = map[string]string{
 	"github.com/prometheus/client_golang": "prometheus/client_golang",
 	"github.com/thomas-vilte/dave-go":     "dave-go",
 	"go.yaml.in/yaml/v3":                  "yaml/v3",
+	"modernc.org/sqlite":                  "sqlite",
 }
 
 type depInfo struct {

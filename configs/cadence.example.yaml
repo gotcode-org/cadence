@@ -46,3 +46,12 @@ media:
   # Mount this directory read-only in production deployments.
   root_dir: ""
   ffmpeg_path: ffmpeg
+
+storage:
+  # Leave both data_dir and db_path empty to disable persistent storage.
+  # Relative paths are resolved relative to the process working directory.
+  data_dir: ""
+  db_path: ""
+  backup_dir: ""
+  backup_retention: 7
+  busy_timeout: 5s

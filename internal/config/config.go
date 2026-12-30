@@ -64,6 +64,8 @@ const (
 	defaultObsMetricsPath               = "/metrics"
 	defaultReadHeaderTimeout            = 5 * time.Second
 	defaultMediaFFmpegPath              = "ffmpeg"
+	defaultStorageBackupRetention       = 7
+	defaultStorageBusyTimeout           = 5 * time.Second
 )
 
 // ErrInvalidConfig indicates that configuration loading or validation failed.
@@ -222,6 +224,24 @@ type MediaConfig struct {
 	FFprobePath string `yaml:"ffprobe_path"`
 }
 
+// StorageConfig holds SQLite persistence and backup configuration.
+//
+// When both DataDir and DBPath are empty, persistence is disabled. Configuring
+// either DataDir or DBPath enables persistence. Relative paths are resolved
+// relative to the process working directory.
+type StorageConfig struct {
+	DataDir         string        `yaml:"data_dir"`
+	DBPath          string        `yaml:"db_path"`
+	BackupDir       string        `yaml:"backup_dir"`
+	BackupRetention int           `yaml:"backup_retention"`
+	BusyTimeout     time.Duration `yaml:"busy_timeout"`
+}
+
+// Enabled reports whether persistent storage is configured.
+func (c StorageConfig) Enabled() bool {
+	return strings.TrimSpace(c.DataDir) != "" || strings.TrimSpace(c.DBPath) != ""
+}
+
 // Config is the validated top-level Cadence application configuration.
 type Config struct {
 	App           AppConfig           `yaml:"app"`
@@ -230,6 +250,7 @@ type Config struct {
 	Logging       LoggingConfig       `yaml:"logging"`
 	Observability ObservabilityConfig `yaml:"observability"`
 	Media         MediaConfig         `yaml:"media"`
+	Storage       StorageConfig       `yaml:"storage"`
 }
 
 // ======================================================================================
@@ -273,6 +294,10 @@ func Default() Config {
 		Media: MediaConfig{
 			FFmpegPath: defaultMediaFFmpegPath,
 		},
+		Storage: StorageConfig{
+			BackupRetention: defaultStorageBackupRetention,
+			BusyTimeout:     defaultStorageBusyTimeout,
+		},
 	}
 }
 
@@ -315,6 +340,14 @@ func (c Config) LogValue() slog.Value {
 			slog.String("root_dir", strings.TrimSpace(c.Media.RootDir)),
 			slog.String("ffmpeg_path", strings.TrimSpace(c.Media.FFmpegPath)),
 			slog.String("ffprobe_path", strings.TrimSpace(c.Media.FFprobePath)),
+		),
+		slog.Group("storage",
+			slog.Bool("enabled", c.Storage.Enabled()),
+			slog.String("data_dir", strings.TrimSpace(c.Storage.DataDir)),
+			slog.String("db_path", strings.TrimSpace(c.Storage.DBPath)),
+			slog.String("backup_dir", strings.TrimSpace(c.Storage.BackupDir)),
+			slog.Int("backup_retention", c.Storage.BackupRetention),
+			slog.Duration("busy_timeout", c.Storage.BusyTimeout),
 		),
 	)
 }
@@ -591,6 +624,29 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	if v := getenv("CADENCE_MEDIA_FFPROBE_PATH"); v != "" {
 		cfg.Media.FFprobePath = strings.TrimSpace(v)
 	}
+	if v := getenv("CADENCE_STORAGE_DATA_DIR"); v != "" {
+		cfg.Storage.DataDir = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_STORAGE_DB_PATH"); v != "" {
+		cfg.Storage.DBPath = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_STORAGE_BACKUP_DIR"); v != "" {
+		cfg.Storage.BackupDir = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_STORAGE_BACKUP_RETENTION"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_STORAGE_BACKUP_RETENTION: %w", ErrInvalidConfig, err)
+		}
+		cfg.Storage.BackupRetention = n
+	}
+	if v := getenv("CADENCE_STORAGE_BUSY_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_STORAGE_BUSY_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Storage.BusyTimeout = d
+	}
 	return nil
 }
 
@@ -711,6 +767,47 @@ func (c *Config) Validate() error {
 		}
 		if c.Media.FFmpegPath == "" {
 			return fmt.Errorf("%w: media.ffmpeg_path must not be empty when media.root_dir is set", ErrInvalidConfig)
+		}
+	}
+
+	c.Storage.DataDir = strings.TrimSpace(c.Storage.DataDir)
+	c.Storage.DBPath = strings.TrimSpace(c.Storage.DBPath)
+	c.Storage.BackupDir = strings.TrimSpace(c.Storage.BackupDir)
+	for _, p := range []struct {
+		name string
+		val  string
+	}{
+		{"data_dir", c.Storage.DataDir},
+		{"db_path", c.Storage.DBPath},
+		{"backup_dir", c.Storage.BackupDir},
+	} {
+		if strings.ContainsRune(p.val, '\x00') {
+			return fmt.Errorf("%w: storage.%s contains null byte", ErrInvalidConfig, p.name)
+		}
+	}
+	if c.Storage.BackupRetention < 0 {
+		return fmt.Errorf("%w: storage.backup_retention must be non-negative, got %d", ErrInvalidConfig, c.Storage.BackupRetention)
+	}
+	if c.Storage.BusyTimeout <= 0 {
+		return fmt.Errorf("%w: storage.busy_timeout must be positive, got %s", ErrInvalidConfig, c.Storage.BusyTimeout)
+	}
+	if !c.Storage.Enabled() {
+		if c.Storage.BackupDir != "" {
+			return fmt.Errorf("%w: storage.backup_dir requires storage.data_dir or storage.db_path", ErrInvalidConfig)
+		}
+	} else {
+		if c.Storage.DataDir != "" {
+			c.Storage.DataDir = filepath.Clean(c.Storage.DataDir)
+		}
+		if c.Storage.DBPath != "" {
+			c.Storage.DBPath = filepath.Clean(c.Storage.DBPath)
+		} else {
+			c.Storage.DBPath = filepath.Join(c.Storage.DataDir, "cadence.db")
+		}
+		if c.Storage.BackupDir != "" {
+			c.Storage.BackupDir = filepath.Clean(c.Storage.BackupDir)
+		} else if c.Storage.DataDir != "" {
+			c.Storage.BackupDir = filepath.Join(c.Storage.DataDir, "backups")
 		}
 	}
 	return nil

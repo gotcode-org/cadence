@@ -1,0 +1,882 @@
+// ======================================================================
+//   MM'"""""`MM            dP   MM'""""'YMM                dP
+//   M' .mmm. `M            88   M' .mmm. `M                88
+//   M  MMMMMMMM .d8888b. d8888P M  MMMMMooM .d8888b. .d888b88 .d8888b.
+//   M  MMM   `M 88'  `88   88   M  MMMMMMMM 88'  `88 88'  `88 88ooood8
+//   M. `MMM' .M 88.  .88   88   M. `MMM' .M 88.  .88 88.  .88 88.  ...
+//   MM.     .MM `88888P'   dP   MM.     .dM `88888P' `88888P8 `88888P'
+//   MMMMMMMMMMM                 MMMMMMMMMMM
+// ======================================================================
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Justin Ovens
+// Copyright (C) 2026 The GotCode Collective
+// Copyright (C) 2026 GOTUNIX Networks
+//
+// See the LICENSE file in the project root for the full license details
+// ======================================================================
+
+package discord
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
+	"gotcode.org/gotcode/cadence/internal/voice"
+)
+
+// DefaultMaxQueueLen is the default maximum number of pending tracks per guild.
+const DefaultMaxQueueLen = 100
+
+var (
+	// ErrQueueFull indicates a guild's pending playback queue has reached its limit.
+	ErrQueueFull = errors.New("discord: playback queue is full")
+	// ErrPlaybackClosed indicates an operation was attempted after PlaybackManager.Shutdown began.
+	ErrPlaybackClosed = errors.New("discord: playback manager closed")
+	// ErrInvalidTrack indicates an empty or malformed TrackSpec was supplied.
+	ErrInvalidTrack = errors.New("discord: invalid track specification")
+	// ErrPlaybackTimeout indicates PlaybackManager.Shutdown exceeded the caller deadline.
+	ErrPlaybackTimeout = errors.New("discord: playback shutdown timed out")
+	// ErrNilVoiceTarget indicates PlaybackManager was constructed without a PlaybackVoiceTarget.
+	ErrNilVoiceTarget = errors.New("discord: playback voice target is nil")
+)
+
+// ======================================================================================
+// PlaybackState & Track Types
+// ======================================================================================
+
+// PlaybackState represents the playback lifecycle state for a single guild queue.
+type PlaybackState uint8
+
+const (
+	// PlaybackIdle indicates no active track is playing or paused.
+	PlaybackIdle PlaybackState = iota
+	// PlaybackPlaying indicates an active track is currently playing.
+	PlaybackPlaying
+	// PlaybackPaused indicates an active track (or empty paused state) is paused.
+	PlaybackPaused
+)
+
+// String returns a human-readable representation of PlaybackState.
+func (s PlaybackState) String() string {
+	switch s {
+	case PlaybackIdle:
+		return "idle"
+	case PlaybackPlaying:
+		return "playing"
+	case PlaybackPaused:
+		return "paused"
+	default:
+		return "unknown"
+	}
+}
+
+// TrackSpec describes a queued track before its audio.TrackSource is opened.
+type TrackSpec struct {
+	Source      string
+	DisplayName string
+	RequestedBy snowflake.ID
+}
+
+// TrackOpener opens an audio.TrackSource for a TrackSpec.
+type TrackOpener func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error)
+
+// LocalFileTrackOpener constructs a TrackOpener backed by FFmpeg and Pion Opus.
+func LocalFileTrackOpener(ffmpegPath string) TrackOpener {
+	bin := strings.TrimSpace(ffmpegPath)
+	return func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+		pcmSrc, err := audio.NewFFmpegPCMSource(ctx, spec.Source, audio.FFmpegOptions{BinaryPath: bin})
+		if err != nil {
+			return nil, err
+		}
+		encSrc, err := audio.NewPCMEncoderSource(pcmSrc, audio.PCMEncoderOptions{})
+		if err != nil {
+			_ = pcmSrc.Close()
+			return nil, err
+		}
+		return encSrc, nil
+	}
+}
+
+// QueueTrack represents a uniquely identified track within a guild queue.
+type QueueTrack struct {
+	ID          uint64
+	Spec        TrackSpec
+	RequestedAt time.Time
+}
+
+// PlaybackSnapshot holds a concurrency-safe deep copy of a guild's playback state.
+type PlaybackSnapshot struct {
+	GuildID       snowflake.ID
+	State         PlaybackState
+	Current       *QueueTrack
+	Queue         []QueueTrack
+	LastEndReason voice.TrackEndReason
+	LastEndErr    error
+}
+
+// EnqueueResult describes the outcome of PlaybackManager.Play.
+type EnqueueResult struct {
+	Track      QueueTrack
+	StartedNow bool
+	Position   int
+}
+
+// PlaybackVoiceTarget abstracts the per-guild voice operations required by PlaybackManager.
+type PlaybackVoiceTarget interface {
+	SetSourceWithID(ctx context.Context, guildID snowflake.ID, trackID uint64, src audio.TrackSource) error
+	ClearSource(ctx context.Context, guildID snowflake.ID) error
+	SetPlaybackPaused(ctx context.Context, guildID snowflake.ID, paused bool) error
+}
+
+// PlaybackOptions configures a PlaybackManager.
+type PlaybackOptions struct {
+	Voice       PlaybackVoiceTarget
+	OpenTrack   TrackOpener
+	MaxQueueLen int
+	Logger      *slog.Logger
+
+	nowFn func() time.Time
+}
+
+type trackEndEvent struct {
+	trackID uint64
+	reason  voice.TrackEndReason
+	err     error
+}
+
+// ======================================================================================
+// PlaybackManager
+// ======================================================================================
+
+// PlaybackManager owns independent per-guild playback queues and coordinators for a
+// single Discord BotIdentity / Client.
+type PlaybackManager struct {
+	voice       PlaybackVoiceTarget
+	openTrack   TrackOpener
+	maxQueueLen int
+	logger      *slog.Logger
+	nowFn       func() time.Time
+
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+
+	closedAtomic atomic.Bool
+	guilds       sync.Map // snowflake.ID -> *GuildPlayback
+
+	mu           sync.Mutex
+	closed       bool
+	shutdownDone chan struct{}
+	shutdownErr  error
+
+	opWG     sync.WaitGroup
+	workerWG sync.WaitGroup
+}
+
+// NewPlaybackManager constructs an open PlaybackManager.
+func NewPlaybackManager(opts PlaybackOptions) (*PlaybackManager, error) {
+	if opts.Voice == nil {
+		return nil, ErrNilVoiceTarget
+	}
+	maxLen := opts.MaxQueueLen
+	if maxLen <= 0 {
+		maxLen = DefaultMaxQueueLen
+	}
+	openTrack := opts.OpenTrack
+	if openTrack == nil {
+		openTrack = LocalFileTrackOpener("")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	nowFn := opts.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+	return &PlaybackManager{
+		voice:           opts.Voice,
+		openTrack:       openTrack,
+		maxQueueLen:     maxLen,
+		logger:          logger,
+		nowFn:           nowFn,
+		lifecycleCtx:    lifecycleCtx,
+		lifecycleCancel: lifecycleCancel,
+	}, nil
+}
+
+func (m *PlaybackManager) admitOp() (func(), error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrPlaybackClosed
+	}
+	m.opWG.Add(1)
+	m.mu.Unlock()
+	return m.opWG.Done, nil
+}
+
+func (m *PlaybackManager) getOrCreateGuild(guildID snowflake.ID) (*GuildPlayback, error) {
+	if v, ok := m.guilds.Load(guildID); ok {
+		if m.closedAtomic.Load() {
+			return nil, ErrPlaybackClosed
+		}
+		return v.(*GuildPlayback), nil
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrPlaybackClosed
+	}
+	if v, ok := m.guilds.Load(guildID); ok {
+		m.mu.Unlock()
+		return v.(*GuildPlayback), nil
+	}
+	gp := &GuildPlayback{
+		guildID: guildID,
+		mgr:     m,
+		opSem:   make(chan struct{}, 1),
+		wakeCh:  make(chan struct{}, 1),
+		state:   PlaybackIdle,
+	}
+	m.guilds.Store(guildID, gp)
+	m.workerWG.Add(1)
+	go gp.advanceLoop()
+	m.mu.Unlock()
+	return gp, nil
+}
+
+func (m *PlaybackManager) lookupGuild(guildID snowflake.ID) (*GuildPlayback, bool) {
+	v, ok := m.guilds.Load(guildID)
+	if !ok {
+		return nil, false
+	}
+	return v.(*GuildPlayback), true
+}
+
+// OnTrackEnded is invoked by AudioSender outside sender locks when an active track ends
+// naturally. It is lock-free and never blocks AudioSender.
+func (m *PlaybackManager) OnTrackEnded(guildID snowflake.ID, trackID uint64, reason voice.TrackEndReason, err error) {
+	if m.closedAtomic.Load() {
+		return
+	}
+	v, ok := m.guilds.Load(guildID)
+	if !ok {
+		return
+	}
+	gp := v.(*GuildPlayback)
+	gp.latestEnd.Store(&trackEndEvent{
+		trackID: trackID,
+		reason:  reason,
+		err:     err,
+	})
+	select {
+	case gp.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// Play starts spec immediately if the guild is idle (clearing any stale pause), or
+// appends spec to the guild's pending FIFO queue up to MaxQueueLen.
+func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec TrackSpec) (EnqueueResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if guildID == 0 || strings.TrimSpace(spec.Source) == "" {
+		return EnqueueResult{}, ErrInvalidTrack
+	}
+	if strings.TrimSpace(spec.DisplayName) == "" {
+		spec.DisplayName = spec.Source
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return EnqueueResult{}, err
+	}
+	defer doneOp()
+
+	gp, err := m.getOrCreateGuild(guildID)
+	if err != nil {
+		return EnqueueResult{}, err
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return EnqueueResult{}, err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	gp.nextTrackID++
+	track := QueueTrack{
+		ID:          gp.nextTrackID,
+		Spec:        spec,
+		RequestedAt: m.nowFn(),
+	}
+	if gp.current != nil {
+		if len(gp.queue) >= m.maxQueueLen {
+			gp.mu.Unlock()
+			return EnqueueResult{}, ErrQueueFull
+		}
+		gp.queue = append(gp.queue, track)
+		pos := len(gp.queue)
+		gp.mu.Unlock()
+		return EnqueueResult{
+			Track:      track,
+			StartedNow: false,
+			Position:   pos,
+		}, nil
+	}
+	wasPaused := gp.state == PlaybackPaused
+	gp.mu.Unlock()
+
+	if wasPaused {
+		if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
+			return EnqueueResult{}, err
+		}
+	}
+
+	if m.lifecycleCtx.Err() != nil {
+		return EnqueueResult{}, ErrPlaybackClosed
+	}
+
+	src, err := m.openTrack(m.lifecycleCtx, spec)
+	if err != nil {
+		return EnqueueResult{}, err
+	}
+
+	if m.lifecycleCtx.Err() != nil {
+		_ = src.Close()
+		return EnqueueResult{}, ErrPlaybackClosed
+	}
+
+	if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, track.ID, src); err != nil {
+		_ = src.Close()
+		return EnqueueResult{}, err
+	}
+
+	gp.mu.Lock()
+	gp.current = &track
+	gp.state = PlaybackPlaying
+	gp.mu.Unlock()
+
+	return EnqueueResult{
+		Track:      track,
+		StartedNow: true,
+		Position:   0,
+	}, nil
+}
+
+// Skip stops the current track and starts the next playable track (resuming if paused),
+// or transitions to idle if no pending track can be opened.
+func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*QueueTrack, *QueueTrack, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer doneOp()
+
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return nil, nil, nil
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	if gp.current == nil {
+		gp.mu.Unlock()
+		return nil, nil, nil
+	}
+	skipped := copyTrack(gp.current)
+	wasPaused := gp.state == PlaybackPaused
+	gp.mu.Unlock()
+
+	var lastOpenErr error
+	for {
+		cand, hasNext := gp.popNextLocked()
+		if !hasNext {
+			break
+		}
+		if m.lifecycleCtx.Err() != nil {
+			return nil, nil, ErrPlaybackClosed
+		}
+		src, openErr := m.openTrack(m.lifecycleCtx, cand.Spec)
+		if openErr != nil {
+			lastOpenErr = openErr
+			m.logger.Warn("failed to open next queued track during skip",
+				slog.Int64("guild_id", int64(guildID)),
+				slog.String("track", cand.Spec.DisplayName),
+				slog.Any("err", openErr),
+			)
+			continue
+		}
+		if m.lifecycleCtx.Err() != nil {
+			_ = src.Close()
+			return nil, nil, ErrPlaybackClosed
+		}
+
+		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, src); err != nil {
+			_ = src.Close()
+			if isNoSessionErr(err) {
+				gp.mu.Lock()
+				gp.current = nil
+				gp.state = PlaybackIdle
+				gp.mu.Unlock()
+			}
+			return nil, nil, err
+		}
+
+		gp.mu.Lock()
+		gp.current = &cand
+		gp.mu.Unlock()
+
+		if wasPaused {
+			if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
+				gp.mu.Lock()
+				gp.state = PlaybackPaused
+				gp.mu.Unlock()
+				nextCopy := copyTrack(&cand)
+				return skipped, nextCopy, err
+			}
+		}
+
+		gp.mu.Lock()
+		gp.state = PlaybackPlaying
+		gp.mu.Unlock()
+		return skipped, copyTrack(&cand), nil
+	}
+
+	clearErr := m.voice.ClearSource(m.lifecycleCtx, guildID)
+	if clearErr != nil && !isNoSessionErr(clearErr) {
+		return nil, nil, errors.Join(clearErr, lastOpenErr)
+	}
+
+	if wasPaused && clearErr == nil {
+		if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil {
+			gp.mu.Lock()
+			gp.current = nil
+			gp.state = PlaybackPaused
+			gp.mu.Unlock()
+			return skipped, nil, errors.Join(unpauseErr, lastOpenErr)
+		}
+	}
+
+	gp.mu.Lock()
+	gp.current = nil
+	gp.state = PlaybackIdle
+	gp.mu.Unlock()
+	return skipped, nil, lastOpenErr
+}
+
+// Pause pauses active playback without clearing the current track or pending queue.
+func (m *PlaybackManager) Pause(ctx context.Context, guildID snowflake.ID) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return false, err
+	}
+	defer doneOp()
+
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return false, nil
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return false, err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	if gp.current == nil || gp.state != PlaybackPlaying {
+		gp.mu.Unlock()
+		return false, nil
+	}
+	gp.mu.Unlock()
+
+	if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, true); err != nil {
+		return false, err
+	}
+
+	gp.mu.Lock()
+	gp.state = PlaybackPaused
+	gp.mu.Unlock()
+	return true, nil
+}
+
+// Resume resumes paused playback from the existing source.
+func (m *PlaybackManager) Resume(ctx context.Context, guildID snowflake.ID) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return false, err
+	}
+	defer doneOp()
+
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return false, nil
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return false, err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	if gp.current == nil || gp.state != PlaybackPaused {
+		gp.mu.Unlock()
+		return false, nil
+	}
+	gp.mu.Unlock()
+
+	if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
+		return false, err
+	}
+
+	gp.mu.Lock()
+	gp.state = PlaybackPlaying
+	gp.mu.Unlock()
+	return true, nil
+}
+
+// Clear removes all pending tracks for guildID while preserving the current track and state.
+func (m *PlaybackManager) Clear(ctx context.Context, guildID snowflake.ID) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return 0, err
+	}
+	defer doneOp()
+
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return 0, nil
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return 0, err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	cleared := len(gp.queue)
+	gp.queue = nil
+	gp.mu.Unlock()
+	return cleared, nil
+}
+
+// Stop clears the pending queue and stops the currently playing track.
+func (m *PlaybackManager) Stop(ctx context.Context, guildID snowflake.ID) error {
+	return m.resetGuild(ctx, guildID)
+}
+
+// HandleLeave clears the pending queue and active track upon explicit !leave.
+func (m *PlaybackManager) HandleLeave(ctx context.Context, guildID snowflake.ID) error {
+	return m.resetGuild(ctx, guildID)
+}
+
+// HandleExternalDisconnect clears the pending queue and active track when Discord
+// disconnects the identity externally so state is never stranded after Release.
+func (m *PlaybackManager) HandleExternalDisconnect(ctx context.Context, guildID snowflake.ID) error {
+	return m.resetGuild(ctx, guildID)
+}
+
+func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return err
+	}
+	defer doneOp()
+
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return nil
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return err
+	}
+	defer gp.unlockOp()
+
+	gp.mu.Lock()
+	gp.queue = nil
+	wasPaused := gp.state == PlaybackPaused
+	hasCurrent := gp.current != nil
+	gp.mu.Unlock()
+
+	if !hasCurrent {
+		if wasPaused {
+			if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil && !isNoSessionErr(unpauseErr) {
+				return unpauseErr
+			}
+			gp.mu.Lock()
+			gp.state = PlaybackIdle
+			gp.mu.Unlock()
+		}
+		return nil
+	}
+
+	clearErr := m.voice.ClearSource(m.lifecycleCtx, guildID)
+	if clearErr != nil && !isNoSessionErr(clearErr) {
+		return clearErr
+	}
+
+	if wasPaused && clearErr == nil {
+		if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil && !isNoSessionErr(unpauseErr) {
+			gp.mu.Lock()
+			gp.current = nil
+			gp.state = PlaybackPaused
+			gp.mu.Unlock()
+			return unpauseErr
+		}
+	}
+
+	gp.mu.Lock()
+	gp.current = nil
+	gp.state = PlaybackIdle
+	gp.mu.Unlock()
+	return nil
+}
+
+// Snapshot returns a concurrency-safe deep copy of guildID's playback state.
+func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return PlaybackSnapshot{
+			GuildID: guildID,
+			State:   PlaybackIdle,
+		}
+	}
+	gp.mu.Lock()
+	defer gp.mu.Unlock()
+
+	var qCopy []QueueTrack
+	if len(gp.queue) > 0 {
+		qCopy = make([]QueueTrack, len(gp.queue))
+		copy(qCopy, gp.queue)
+	}
+	return PlaybackSnapshot{
+		GuildID:       guildID,
+		State:         gp.state,
+		Current:       copyTrack(gp.current),
+		Queue:         qCopy,
+		LastEndReason: gp.lastEndReason,
+		LastEndErr:    gp.lastEndErr,
+	}
+}
+
+// Shutdown rejects new operations, cancels in-flight source openings and waits, and
+// drains all admitted operations and advancement workers within ctx.
+func (m *PlaybackManager) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.mu.Lock()
+	if m.shutdownDone != nil {
+		done := m.shutdownDone
+		m.mu.Unlock()
+		select {
+		case <-done:
+			m.mu.Lock()
+			err := m.shutdownErr
+			m.mu.Unlock()
+			return err
+		case <-ctx.Done():
+			return errors.Join(ErrPlaybackTimeout, ctx.Err())
+		}
+	}
+	done := make(chan struct{})
+	m.closed = true
+	m.closedAtomic.Store(true)
+	m.shutdownDone = done
+	m.lifecycleCancel()
+	m.mu.Unlock()
+
+	drained := make(chan struct{})
+	go func() {
+		m.opWG.Wait()
+		m.workerWG.Wait()
+		close(drained)
+	}()
+
+	var err error
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		err = errors.Join(ErrPlaybackTimeout, ctx.Err())
+	}
+
+	m.mu.Lock()
+	m.shutdownErr = err
+	m.mu.Unlock()
+	close(done)
+	return err
+}
+
+// ======================================================================================
+// GuildPlayback
+// ======================================================================================
+
+// GuildPlayback serializes queue mutations and natural track advancement for one guild.
+type GuildPlayback struct {
+	guildID snowflake.ID
+	mgr     *PlaybackManager
+	opSem   chan struct{}
+	wakeCh  chan struct{}
+
+	latestEnd atomic.Pointer[trackEndEvent]
+
+	mu            sync.Mutex
+	state         PlaybackState
+	current       *QueueTrack
+	queue         []QueueTrack
+	nextTrackID   uint64
+	lastEndReason voice.TrackEndReason
+	lastEndErr    error
+}
+
+func (gp *GuildPlayback) lockOp(ctx context.Context) error {
+	select {
+	case gp.opSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-gp.mgr.lifecycleCtx.Done():
+		return ErrPlaybackClosed
+	}
+}
+
+func (gp *GuildPlayback) unlockOp() {
+	<-gp.opSem
+}
+
+func (gp *GuildPlayback) popNextLocked() (QueueTrack, bool) {
+	gp.mu.Lock()
+	defer gp.mu.Unlock()
+	if len(gp.queue) == 0 {
+		return QueueTrack{}, false
+	}
+	next := gp.queue[0]
+	copy(gp.queue, gp.queue[1:])
+	gp.queue[len(gp.queue)-1] = QueueTrack{}
+	gp.queue = gp.queue[:len(gp.queue)-1]
+	return next, true
+}
+
+func (gp *GuildPlayback) advanceLoop() {
+	defer gp.mgr.workerWG.Done()
+	for {
+		select {
+		case <-gp.mgr.lifecycleCtx.Done():
+			return
+		case <-gp.wakeCh:
+		}
+		if gp.mgr.lifecycleCtx.Err() != nil {
+			return
+		}
+		if err := gp.lockOp(gp.mgr.lifecycleCtx); err != nil {
+			return
+		}
+		gp.handleTrackEnded()
+		gp.unlockOp()
+	}
+}
+
+func (gp *GuildPlayback) handleTrackEnded() {
+	ev := gp.latestEnd.Swap(nil)
+	if ev == nil {
+		return
+	}
+
+	gp.mu.Lock()
+	if gp.current == nil || gp.current.ID != ev.trackID {
+		gp.mu.Unlock()
+		return
+	}
+	gp.lastEndReason = ev.reason
+	gp.lastEndErr = ev.err
+	gp.current = nil
+	gp.mu.Unlock()
+
+	for {
+		cand, hasNext := gp.popNextLocked()
+		if !hasNext {
+			gp.mu.Lock()
+			gp.state = PlaybackIdle
+			gp.mu.Unlock()
+			return
+		}
+		if gp.mgr.lifecycleCtx.Err() != nil {
+			return
+		}
+		src, err := gp.mgr.openTrack(gp.mgr.lifecycleCtx, cand.Spec)
+		if err != nil {
+			gp.mgr.logger.Warn("failed to open next queued track during advancement",
+				slog.Int64("guild_id", int64(gp.guildID)),
+				slog.String("track", cand.Spec.DisplayName),
+				slog.Any("err", err),
+			)
+			continue
+		}
+		if gp.mgr.lifecycleCtx.Err() != nil {
+			_ = src.Close()
+			return
+		}
+		if err := gp.mgr.voice.SetSourceWithID(gp.mgr.lifecycleCtx, gp.guildID, cand.ID, src); err != nil {
+			_ = src.Close()
+			gp.mgr.logger.Warn("failed to install next queued track during advancement",
+				slog.Int64("guild_id", int64(gp.guildID)),
+				slog.String("track", cand.Spec.DisplayName),
+				slog.Any("err", err),
+			)
+			gp.mu.Lock()
+			gp.state = PlaybackIdle
+			gp.mu.Unlock()
+			return
+		}
+
+		gp.mu.Lock()
+		gp.current = &cand
+		gp.state = PlaybackPlaying
+		gp.mu.Unlock()
+		return
+	}
+}
+
+func copyTrack(t *QueueTrack) *QueueTrack {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func isNoSessionErr(err error) bool {
+	return errors.Is(err, voice.ErrSessionNotFound) || errors.Is(err, voice.ErrSessionClosed) || errors.Is(err, voice.ErrManagerClosed)
+}

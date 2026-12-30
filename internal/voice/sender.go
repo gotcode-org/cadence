@@ -313,6 +313,12 @@ func (s *AudioSender) SetSourceWithID(ctx context.Context, trackID uint64, src a
 	case <-cmd.done:
 		return cmd.err
 	case <-s.doneCh:
+		cmd.mu.Lock()
+		acc := cmd.accepted
+		cmd.mu.Unlock()
+		if acc {
+			return nil
+		}
 		return ErrSenderClosed
 	case <-ctx.Done():
 		cmd.mu.Lock()
@@ -372,6 +378,12 @@ func (s *AudioSender) ClearSource(ctx context.Context) error {
 	case <-cmd.done:
 		return cmd.err
 	case <-s.doneCh:
+		cmd.mu.Lock()
+		acc := cmd.accepted
+		cmd.mu.Unlock()
+		if acc {
+			return nil
+		}
 		return ErrSenderClosed
 	case <-ctx.Done():
 		cmd.mu.Lock()
@@ -748,8 +760,8 @@ func (s *AudioSender) handleCmd(cmd senderCmd) {
 				s.flushSilenceAndStopSpeaking(ctx)
 				cancel()
 			}
+			c.err = closeErr
 		}
-		c.err = closeErr
 		close(c.done)
 
 	case *playbackPauseCmd:

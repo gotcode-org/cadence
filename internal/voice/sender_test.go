@@ -957,3 +957,91 @@ func TestAudioSenderPlaybackPauseConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestAudioSenderSetSourceOwnershipContract(t *testing.T) {
+	t.Run("ReplacedSourceCloseErrorDoesNotFailNewSource", func(t *testing.T) {
+		st := NewSwitchableTransport()
+		tr := newFakeTransport()
+		_ = st.Attach(tr)
+
+		sender, err := NewAudioSender(st, SenderOptions{GuildID: 901, FrameInterval: 2 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("NewAudioSender() error: %v", err)
+		}
+		_ = sender.Start()
+		defer func() { _ = sender.Close(context.Background()) }()
+
+		src1 := &fakeTrackSource{
+			frames: [][]byte{{1}},
+			closeFn: func() error {
+				return errors.New("old close error")
+			},
+		}
+		if err := sender.SetSourceWithID(context.Background(), 1, src1); err != nil {
+			t.Fatalf("SetSourceWithID(1) error: %v", err)
+		}
+
+		src2 := &fakeTrackSource{frames: [][]byte{{2}}}
+		if err := sender.SetSourceWithID(context.Background(), 2, src2); err != nil {
+			t.Fatalf("SetSourceWithID(2) = %v, want nil despite old close error", err)
+		}
+		if src1.closeCount.Load() != 1 {
+			t.Fatalf("src1 closeCount = %d, want 1", src1.closeCount.Load())
+		}
+		if src2.closeCount.Load() != 0 {
+			t.Fatalf("src2 closeCount = %d, want 0 while owned by sender", src2.closeCount.Load())
+		}
+		if err := sender.Close(context.Background()); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+		if src2.closeCount.Load() != 1 {
+			t.Fatalf("src2 closeCount after Close = %d, want 1", src2.closeCount.Load())
+		}
+	})
+
+	t.Run("ConcurrentCloseAfterAcceptanceReturnsNil", func(t *testing.T) {
+		st := NewSwitchableTransport()
+		tr := newFakeTransport()
+		_ = st.Attach(tr)
+
+		sender, err := NewAudioSender(st, SenderOptions{GuildID: 902, FrameInterval: 2 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("NewAudioSender() error: %v", err)
+		}
+		_ = sender.Start()
+
+		acceptedOldClose := make(chan struct{})
+		releaseOldClose := make(chan struct{})
+		src1 := &fakeTrackSource{
+			frames: [][]byte{{1}},
+			closeFn: func() error {
+				close(acceptedOldClose)
+				<-releaseOldClose
+				return nil
+			},
+		}
+		if err := sender.SetSourceWithID(context.Background(), 1, src1); err != nil {
+			t.Fatalf("SetSourceWithID(1) error: %v", err)
+		}
+
+		src2 := &fakeTrackSource{frames: [][]byte{{2}}}
+		setErr := make(chan error, 1)
+		go func() {
+			setErr <- sender.SetSourceWithID(context.Background(), 2, src2)
+		}()
+
+		<-acceptedOldClose
+		// Trigger sender shutdown immediately after cmd2 was accepted, while old close blocks.
+		sender.BeginClose()
+		close(releaseOldClose)
+		if err := sender.WaitClosed(context.Background()); err != nil {
+			t.Fatalf("WaitClosed() error: %v", err)
+		}
+		if err := <-setErr; err != nil {
+			t.Fatalf("SetSourceWithID(2) after acceptance + concurrent Close = %v, want nil", err)
+		}
+		if src1.closeCount.Load() != 1 || src2.closeCount.Load() != 1 {
+			t.Fatalf("closeCounts src1=%d src2=%d, want 1/1", src1.closeCount.Load(), src2.closeCount.Load())
+		}
+	})
+}

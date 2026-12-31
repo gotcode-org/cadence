@@ -860,6 +860,79 @@ func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Durati
 	}
 }
 
+func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+	plTitle := strings.TrimSpace(pl.Title)
+	if plTitle == "" {
+		plTitle = "YouTube Playlist"
+	}
+	title := fmt.Sprintf("Now Playing Playlist — %s", plTitle)
+	if !res.StartedNow {
+		endPos := res.FirstPosition + len(res.Tracks) - 1
+		if endPos > res.FirstPosition {
+			title = fmt.Sprintf("Queued Playlist #%d–#%d — %s", res.FirstPosition, endPos, plTitle)
+		} else {
+			title = fmt.Sprintf("Queued Playlist #%d — %s", res.FirstPosition, plTitle)
+		}
+	}
+
+	var fields []PresentationField
+	if uploader := strings.TrimSpace(pl.Uploader); uploader != "" {
+		fields = append(fields, PresentationField{Name: "Channel / Uploader", Value: uploader, Inline: true})
+	}
+	fields = append(fields, PresentationField{Name: "Tracks", Value: pluralTracks(len(res.Tracks)), Inline: true})
+	if pl.SkippedCount > 0 {
+		fields = append(fields, PresentationField{Name: "Skipped", Value: fmt.Sprintf("%d unavailable", pl.SkippedCount), Inline: true})
+	}
+	if totalDur > 0 {
+		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(totalDur), Inline: true})
+	}
+	if len(res.Tracks) > 0 {
+		if req := strings.TrimSpace(res.Tracks[0].RequestedByName); req != "" {
+			fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
+		}
+	}
+	if res.StartedNow {
+		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
+			fields = append(fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
+		}
+	}
+
+	const maxPreview = 8
+	var lines []string
+	var thumb string
+	for i, qt := range res.Tracks {
+		if thumb == "" {
+			if u := strings.TrimSpace(qt.Spec.Metadata.ArtworkURL); u != "" {
+				thumb = u
+			}
+		}
+		if i >= maxPreview {
+			continue
+		}
+		name := trackDisplayTitle(qt)
+		line := fmt.Sprintf("%d. %s", i+1, name)
+		if qt.Spec.Metadata.Duration > 0 {
+			line += fmt.Sprintf(" (%s)", formatTrackDuration(qt.Spec.Metadata.Duration))
+		}
+		lines = append(lines, line)
+	}
+	if len(res.Tracks) > maxPreview {
+		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(len(res.Tracks)-maxPreview)))
+	}
+	if pl.SkippedCount > 0 {
+		lines = append(lines, fmt.Sprintf("Note: Skipped %d unavailable or unsupported video(s).", pl.SkippedCount))
+	}
+
+	return ResponsePresentation{
+		Tone:        ToneSuccess,
+		IdentityID:  id,
+		Title:       title,
+		Description: strings.Join(lines, "\n"),
+		Thumbnail:   thumb,
+		Fields:      fields,
+	}
+}
+
 func presentSearchResults(query string, modeLabel string, artists []audio.ArtistGroup, albums []audio.AlbumGroup, tracks []audio.MediaEntry) ResponsePresentation {
 	if len(artists) == 0 && len(albums) == 0 && len(tracks) == 0 {
 		msg := fmt.Sprintf("No matching %s found in the local media library for %q.", modeLabel, strings.TrimSpace(query))

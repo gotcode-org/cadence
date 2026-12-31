@@ -345,6 +345,7 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 	reg.router.defaultEmptyChannelGrace = opts.EmptyChannelGracePeriod
 	ytResolver := audio.NewYouTubeResolver(audio.YouTubeOptions{YTDLPPath: opts.YTDLPPath})
 	reg.router.youtubeResolveStreamFn = ytResolver.ResolveVideoStream
+	reg.router.youtubeResolvePlaylistFn = ytResolver.ResolvePlaylist
 	if mediaRoot != "" {
 		reg.router.mediaIndex = audio.NewMediaIndex(audio.MediaIndexOptions{
 			RootDir:   mediaRoot,

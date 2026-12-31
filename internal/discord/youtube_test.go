@@ -19,6 +19,7 @@ package discord
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -141,12 +142,12 @@ func TestYouTubeOnlyModeAndLocalPlaybackCoexistence(t *testing.T) {
 		t.Fatalf("expected clear local-unavailable error, got %+v", localOut.Presentation)
 	}
 
-	// Playlist-only YouTube URL rejected cleanly.
+	// Radio/mix YouTube playlist URL rejected cleanly.
 	plOut := regNoMedia.router.executeCommand(ctx, bot1.Client, commandRequest{
-		Command: "play", Arg: "https://www.youtube.com/playlist?list=PL123456", GuildID: guildID, AuthorID: 99,
+		Command: "play", Arg: "https://www.youtube.com/playlist?list=RD123456", GuildID: guildID, AuthorID: 99,
 	})
-	if plOut.Presentation == nil || plOut.Presentation.Tone != ToneError || !strings.Contains(RenderPlainText(*plOut.Presentation), "playlist URLs are not supported") {
-		t.Fatalf("expected playlist-unsupported error, got %+v", plOut.Presentation)
+	if plOut.Presentation == nil || plOut.Presentation.Tone != ToneError || !strings.Contains(RenderPlainText(*plOut.Presentation), "RD...") {
+		t.Fatalf("expected radio/mix-unsupported error, got %+v", plOut.Presentation)
 	}
 
 	// Video URL with v= and list= plays only the individual video.
@@ -691,5 +692,230 @@ func TestYouTubeTimeoutBudgetAndProviderClassification(t *testing.T) {
 	}
 	if seenProvider != "youtube" {
 		t.Fatalf("TrackSpec.Metadata.Provider = %q, want %q", seenProvider, "youtube")
+	}
+}
+
+func TestYouTubePlaylistPrefixSlashParityOrderingLazyOpenAndErrors(t *testing.T) {
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+		},
+		Version: "v0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	if reg.router.youtubeResolvePlaylistFn == nil {
+		t.Fatal("expected NewBotRegistry to wire youtubeResolvePlaylistFn")
+	}
+
+	bot1, _ := reg.Identity("primary")
+	bot1.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 1001}})
+
+	chID := snowflake.ID(500)
+	reg.router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &chID}, true
+	}
+	var joinCalls int
+	reg.router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error {
+		joinCalls++
+		return nil
+	}
+
+	var openedSpecs []TrackSpec
+	pb, err := NewPlaybackManager(PlaybackOptions{
+		Voice: newFakeVoiceTarget(),
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			openedSpecs = append(openedSpecs, spec)
+			return &trackingStreamSource{frames: 5}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = pb.Shutdown(context.Background()) }()
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return pb }
+
+	var singleVideoCalls int
+	reg.router.youtubeResolveStreamFn = func(_ context.Context, rawURL string) (audio.ResolvedYouTubeVideo, error) {
+		singleVideoCalls++
+		return audio.ResolvedYouTubeVideo{
+			Metadata: audio.TrackMetadata{Title: "Single Video", Provider: "youtube", SourceURL: rawURL},
+		}, nil
+	}
+
+	var playlistCalls int
+	reg.router.youtubeResolvePlaylistFn = func(_ context.Context, rawURL string) (audio.YouTubePlaylist, error) {
+		playlistCalls++
+		return audio.YouTubePlaylist{
+			ID:           "PL12345",
+			Title:        "Synthwave Mix",
+			Uploader:     "Channel One",
+			SourceURL:    rawURL,
+			SkippedCount: 2,
+			Entries: []audio.YouTubePlaylistEntry{
+				{
+					ID: "aaaaaaaaaaa",
+					Metadata: audio.TrackMetadata{
+						Title:      "Track One",
+						Artist:     "Artist A",
+						Duration:   180 * time.Second,
+						Provider:   "youtube",
+						SourceURL:  "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+						ArtworkURL: "https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg",
+					},
+				},
+				{
+					ID: "bbbbbbbbbbb",
+					Metadata: audio.TrackMetadata{
+						Title:     "Track Two",
+						Artist:    "Artist B",
+						Duration:  240 * time.Second,
+						Provider:  "youtube",
+						SourceURL: "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+					},
+				},
+			},
+		}, nil
+	}
+
+	const guildID = snowflake.ID(88)
+	ctx := context.Background()
+
+	// 1. --track/-t with playlist-only URL is rejected before extraction or voice join.
+	trackReject := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: "--track https://www.youtube.com/playlist?list=PL12345", GuildID: guildID, AuthorID: 99,
+	})
+	if trackReject.Presentation == nil || trackReject.Presentation.Tone != ToneError ||
+		!strings.Contains(RenderPlainText(*trackReject.Presentation), "--track (-t)") {
+		t.Fatalf("expected --track rejection for playlist URL, got %+v", trackReject.Presentation)
+	}
+	if playlistCalls != 0 || joinCalls != 0 {
+		t.Fatalf("rejected --track playlist should not resolve or join voice: playlistCalls=%d joinCalls=%d", playlistCalls, joinCalls)
+	}
+
+	// 2. RD... radio/mix URL is rejected before joining voice.
+	radioReject := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: "https://www.youtube.com/playlist?list=RD91w6Q2tytLc", GuildID: guildID, AuthorID: 99,
+	})
+	if radioReject.Presentation == nil || radioReject.Presentation.Tone != ToneError ||
+		!strings.Contains(RenderPlainText(*radioReject.Presentation), "RD...") {
+		t.Fatalf("expected RD... rejection, got %+v", radioReject.Presentation)
+	}
+	if joinCalls != 0 {
+		t.Fatalf("RD... rejection should not join voice, got %d", joinCalls)
+	}
+
+	// 3. Prefix !play <playlist-url> queues ordered entries with Stream==nil and reports skipped count.
+	plOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: "https://www.youtube.com/playlist?list=PL12345", GuildID: guildID, AuthorID: 99, AuthorName: "Tester",
+	})
+	if plOut.Presentation == nil || plOut.Presentation.Tone != ToneSuccess {
+		t.Fatalf("prefix playlist play failed: %+v", plOut.Presentation)
+	}
+	plPlain := RenderPlainText(*plOut.Presentation)
+	for _, want := range []string{"Now Playing Playlist — Synthwave Mix", "Channel One", "2 tracks", "2 unavailable", "1. Track One", "2. Track Two"} {
+		if !strings.Contains(plPlain, want) {
+			t.Fatalf("playlist presentation missing %q:\n%s", want, plPlain)
+		}
+	}
+	if plOut.Presentation.Thumbnail != "https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg" {
+		t.Fatalf("unexpected playlist thumbnail: %q", plOut.Presentation.Thumbnail)
+	}
+	if len(openedSpecs) != 1 || openedSpecs[0].Stream != nil || openedSpecs[0].Source != "https://www.youtube.com/watch?v=aaaaaaaaaaa" {
+		t.Fatalf("expected lazy Stream=nil open for first track, got %+v", openedSpecs)
+	}
+	snap := pb.Snapshot(guildID)
+	if snap.Current == nil || snap.Current.Spec.Metadata.Title != "Track One" || len(snap.Queue) != 1 || snap.Queue[0].Spec.Metadata.Title != "Track Two" {
+		t.Fatalf("unexpected queue after playlist: current=%+v queue=%+v", snap.Current, snap.Queue)
+	}
+	if snap.Queue[0].Spec.Stream != nil {
+		t.Fatalf("expected queued playlist track to have Stream==nil, got %+v", snap.Queue[0].Spec.Stream)
+	}
+
+	// 4. watch?v=VIDEO&list=PLAYLIST still plays only the single video.
+	vidOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345", GuildID: guildID, AuthorID: 99,
+	})
+	if vidOut.Presentation == nil || vidOut.Presentation.Tone != ToneSuccess || singleVideoCalls != 1 {
+		t.Fatalf("watch?v=...&list=... should use single-video path: calls=%d out=%+v", singleVideoCalls, vidOut.Presentation)
+	}
+
+	// 5. Slash /play query:<playlist-url> parity.
+	deferredCh := make(chan ResponsePresentation, 1)
+	reg.router.deferFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate) error { return nil }
+	reg.router.updatePresFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error {
+		deferredCh <- p
+		return nil
+	}
+	slashPayload := map[string]any{
+		"id": "1", "application_id": "2", "type": 2, "guild_id": guildID.String(),
+		"channel": map[string]any{"id": "600", "type": 0},
+		"member":  map[string]any{"user": map[string]any{"id": "99", "username": "u"}},
+		"data": map[string]any{
+			"id": "3", "name": "play", "type": 1,
+			"options": []map[string]any{
+				{"name": "query", "type": 3, "value": "https://www.youtube.com/playlist?list=PL12345"},
+			},
+		},
+	}
+	rawJSON, _ := json.Marshal(slashPayload)
+	var appInter disgodiscord.ApplicationCommandInteraction
+	if err := json.Unmarshal(rawJSON, &appInter); err != nil {
+		t.Fatalf("unmarshal slash interaction: %v", err)
+	}
+	reg.router.HandleInteraction(bot1.Client, &events.ApplicationCommandInteractionCreate{ApplicationCommandInteraction: appInter})
+	select {
+	case p := <-deferredCh:
+		if p.Tone != ToneSuccess || !strings.Contains(p.Title, "Queued Playlist") {
+			t.Fatalf("slash /play playlist outcome = %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slash /play playlist")
+	}
+
+	// 6. Queue capacity failure aborts atomically without partial mutation.
+	pbSmall, err := NewPlaybackManager(PlaybackOptions{
+		Voice:       newFakeVoiceTarget(),
+		OpenTrack:   func(_ context.Context, _ TrackSpec) (audio.TrackSource, error) { return &trackingStreamSource{frames: 1}, nil },
+		MaxQueueLen: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager(small) error: %v", err)
+	}
+	defer func() { _ = pbSmall.Shutdown(ctx) }()
+	_, _ = pbSmall.Play(ctx, guildID, TrackSpec{Source: "seed.mp3"})
+	_, _ = pbSmall.Play(ctx, guildID, TrackSpec{Source: "q1.mp3"})
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return pbSmall }
+
+	capOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: "https://www.youtube.com/playlist?list=PL12345", GuildID: guildID, AuthorID: 99,
+	})
+	if capOut.Presentation == nil || capOut.Presentation.Tone != ToneError ||
+		!strings.Contains(RenderPlainText(*capOut.Presentation), "does not have room") {
+		t.Fatalf("expected atomic ErrQueueFull rejection, got %+v", capOut.Presentation)
+	}
+	if len(pbSmall.Snapshot(guildID).Queue) != 1 {
+		t.Fatalf("capacity failure mutated queue: %+v", pbSmall.Snapshot(guildID).Queue)
+	}
+
+	// 7. Empty playlist error does not join voice.
+	joinBefore := joinCalls
+	reg.router.youtubeResolvePlaylistFn = func(_ context.Context, _ string) (audio.YouTubePlaylist, error) {
+		return audio.YouTubePlaylist{}, audio.ErrYouTubePlaylistEmpty
+	}
+	emptyOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: "https://www.youtube.com/playlist?list=PLempty", GuildID: guildID, AuthorID: 99,
+	})
+	if emptyOut.Presentation == nil || emptyOut.Presentation.Tone != ToneError ||
+		!strings.Contains(RenderPlainText(*emptyOut.Presentation), "no playable videos") {
+		t.Fatalf("expected empty playlist error, got %+v", emptyOut.Presentation)
+	}
+	if joinCalls != joinBefore {
+		t.Fatalf("empty playlist should not join voice: %d -> %d", joinBefore, joinCalls)
 	}
 }

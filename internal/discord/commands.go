@@ -242,8 +242,9 @@ type CommandRouter struct {
 	sessionStateFn   func(id *BotIdentity, guildID snowflake.ID) (voice.SessionState, snowflake.ID, bool)
 	playbackFn       func(id *BotIdentity) *PlaybackManager
 	probeMetaFn            func(ctx context.Context, path string) audio.TrackMetadata
-	youtubeResolveFn       func(ctx context.Context, rawURL string) (audio.TrackMetadata, error)
-	youtubeResolveStreamFn func(ctx context.Context, rawURL string) (audio.ResolvedYouTubeVideo, error)
+	youtubeResolveFn         func(ctx context.Context, rawURL string) (audio.TrackMetadata, error)
+	youtubeResolveStreamFn   func(ctx context.Context, rawURL string) (audio.ResolvedYouTubeVideo, error)
+	youtubeResolvePlaylistFn func(ctx context.Context, rawURL string) (audio.YouTubePlaylist, error)
 	respondFn        func(source *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error
 	respondPresFn    func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error
 	deferFn          func(source *Client, e *events.ApplicationCommandInteractionCreate) error
@@ -1237,6 +1238,12 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 	if !req.explicitFile && audio.LooksLikeHTTPURL(req.query) {
 		canonicalURL, urlErr := audio.ParseYouTubeVideoURL(req.query)
 		if urlErr != nil {
+			if errors.Is(urlErr, audio.ErrYouTubePlaylistUnsupported) {
+				if req.mode == playModeTrack {
+					return presentOutcome(nil, presentStatus(ToneError, "", "Playlist URLs cannot be used with --track (-t). Use !play <playlist-url> instead."), true)
+				}
+				return r.runPlayYouTubePlaylist(ctx, guildID, targetChannel, authorID, authorName, req.query, preferredID)
+			}
 			return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(urlErr)), true)
 		}
 		if r.youtubeResolveStreamFn == nil && r.youtubeResolveFn == nil {
@@ -1394,10 +1401,92 @@ func (r *CommandRouter) enqueueMatchedTrack(ctx context.Context, guildID, target
 	return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, revalidated, meta, preferredID, nil, nil)
 }
 
+func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, rawURL, preferredID string) commandOutcome {
+	canonicalURL, err := audio.ParseYouTubePlaylistURL(rawURL)
+	if err != nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(err)), true)
+	}
+	if r.youtubeResolvePlaylistFn == nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", "YouTube playback is not configured."), true)
+	}
+
+	pl, err := r.youtubeResolvePlaylistFn(ctx, canonicalURL)
+	if err != nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(err)), true)
+	}
+	if len(pl.Entries) == 0 {
+		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(audio.ErrYouTubePlaylistEmpty)), true)
+	}
+
+	var (
+		specs    = make([]TrackSpec, 0, len(pl.Entries))
+		totalDur time.Duration
+	)
+	for _, entry := range pl.Entries {
+		meta := entry.Metadata
+		if strings.TrimSpace(meta.Provider) == "" {
+			meta.Provider = "youtube"
+		}
+		if strings.TrimSpace(meta.SourceURL) == "" {
+			continue
+		}
+		title := strings.TrimSpace(meta.Title)
+		if title == "" {
+			title = meta.SourceURL
+			meta.Title = title
+		}
+		if meta.Duration > 0 {
+			totalDur += meta.Duration
+		}
+		specs = append(specs, TrackSpec{
+			Source:          meta.SourceURL,
+			DisplayName:     title,
+			Metadata:        meta,
+			RequestedBy:     authorID,
+			RequestedByName: authorName,
+			Stream:          nil, // Lazy per-track stream opening on playback.
+		})
+	}
+	if len(specs) == 0 {
+		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(audio.ErrYouTubePlaylistEmpty)), true)
+	}
+
+	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
+	if err != nil {
+		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+	}
+
+	pb := r.playbackFn(id)
+	if pb == nil {
+		return presentOutcome(id, presentStatus(ToneError, id.ID, "Playlist queueing requires an active playback manager."), true)
+	}
+
+	res, err := pb.PlayBatch(ctx, guildID, specs)
+	if err != nil {
+		if errors.Is(err, ErrQueueFull) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue does not have room for %s from playlist %q (maximum %s pending).", pluralTracks(len(specs)), pl.Title, pluralTracks(pb.MaxQueueLen()))), true)
+		}
+		if errors.Is(err, ErrPlaybackResetInProgress) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback is currently resetting. Try again in a moment."), true)
+		}
+		if errors.Is(err, ErrPlaybackClosed) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback manager is shutting down."), true)
+		}
+		return presentOutcome(id, presentError(id.ID, fmt.Sprintf("Unable to queue playlist %q.", pl.Title), err), true)
+	}
+	return presentOutcome(id, presentYouTubePlaylistPlay(id.ID, pl, totalDur, res, r.resolvePlaybackContext(id, guildID)), false)
+}
+
 func youtubeUserError(err error) string {
 	switch {
+	case errors.Is(err, audio.ErrYouTubeRadioUnsupported):
+		return "YouTube radio and mix playlists (RD...) are not supported."
+	case errors.Is(err, audio.ErrYouTubePlaylistEmpty):
+		return "This YouTube playlist contains no playable videos."
+	case errors.Is(err, audio.ErrYouTubePlaylistTooLarge):
+		return "This YouTube playlist exceeds the maximum supported size."
 	case errors.Is(err, audio.ErrYouTubePlaylistUnsupported):
-		return "YouTube playlist URLs are not supported yet. Provide a single YouTube video URL."
+		return "YouTube playlist URLs require a valid playlist ID."
 	case errors.Is(err, audio.ErrYouTubeLiveStream):
 		return "Live YouTube streams are not supported."
 	case errors.Is(err, audio.ErrInvalidYouTubeURL):

@@ -44,13 +44,13 @@ var commandCatalog = []CommandDef{
 		Category:    "Playback",
 		PrefixUsage: "!play [--track|-t | --album|-a | --artist|-r] <query|local-file|youtube-url>",
 		SlashUsage:  "/play query:<name, local-file, or youtube-url> [mode:auto|track|album|artist]",
-		Summary:     "Play a local track, album, artist catalogue, or single YouTube video URL.",
-		Details:     "Starts or queues playback from your local media library or a single https:// YouTube video URL (use !search or /search to browse local media without playing). Default mode and --track (-t) resolve and play a track, exact relative file path (file:<path>), or individual YouTube video URL. Use --album (-a) to queue a local album in disc/track order, or --artist (-r) to queue an artist's owned local catalogue. The queue holds up to 8,000 pending tracks.",
+		Summary:     "Play a local track, album, artist catalogue, or YouTube video/playlist URL.",
+		Details:     "Starts or queues playback from your local media library or an https:// YouTube video or playlist URL (use !search or /search to browse local media without playing). Default mode plays a matching local track, exact relative file path (file:<path>), single YouTube video URL, or ordinary YouTube playlist URL (radio mixes and live streams are unsupported). Use --track (-t) for a single track or video, --album (-a) to queue a local album in disc/track order, or --artist (-r) to queue an artist's owned local catalogue. The queue holds up to 8,000 pending tracks.",
 		Slash:       true,
 		Options: []disgodiscord.ApplicationCommandOption{
 			disgodiscord.ApplicationCommandOptionString{
 				Name:        "query",
-				Description: "Track, album, artist name, relative file path, or single YouTube video URL.",
+				Description: "Track, album, artist name, relative file path, or YouTube video/playlist URL.",
 				Required:    true,
 			},
 			disgodiscord.ApplicationCommandOptionString{

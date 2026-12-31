@@ -31,6 +31,8 @@ import (
 
 	disgovoice "github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
 )
 
 type fakeTrackSource struct {
@@ -1044,4 +1046,255 @@ func TestAudioSenderSetSourceOwnershipContract(t *testing.T) {
 			t.Fatalf("closeCounts src1=%d src2=%d, want 1/1", src1.closeCount.Load(), src2.closeCount.Load())
 		}
 	})
+}
+
+type senderCaptureHandler struct {
+	mu     sync.Mutex
+	events []map[string]any
+}
+
+func (h *senderCaptureHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *senderCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "youtube startup stage" {
+		return nil
+	}
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.events = append(h.events, attrs)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *senderCaptureHandler) WithAttrs(attrs []slog.Attr) slog.Handler { return h }
+func (h *senderCaptureHandler) WithGroup(_ string) slog.Handler        { return h }
+
+func (h *senderCaptureHandler) Stages() []map[string]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]map[string]any, len(h.events))
+	copy(out, h.events)
+	return out
+}
+
+func TestAudioSenderStartupTimingInstrumentation(t *testing.T) {
+	handler := &senderCaptureHandler{}
+	logger := slog.New(handler)
+
+	st := NewSwitchableTransport()
+	tr := newFakeTransport()
+	tr.SetDAVEReady(false)
+	_ = st.Attach(tr)
+
+	sender, err := NewAudioSender(st, SenderOptions{
+		GuildID:       903,
+		Logger:        logger,
+		FrameInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAudioSender() error: %v", err)
+	}
+	if err := sender.Start(); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	defer func() { _ = sender.Close(context.Background()) }()
+
+	trace := audio.NewStartupTrace("youtube", 903, logger)
+	trace.SetTrackID(17)
+	trace.MarkDecodeStart()
+
+	inner := &fakeTrackSource{frames: [][]byte{{0xF8, 0xFF, 0xFE}, {0xF8, 0xFF, 0xFE}}}
+	src := audio.NewStartupTrackSource(inner, trace)
+	if err := sender.SetSourceWithID(context.Background(), 17, src); err != nil {
+		t.Fatalf("SetSourceWithID() error: %v", err)
+	}
+	if err := sender.ResumeTransport(); err != nil {
+		t.Fatalf("ResumeTransport() error: %v", err)
+	}
+
+	// Let sender observe DAVE not ready, then mark DAVE ready.
+	time.Sleep(15 * time.Millisecond)
+	tr.SetDAVEReady(true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(handler.Stages()) >= 4 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stages := handler.Stages()
+	wantOrder := []string{"dave_ready", "first_pcm_frame", "first_packet_sent", "startup_complete"}
+	if len(stages) != len(wantOrder) {
+		t.Fatalf("got %d startup stage events, want %d: %+v", len(stages), len(wantOrder), stages)
+	}
+	for i, want := range wantOrder {
+		if stages[i]["stage"] != want {
+			t.Fatalf("stage[%d] = %v, want %s (all=%+v)", i, stages[i]["stage"], want, stages)
+		}
+		if stages[i]["playback_id"] != trace.PlaybackID() {
+			t.Fatalf("stage[%d] playback_id = %v, want %s", i, stages[i]["playback_id"], trace.PlaybackID())
+		}
+		if stages[i]["track_id"] != uint64(17) {
+			t.Fatalf("stage[%d] track_id = %v, want 17", i, stages[i]["track_id"])
+		}
+		if stages[i]["status"] != "ok" {
+			t.Fatalf("stage[%d] status = %v, want ok", i, stages[i]["status"])
+		}
+	}
+	if waited, ok := stages[0]["waited"].(bool); !ok || !waited {
+		t.Fatalf("expected dave_ready waited=true, got %v", stages[0]["waited"])
+	}
+}
+
+type allMessagesCaptureHandler struct {
+	mu      sync.Mutex
+	records []struct {
+		msg   string
+		attrs map[string]any
+	}
+}
+
+func (h *allMessagesCaptureHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *allMessagesCaptureHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, struct {
+		msg   string
+		attrs map[string]any
+	}{msg: r.Message, attrs: attrs})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *allMessagesCaptureHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *allMessagesCaptureHandler) WithGroup(_ string) slog.Handler        { return h }
+
+func (h *allMessagesCaptureHandler) Find(msg string) []map[string]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []map[string]any
+	for _, rec := range h.records {
+		if rec.msg == msg {
+			out = append(out, rec.attrs)
+		}
+	}
+	return out
+}
+
+type testTransitionSource struct {
+	*fakeTrackSource
+	prevID uint64
+}
+
+func (t *testTransitionSource) TransitionPrevTrackID() uint64 { return t.prevID }
+
+func TestAudioSenderTransitionTimingInstrumentation(t *testing.T) {
+	handler := &allMessagesCaptureHandler{}
+	logger := slog.New(handler)
+
+	st := NewSwitchableTransport()
+	tr := newFakeTransport()
+	tr.SetDAVEReady(true)
+	_ = st.Attach(tr)
+
+	endedCh := make(chan uint64, 4)
+	sender, err := NewAudioSender(st, SenderOptions{
+		GuildID:            904,
+		Logger:             logger,
+		FrameInterval:      5 * time.Millisecond,
+		SilenceTrailFrames: 2,
+		OnTrackEnded: func(_ snowflake.ID, trackID uint64, _ TrackEndReason, _ error) {
+			endedCh <- trackID
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioSender() error: %v", err)
+	}
+	if err := sender.Start(); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	defer func() { _ = sender.Close(context.Background()) }()
+
+	if err := sender.SetSourceWithID(context.Background(), 11, &fakeTrackSource{frames: [][]byte{{0xF8, 0xFF, 0xFE}}}); err != nil {
+		t.Fatalf("SetSourceWithID(11) error: %v", err)
+	}
+	if err := sender.ResumeTransport(); err != nil {
+		t.Fatalf("ResumeTransport() error: %v", err)
+	}
+
+	select {
+	case id := <-endedCh:
+		if id != 11 {
+			t.Fatalf("ended trackID = %d, want 11", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for track 11 EOF")
+	}
+
+	// Install track 12 as an automatic transition from track 11.
+	src12 := &testTransitionSource{
+		fakeTrackSource: &fakeTrackSource{frames: [][]byte{{0xF8, 0xFF, 0xFE}, {0xF8, 0xFF, 0xFE}}},
+		prevID:          11,
+	}
+	if err := sender.SetSourceWithID(context.Background(), 12, src12); err != nil {
+		t.Fatalf("SetSourceWithID(12) error: %v", err)
+	}
+
+	select {
+	case id := <-endedCh:
+		if id != 12 {
+			t.Fatalf("ended trackID = %d, want 12", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for track 12 EOF")
+	}
+
+	// Install track 13 WITHOUT transition marker (simulating manual Play after idle) -> no transition_total_ms.
+	if err := sender.SetSourceWithID(context.Background(), 13, &fakeTrackSource{frames: [][]byte{{0xF8, 0xFF, 0xFE}}}); err != nil {
+		t.Fatalf("SetSourceWithID(13) error: %v", err)
+	}
+	select {
+	case <-endedCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for track 13 EOF")
+	}
+
+	eofs := handler.Find("audio track reached end of stream")
+	if len(eofs) < 2 {
+		t.Fatalf("expected >= 2 EOF logs, got %d", len(eofs))
+	}
+	if eofs[0]["track_id"] != uint64(11) {
+		t.Fatalf("EOF[0] track_id = %v, want 11", eofs[0]["track_id"])
+	}
+	if ms, ok := eofs[0]["flush_silence_ms"].(int64); !ok || ms < 0 {
+		t.Fatalf("EOF[0] flush_silence_ms = %v, want >= 0", eofs[0]["flush_silence_ms"])
+	}
+
+	firstFrames := handler.Find("audio sender transmitted first Opus frame")
+	if len(firstFrames) != 3 {
+		t.Fatalf("expected 3 first-frame logs, got %d: %+v", len(firstFrames), firstFrames)
+	}
+	if _, hasTransition := firstFrames[0]["transition_total_ms"]; hasTransition {
+		t.Fatalf("track 11 should not log transition_total_ms: %+v", firstFrames[0])
+	}
+	if firstFrames[1]["prev_track_id"] != uint64(11) || firstFrames[1]["track_id"] != uint64(12) {
+		t.Fatalf("track 12 transition IDs = %+v", firstFrames[1])
+	}
+	if ms, ok := firstFrames[1]["transition_total_ms"].(int64); !ok || ms < 0 {
+		t.Fatalf("track 12 transition_total_ms = %v, want >= 0", firstFrames[1]["transition_total_ms"])
+	}
+	if _, hasTransition := firstFrames[2]["transition_total_ms"]; hasTransition {
+		t.Fatalf("track 13 without transition marker should not log transition_total_ms: %+v", firstFrames[2])
+	}
 }

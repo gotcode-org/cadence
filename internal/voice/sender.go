@@ -171,10 +171,31 @@ type AudioSender struct {
 	speaking          bool
 	spokenEpoch       uint64
 	nextTick          time.Time
-	firstFrameLogged  bool
-	daveWaitingLogged bool
-	speakErrLogged    bool
-	writeErrLogged    bool
+	firstFrameLogged      bool
+	daveWaitingLogged     bool
+	daveReadyLogged       bool
+	daveWaitStart         time.Time
+	speakErrLogged        bool
+	writeErrLogged        bool
+	lastEOFAt             time.Time
+	lastEOFTrackID        uint64
+	transitionStartAt     time.Time
+	transitionPrevTrackID uint64
+}
+
+type transitionMarker interface {
+	TransitionPrevTrackID() uint64
+}
+
+type startupTraceProvider interface {
+	StartupTrace() *audio.StartupTrace
+}
+
+func startupTraceFromSource(src audio.TrackSource) *audio.StartupTrace {
+	if p, ok := src.(startupTraceProvider); ok && p != nil {
+		return p.StartupTrace()
+	}
+	return nil
 }
 
 // NewAudioSender constructs an unstarted AudioSender bound to tr.
@@ -743,16 +764,30 @@ func (s *AudioSender) handleCmd(cmd senderCmd) {
 		}
 		s.stashedFrame = nil
 		s.firstFrameLogged = false
+		s.daveReadyLogged = false
 		s.speakErrLogged = false
 		s.writeErrLogged = false
 		if !c.clear {
 			s.source = c.src
 			s.sourceID = c.trackID
+			if tm, ok := c.src.(transitionMarker); ok && tm.TransitionPrevTrackID() != 0 && tm.TransitionPrevTrackID() == s.lastEOFTrackID && !s.lastEOFAt.IsZero() {
+				s.transitionStartAt = s.lastEOFAt
+				s.transitionPrevTrackID = s.lastEOFTrackID
+			} else {
+				s.transitionStartAt = time.Time{}
+				s.transitionPrevTrackID = 0
+			}
+			s.lastEOFAt = time.Time{}
+			s.lastEOFTrackID = 0
 			s.mu.Lock()
 			s.err = nil
 			s.mu.Unlock()
 		} else {
 			s.sourceID = 0
+			s.lastEOFAt = time.Time{}
+			s.lastEOFTrackID = 0
+			s.transitionStartAt = time.Time{}
+			s.transitionPrevTrackID = 0
 			if s.speaking {
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
 				if flushErr := s.flushSilenceAndStopSpeaking(ctx); flushErr != nil {
@@ -796,14 +831,23 @@ func (s *AudioSender) stepFrame() {
 	}
 	if !s.tr.DAVEReady() {
 		if !s.daveWaitingLogged {
+			s.daveWaitStart = s.opts.nowFn()
 			s.logger.Info("audio sender waiting for DAVE readiness")
 			s.daveWaitingLogged = true
 		}
 		return
 	}
 	if s.daveWaitingLogged {
+		waitDur := s.opts.nowFn().Sub(s.daveWaitStart)
 		s.logger.Info("audio sender DAVE readiness active")
+		if st := startupTraceFromSource(s.source); st != nil && !s.daveReadyLogged {
+			st.LogStage(s.logger, "dave_ready", "ok", waitDur, nil, slog.Bool("waited", true))
+			s.daveReadyLogged = true
+		}
 		s.daveWaitingLogged = false
+	} else if st := startupTraceFromSource(s.source); st != nil && !s.daveReadyLogged {
+		st.LogStage(s.logger, "dave_ready", "ok", 0, nil, slog.Bool("waited", false))
+		s.daveReadyLogged = true
 	}
 
 	var frame []byte
@@ -848,17 +892,19 @@ func (s *AudioSender) stepFrame() {
 				return
 			}
 			trackID := s.sourceID
+			eofAt := s.opts.nowFn()
 			if closeErr := s.source.Close(); closeErr != nil {
 				s.logger.Warn("audio source close failed after read end", slog.Any("err", closeErr))
 			}
 			s.source = nil
 			s.sourceID = 0
+			s.lastEOFAt = eofAt
+			s.lastEOFTrackID = trackID
 			var (
 				reason TrackEndReason
 				endErr error
 			)
 			if errors.Is(err, io.EOF) {
-				s.logger.Info("audio track reached end of stream")
 				reason = TrackEndEOF
 			} else {
 				s.logger.Error("audio source read failed", slog.Any("err", err))
@@ -868,12 +914,21 @@ func (s *AudioSender) stepFrame() {
 				reason = TrackEndError
 				endErr = err
 			}
+			var flushDur time.Duration
 			if s.speaking {
+				flushStart := s.opts.nowFn()
 				ctx, cancel := context.WithTimeout(s.loopCtx, 120*time.Millisecond)
 				if flushErr := s.flushSilenceAndStopSpeaking(ctx); flushErr != nil {
 					s.logger.Warn("failed to flush silence and stop speaking after track end", slog.Any("err", flushErr))
 				}
 				cancel()
+				flushDur = s.opts.nowFn().Sub(flushStart)
+			}
+			if reason == TrackEndEOF {
+				s.logger.Info("audio track reached end of stream",
+					slog.Uint64("track_id", trackID),
+					slog.Int64("flush_silence_ms", flushDur.Milliseconds()),
+				)
 			}
 			if s.opts.OnTrackEnded != nil {
 				s.opts.OnTrackEnded(s.opts.GuildID, trackID, reason, endErr)
@@ -950,6 +1005,11 @@ func (s *AudioSender) stepFrame() {
 					slog.Uint64("epoch", ep),
 					slog.Any("err", err),
 				)
+				if !s.firstFrameLogged {
+					if st := startupTraceFromSource(s.source); st != nil {
+						st.LogStage(s.logger, "first_packet_sent", "error", st.SinceFirstFrame(), err)
+					}
+				}
 				s.writeErrLogged = true
 			}
 		}
@@ -957,10 +1017,27 @@ func (s *AudioSender) stepFrame() {
 	}
 	s.writeErrLogged = false
 	if !s.firstFrameLogged {
-		s.logger.Info("audio sender transmitted first Opus frame",
+		attrs := []slog.Attr{
 			slog.Uint64("epoch", ep),
 			slog.Int("packet_bytes", len(frame)),
-		)
+		}
+		if s.sourceID != 0 {
+			attrs = append(attrs, slog.Uint64("track_id", s.sourceID))
+		}
+		if !s.transitionStartAt.IsZero() {
+			transitionTotal := s.opts.nowFn().Sub(s.transitionStartAt)
+			attrs = append(attrs,
+				slog.Uint64("prev_track_id", s.transitionPrevTrackID),
+				slog.Int64("transition_total_ms", transitionTotal.Milliseconds()),
+			)
+			s.transitionStartAt = time.Time{}
+			s.transitionPrevTrackID = 0
+		}
+		s.logger.LogAttrs(context.Background(), slog.LevelInfo, "audio sender transmitted first Opus frame", attrs...)
+		if st := startupTraceFromSource(s.source); st != nil {
+			st.LogStage(s.logger, "first_packet_sent", "ok", st.SinceFirstFrame(), nil, slog.Int("packet_bytes", len(frame)))
+			st.LogStage(s.logger, "startup_complete", "ok", st.Elapsed(), nil)
+		}
 		s.firstFrameLogged = true
 	}
 }

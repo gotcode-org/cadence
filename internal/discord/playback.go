@@ -262,6 +262,7 @@ type PlaybackSnapshot struct {
 	State         PlaybackState
 	Current       *QueueTrack
 	Queue         []QueueTrack
+	Elapsed       time.Duration
 	LastEndReason voice.TrackEndReason
 	LastEndErr    error
 }
@@ -309,13 +310,14 @@ type trackEndEvent struct {
 type transitionTrackSource struct {
 	inner       audio.TrackSource
 	prevTrackID uint64
+	sourceGen   uint64
 }
 
-func wrapTransitionTrackSource(inner audio.TrackSource, prevTrackID uint64) audio.TrackSource {
-	if inner == nil || prevTrackID == 0 {
+func wrapSourceWithGen(inner audio.TrackSource, prevTrackID, sourceGen uint64) audio.TrackSource {
+	if inner == nil || (prevTrackID == 0 && sourceGen == 0) {
 		return inner
 	}
-	return &transitionTrackSource{inner: inner, prevTrackID: prevTrackID}
+	return &transitionTrackSource{inner: inner, prevTrackID: prevTrackID, sourceGen: sourceGen}
 }
 
 func (t *transitionTrackSource) NextFrame(ctx context.Context) ([]byte, error) {
@@ -328,6 +330,10 @@ func (t *transitionTrackSource) Close() error {
 
 func (t *transitionTrackSource) TransitionPrevTrackID() uint64 {
 	return t.prevTrackID
+}
+
+func (t *transitionTrackSource) SourceGen() uint64 {
+	return t.sourceGen
 }
 
 func (t *transitionTrackSource) StartupTrace() *audio.StartupTrace {
@@ -491,6 +497,39 @@ func (m *PlaybackManager) OnTrackEnded(guildID snowflake.ID, trackID uint64, rea
 	select {
 	case gp.wakeCh <- struct{}{}:
 	default:
+	}
+}
+
+// OnTrackStarted is invoked by AudioSender outside sender locks when the first
+// Opus packet of an installed TrackSource is transmitted.
+func (m *PlaybackManager) OnTrackStarted(guildID snowflake.ID, trackID, sourceGen uint64) {
+	if m.closedAtomic.Load() || trackID == 0 || sourceGen == 0 {
+		return
+	}
+	v, ok := m.guilds.Load(guildID)
+	if !ok {
+		return
+	}
+	gp := v.(*GuildPlayback)
+	now := m.nowFn()
+	gp.mu.Lock()
+	defer gp.mu.Unlock()
+
+	if sourceGen != gp.activeSourceGen {
+		return
+	}
+	matchesCurrent := gp.current != nil && gp.current.ID == trackID
+	matchesPending := gp.pendingTrackID == trackID
+	if !matchesCurrent && !matchesPending {
+		return
+	}
+	if gp.firstFrameTrackID == trackID && gp.firstFrameSourceGen == sourceGen {
+		return
+	}
+	gp.firstFrameTrackID = trackID
+	gp.firstFrameSourceGen = sourceGen
+	if gp.state == PlaybackPlaying && gp.playingSince.IsZero() {
+		gp.playingSince = now
 	}
 }
 
@@ -776,14 +815,28 @@ func (m *PlaybackManager) startImmediateTrack(ctx context.Context, gp *GuildPlay
 		return EnqueueResult{}, ErrPlaybackResetInProgress
 	}
 
-	if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, track.ID, src); err != nil {
+	gp.mu.Lock()
+	if gp.resettingCount > 0 || gp.resetGen != myResetGen {
+		gp.mu.Unlock()
 		_ = src.Close()
+		return EnqueueResult{}, ErrPlaybackResetInProgress
+	}
+	sourceGen := gp.prepareSourceInstallLocked(track.ID)
+	gp.mu.Unlock()
+
+	installedSrc := wrapSourceWithGen(src, 0, sourceGen)
+	if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, track.ID, installedSrc); err != nil {
+		gp.mu.Lock()
+		if gp.activeSourceGen == sourceGen {
+			gp.abortSourceInstallLocked()
+		}
+		gp.mu.Unlock()
+		_ = installedSrc.Close()
 		return EnqueueResult{}, err
 	}
 
 	gp.mu.Lock()
-	gp.current = &track
-	gp.state = PlaybackPlaying
+	gp.commitSourceInstallLocked(track, PlaybackPlaying, sourceGen)
 	gp.mu.Unlock()
 
 	return EnqueueResult{
@@ -853,17 +906,29 @@ func (m *PlaybackManager) playFromQueueHead(ctx context.Context, gp *GuildPlayba
 			return EnqueueResult{}, ErrPlaybackResetInProgress
 		}
 
-		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, src); err != nil {
+		gp.mu.Lock()
+		if gp.resettingCount > 0 || gp.resetGen != myResetGen {
+			gp.mu.Unlock()
 			_ = src.Close()
+			return EnqueueResult{}, ErrPlaybackResetInProgress
+		}
+		sourceGen := gp.prepareSourceInstallLocked(cand.ID)
+		gp.mu.Unlock()
+
+		installedSrc := wrapSourceWithGen(src, 0, sourceGen)
+		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, installedSrc); err != nil {
+			_ = installedSrc.Close()
 			gp.mu.Lock()
+			if gp.activeSourceGen == sourceGen {
+				gp.abortSourceInstallLocked()
+			}
 			gp.state = PlaybackIdle
 			gp.mu.Unlock()
 			return EnqueueResult{}, err
 		}
 
 		gp.mu.Lock()
-		gp.current = &cand
-		gp.state = PlaybackPlaying
+		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
 		pos := len(gp.queue)
 		gp.mu.Unlock()
 
@@ -963,34 +1028,49 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			return nil, nil, ErrPlaybackResetInProgress
 		}
 
-		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, src); err != nil {
+		gp.mu.Lock()
+		if gp.resettingCount > 0 || gp.resetGen != myResetGen {
+			gp.mu.Unlock()
 			_ = src.Close()
+			return nil, nil, ErrPlaybackResetInProgress
+		}
+		prevProgress := gp.snapshotProgressLocked()
+		sourceGen := gp.prepareSourceInstallLocked(cand.ID)
+		gp.mu.Unlock()
+
+		installedSrc := wrapSourceWithGen(src, 0, sourceGen)
+		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, installedSrc); err != nil {
+			_ = installedSrc.Close()
+			gp.mu.Lock()
 			if isNoSessionErr(err) {
-				gp.mu.Lock()
-				gp.current = nil
-				gp.state = PlaybackIdle
-				gp.mu.Unlock()
+				gp.clearCurrentLocked(PlaybackIdle)
+			} else if gp.activeSourceGen == sourceGen {
+				if gp.resettingCount == 0 && gp.resetGen == myResetGen &&
+					prevProgress.trackID != 0 && gp.current != nil && gp.current.ID == prevProgress.trackID {
+					gp.restoreProgressLocked(prevProgress)
+				} else {
+					gp.abortSourceInstallLocked()
+				}
 			}
+			gp.mu.Unlock()
 			return nil, nil, err
 		}
 
 		gp.mu.Lock()
-		gp.current = &cand
+		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
 		gp.mu.Unlock()
 
 		if wasPaused {
 			if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
 				gp.mu.Lock()
 				gp.state = PlaybackPaused
+				gp.freezeProgressLocked(m.nowFn())
 				gp.mu.Unlock()
 				nextCopy := copyTrack(&cand)
 				return skipped, nextCopy, err
 			}
 		}
 
-		gp.mu.Lock()
-		gp.state = PlaybackPlaying
-		gp.mu.Unlock()
 		return skipped, copyTrack(&cand), nil
 	}
 
@@ -1002,16 +1082,14 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 	if wasPaused && clearErr == nil {
 		if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil {
 			gp.mu.Lock()
-			gp.current = nil
-			gp.state = PlaybackPaused
+			gp.clearCurrentLocked(PlaybackPaused)
 			gp.mu.Unlock()
 			return skipped, nil, errors.Join(unpauseErr, lastOpenErr)
 		}
 	}
 
 	gp.mu.Lock()
-	gp.current = nil
-	gp.state = PlaybackIdle
+	gp.clearCurrentLocked(PlaybackIdle)
 	gp.mu.Unlock()
 	return skipped, nil, lastOpenErr
 }
@@ -1054,6 +1132,7 @@ func (m *PlaybackManager) Pause(ctx context.Context, guildID snowflake.ID) (bool
 
 	gp.mu.Lock()
 	gp.state = PlaybackPaused
+	gp.freezeProgressLocked(m.nowFn())
 	gp.mu.Unlock()
 	return true, nil
 }
@@ -1096,6 +1175,7 @@ func (m *PlaybackManager) Resume(ctx context.Context, guildID snowflake.ID) (boo
 
 	gp.mu.Lock()
 	gp.state = PlaybackPlaying
+	gp.resumeProgressLocked(m.nowFn())
 	gp.mu.Unlock()
 	return true, nil
 }
@@ -1199,16 +1279,14 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 	if wasPaused && clearErr == nil {
 		if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil && !isNoSessionErr(unpauseErr) {
 			gp.mu.Lock()
-			gp.current = nil
-			gp.state = PlaybackPaused
+			gp.clearCurrentLocked(PlaybackPaused)
 			gp.mu.Unlock()
 			return unpauseErr
 		}
 	}
 
 	gp.mu.Lock()
-	gp.current = nil
-	gp.state = PlaybackIdle
+	gp.clearCurrentLocked(PlaybackIdle)
 	gp.mu.Unlock()
 	return nil
 }
@@ -1242,8 +1320,7 @@ func (m *PlaybackManager) ForceResetGuild(ctx context.Context, guildID snowflake
 
 	gp.mu.Lock()
 	gp.queue = nil
-	gp.current = nil
-	gp.state = PlaybackIdle
+	gp.clearCurrentLocked(PlaybackIdle)
 	gp.mu.Unlock()
 	return nil
 }
@@ -1278,6 +1355,7 @@ func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
 		State:         gp.state,
 		Current:       copyTrack(gp.current),
 		Queue:         qCopy,
+		Elapsed:       gp.elapsedLocked(m.nowFn()),
 		LastEndReason: gp.lastEndReason,
 		LastEndErr:    gp.lastEndErr,
 	}
@@ -1354,11 +1432,117 @@ type GuildPlayback struct {
 	nextTrackID      uint64
 	lastEndReason    voice.TrackEndReason
 	lastEndErr       error
-	resetGen         uint64
-	resettingCount   int
-	openSeq          uint64
-	activeOpenSeq    uint64
-	activeOpenCancel context.CancelFunc
+	resetGen            uint64
+	resettingCount      int
+	openSeq             uint64
+	activeOpenSeq       uint64
+	activeOpenCancel    context.CancelFunc
+	nextSourceGen       uint64
+	activeSourceGen     uint64
+	pendingTrackID      uint64
+	firstFrameTrackID   uint64
+	firstFrameSourceGen uint64
+	activeElapsed       time.Duration
+	playingSince        time.Time
+}
+
+func (gp *GuildPlayback) resetProgressLocked() {
+	gp.firstFrameTrackID = 0
+	gp.firstFrameSourceGen = 0
+	gp.activeElapsed = 0
+	gp.playingSince = time.Time{}
+}
+
+type progressSnapshot struct {
+	trackID             uint64
+	activeSourceGen     uint64
+	firstFrameTrackID   uint64
+	firstFrameSourceGen uint64
+	activeElapsed       time.Duration
+	playingSince        time.Time
+}
+
+func (gp *GuildPlayback) snapshotProgressLocked() progressSnapshot {
+	var tid uint64
+	if gp.current != nil {
+		tid = gp.current.ID
+	}
+	return progressSnapshot{
+		trackID:             tid,
+		activeSourceGen:     gp.activeSourceGen,
+		firstFrameTrackID:   gp.firstFrameTrackID,
+		firstFrameSourceGen: gp.firstFrameSourceGen,
+		activeElapsed:       gp.activeElapsed,
+		playingSince:        gp.playingSince,
+	}
+}
+
+func (gp *GuildPlayback) restoreProgressLocked(snap progressSnapshot) {
+	gp.pendingTrackID = 0
+	gp.activeSourceGen = snap.activeSourceGen
+	gp.firstFrameTrackID = snap.firstFrameTrackID
+	gp.firstFrameSourceGen = snap.firstFrameSourceGen
+	gp.activeElapsed = snap.activeElapsed
+	gp.playingSince = snap.playingSince
+}
+
+func (gp *GuildPlayback) prepareSourceInstallLocked(trackID uint64) uint64 {
+	gp.nextSourceGen++
+	gp.activeSourceGen = gp.nextSourceGen
+	gp.pendingTrackID = trackID
+	gp.resetProgressLocked()
+	return gp.activeSourceGen
+}
+
+func (gp *GuildPlayback) abortSourceInstallLocked() {
+	gp.pendingTrackID = 0
+	gp.activeSourceGen = 0
+	gp.resetProgressLocked()
+}
+
+func (gp *GuildPlayback) commitSourceInstallLocked(track QueueTrack, state PlaybackState, sourceGen uint64) {
+	gp.current = &track
+	gp.pendingTrackID = 0
+	gp.state = state
+	if gp.firstFrameTrackID == track.ID && gp.firstFrameSourceGen == sourceGen && state == PlaybackPlaying && gp.playingSince.IsZero() {
+		gp.playingSince = gp.mgr.nowFn()
+	}
+}
+
+func (gp *GuildPlayback) clearCurrentLocked(state PlaybackState) {
+	gp.current = nil
+	gp.pendingTrackID = 0
+	gp.activeSourceGen = 0
+	gp.state = state
+	gp.resetProgressLocked()
+}
+
+func (gp *GuildPlayback) freezeProgressLocked(now time.Time) {
+	if !gp.playingSince.IsZero() {
+		if d := now.Sub(gp.playingSince); d > 0 {
+			gp.activeElapsed += d
+		}
+		gp.playingSince = time.Time{}
+	}
+}
+
+func (gp *GuildPlayback) resumeProgressLocked(now time.Time) {
+	if gp.current != nil && gp.firstFrameTrackID == gp.current.ID && gp.firstFrameSourceGen == gp.activeSourceGen && gp.playingSince.IsZero() {
+		gp.playingSince = now
+	}
+}
+
+func (gp *GuildPlayback) elapsedLocked(now time.Time) time.Duration {
+	total := gp.activeElapsed
+	if gp.state == PlaybackPlaying && !gp.playingSince.IsZero() {
+		if d := now.Sub(gp.playingSince); d > 0 {
+			total += d
+		}
+	}
+	if total < 0 {
+		return 0
+	}
+	return total
 }
 
 func (gp *GuildPlayback) beginReset() context.CancelFunc {
@@ -1458,7 +1642,7 @@ func (gp *GuildPlayback) handleTrackEnded() {
 	myResetGen := gp.resetGen
 	gp.lastEndReason = ev.reason
 	gp.lastEndErr = ev.err
-	gp.current = nil
+	gp.clearCurrentLocked(gp.state)
 	gp.mu.Unlock()
 
 	queueWaitDur := gp.mgr.nowFn().Sub(ev.notifyAt)
@@ -1513,12 +1697,26 @@ func (gp *GuildPlayback) handleTrackEnded() {
 			_ = src.Close()
 			return
 		}
-		installedSrc := wrapTransitionTrackSource(src, ev.trackID)
+		gp.mu.Lock()
+		if gp.resettingCount > 0 || gp.resetGen != myResetGen {
+			gp.mu.Unlock()
+			_ = src.Close()
+			return
+		}
+		sourceGen := gp.prepareSourceInstallLocked(cand.ID)
+		gp.mu.Unlock()
+
+		installedSrc := wrapSourceWithGen(src, ev.trackID, sourceGen)
 		setStart := gp.mgr.nowFn()
 		err = gp.mgr.voice.SetSourceWithID(gp.mgr.lifecycleCtx, gp.guildID, cand.ID, installedSrc)
 		setDur := gp.mgr.nowFn().Sub(setStart)
 		if err != nil {
 			_ = installedSrc.Close()
+			gp.mu.Lock()
+			if gp.activeSourceGen == sourceGen {
+				gp.abortSourceInstallLocked()
+			}
+			gp.mu.Unlock()
 			gp.mgr.logger.Warn("failed to install next queued track during advancement",
 				slog.Uint64("guild_id", uint64(gp.guildID)),
 				slog.Uint64("prev_track_id", ev.trackID),
@@ -1540,8 +1738,7 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		}
 
 		gp.mu.Lock()
-		gp.current = &cand
-		gp.state = PlaybackPlaying
+		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
 		gp.mu.Unlock()
 		gp.mgr.logger.Info("playback advanced to next track",
 			slog.Uint64("guild_id", uint64(gp.guildID)),

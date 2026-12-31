@@ -1084,7 +1084,7 @@ func presentNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackContext) R
 	if snap.Current == nil {
 		return presentStatus(ToneInfo, id, "Nothing is currently playing.")
 	}
-	return presentTrackDetails(
+	pres := presentTrackDetails(
 		id,
 		"Now Playing",
 		ToneInfo,
@@ -1093,6 +1093,12 @@ func presentNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackContext) R
 		playbackStatusLabel(snap.State),
 		pluralTracks(len(snap.Queue)),
 	)
+	pres.Fields = append(pres.Fields, PresentationField{
+		Name:   "Progress",
+		Value:  formatProgressBar(snap.Elapsed, snap.Current.Spec.Metadata.Duration),
+		Inline: false,
+	})
+	return pres
 }
 
 func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {

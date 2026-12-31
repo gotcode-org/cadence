@@ -2418,3 +2418,259 @@ func TestPlaybackManagerProviderAwareTrackOpenTimeout(t *testing.T) {
 		t.Fatalf("youtube budget = %s, want ~200ms", ytBudget)
 	}
 }
+
+func TestPlaybackManagerProgressTrackingLifecycleAndSourceGenSafety(t *testing.T) {
+	var clkMu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		now = now.Add(d)
+		clkMu.Unlock()
+	}
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+
+	vt := newFakeVoiceTarget()
+	var mgr *PlaybackManager
+	var err error
+	mgr, err = NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		nowFn: nowFn,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	const g = snowflake.ID(950)
+
+	// 1. Startup delay before OnTrackStarted is excluded from Elapsed.
+	r1, err := mgr.Play(ctx, g, TrackSpec{Source: "t1.mp3"})
+	if err != nil {
+		t.Fatalf("Play(t1) error: %v", err)
+	}
+	advance(12 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 0 {
+		t.Fatalf("Elapsed before first frame = %s, want 0", snap.Elapsed)
+	}
+
+	vt.mu.Lock()
+	curSrc1 := vt.current[g]
+	vt.mu.Unlock()
+	src1, ok := curSrc1.(interface{ SourceGen() uint64 })
+	if !ok || src1.SourceGen() == 0 {
+		t.Fatalf("expected installed source to expose non-zero SourceGen()")
+	}
+	gen1 := src1.SourceGen()
+
+	// Duplicate and stale-gen callbacks are ignored; valid first-frame starts timing.
+	mgr.OnTrackStarted(g, r1.Track.ID, gen1+999) // stale/unknown gen
+	advance(5 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 0 {
+		t.Fatalf("Elapsed after wrong-gen callback = %s, want 0", snap.Elapsed)
+	}
+
+	mgr.OnTrackStarted(g, r1.Track.ID, gen1)
+	advance(10 * time.Second)
+	mgr.OnTrackStarted(g, r1.Track.ID, gen1) // duplicate callback must not reset playingSince
+	advance(5 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 15*time.Second {
+		t.Fatalf("Elapsed after 15s = %s, want 15s", snap.Elapsed)
+	}
+
+	// 2. Pause freezes elapsed time; Resume continues from accumulated elapsed.
+	if paused, err := mgr.Pause(ctx, g); err != nil || !paused {
+		t.Fatalf("Pause() = (%v, %v), want (true, nil)", paused, err)
+	}
+	advance(20 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 15*time.Second {
+		t.Fatalf("Elapsed during pause = %s, want frozen 15s", snap.Elapsed)
+	}
+	if resumed, err := mgr.Resume(ctx, g); err != nil || !resumed {
+		t.Fatalf("Resume() = (%v, %v), want (true, nil)", resumed, err)
+	}
+	advance(7 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 22*time.Second {
+		t.Fatalf("Elapsed after resume = %s, want 22s", snap.Elapsed)
+	}
+
+	// 3. Queue transition / EOF resets elapsed until new track's first frame.
+	r2, err := mgr.Play(ctx, g, TrackSpec{Source: "t2.mp3"})
+	if err != nil {
+		t.Fatalf("Play(t2) error: %v", err)
+	}
+	mgr.OnTrackEnded(g, r1.Track.ID, voice.TrackEndEOF, nil)
+	waitUntil(t, time.Second, "advancement to t2.mp3", func() bool {
+		snap := mgr.Snapshot(g)
+		return snap.Current != nil && snap.Current.ID == r2.Track.ID
+	})
+	if snap := mgr.Snapshot(g); snap.Elapsed != 0 {
+		t.Fatalf("Elapsed after EOF transition before first frame = %s, want 0", snap.Elapsed)
+	}
+	// Delayed callback from obsolete gen1 (or even with r1.Track.ID) is rejected.
+	mgr.OnTrackStarted(g, r1.Track.ID, gen1)
+	mgr.OnTrackStarted(g, r2.Track.ID, gen1)
+	advance(4 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 0 {
+		t.Fatalf("Elapsed after stale gen1 callback = %s, want 0", snap.Elapsed)
+	}
+	vt.mu.Lock()
+	curSrc2 := vt.current[g]
+	vt.mu.Unlock()
+	gen2 := curSrc2.(interface{ SourceGen() uint64 }).SourceGen()
+	mgr.OnTrackStarted(g, r2.Track.ID, gen2)
+	advance(6 * time.Second)
+	if snap := mgr.Snapshot(g); snap.Elapsed != 6*time.Second {
+		t.Fatalf("Elapsed on t2 = %s, want 6s", snap.Elapsed)
+	}
+
+	// 4. Skip resets elapsed; ForceResetGuild resets elapsed and rejects obsolete gen.
+	if _, err := mgr.Play(ctx, g, TrackSpec{Source: "t3.mp3"}); err != nil {
+		t.Fatalf("Play(t3) error: %v", err)
+	}
+	if _, next, err := mgr.Skip(ctx, g); err != nil || next == nil {
+		t.Fatalf("Skip() = (%+v, %v), want next track", next, err)
+	}
+	if snap := mgr.Snapshot(g); snap.Elapsed != 0 {
+		t.Fatalf("Elapsed after Skip = %s, want 0", snap.Elapsed)
+	}
+	if err := mgr.ForceResetGuild(ctx, g); err != nil {
+		t.Fatalf("ForceResetGuild() error: %v", err)
+	}
+	if snap := mgr.Snapshot(g); snap.Elapsed != 0 {
+		t.Fatalf("Elapsed after ForceResetGuild = %s, want 0", snap.Elapsed)
+	}
+
+	// 5. Early callback arriving INSIDE SetSourceWithID (before gp.current is installed) is captured via pendingTrackID.
+	const gEarly = snowflake.ID(951)
+	vtEarly := &scriptSetSourceVoiceTarget{
+		fakeVoiceTarget: newFakeVoiceTarget(),
+		onSetSource: func(guildID snowflake.ID, trackID uint64, src audio.TrackSource) error {
+			gen := src.(interface{ SourceGen() uint64 }).SourceGen()
+			mgr.OnTrackStarted(guildID, trackID, gen)
+			return nil
+		},
+	}
+	mgrEarly, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vtEarly,
+		nowFn: nowFn,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager(early) error: %v", err)
+	}
+	defer func() { _ = mgrEarly.Shutdown(ctx) }()
+	// Re-route vtEarly callback to mgrEarly.
+	vtEarly.onSetSource = func(guildID snowflake.ID, trackID uint64, src audio.TrackSource) error {
+		gen := src.(interface{ SourceGen() uint64 }).SourceGen()
+		mgrEarly.OnTrackStarted(guildID, trackID, gen)
+		return nil
+	}
+	if _, err := mgrEarly.Play(ctx, gEarly, TrackSpec{Source: "early.mp3"}); err != nil {
+		t.Fatalf("Play(early) error: %v", err)
+	}
+	advance(3 * time.Second)
+	if snap := mgrEarly.Snapshot(gEarly); snap.Elapsed != 3*time.Second {
+		t.Fatalf("Elapsed with early OnTrackStarted before gp.current = %s, want 3s", snap.Elapsed)
+	}
+
+	// 6. Concurrent Pause, Resume, Snapshot, and OnTrackStarted race safety.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = mgrEarly.Pause(ctx, gEarly)
+				_ = mgrEarly.Snapshot(gEarly)
+				_, _ = mgrEarly.Resume(ctx, gEarly)
+				mgrEarly.OnTrackStarted(gEarly, 1, 1)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestPlaybackManagerSkipSetSourceFailurePreservesAndDetachesProgress(t *testing.T) {
+	var clkMu sync.Mutex
+	now := time.Unix(1700000500, 0)
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		now = now.Add(d)
+		clkMu.Unlock()
+	}
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+
+	vt := newFakeVoiceTarget()
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		nowFn: nowFn,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	const g1 = snowflake.ID(960)
+	r1, err := mgr.Play(ctx, g1, TrackSpec{Source: "keep-playing.mp3"})
+	if err != nil {
+		t.Fatalf("Play(keep-playing) error: %v", err)
+	}
+	if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "next-fails.mp3"}); err != nil {
+		t.Fatalf("Play(next-fails) error: %v", err)
+	}
+	vt.mu.Lock()
+	gen1 := vt.current[g1].(interface{ SourceGen() uint64 }).SourceGen()
+	vt.mu.Unlock()
+	mgr.OnTrackStarted(g1, r1.Track.ID, gen1)
+	advance(10 * time.Second)
+
+	// 1. Non-session SetSourceWithID failure leaves old track active and preserves activeSourceGen + elapsed.
+	vt.mu.Lock()
+	vt.setSourceErr = errors.New("transient transport write error")
+	vt.mu.Unlock()
+	if _, _, err := mgr.Skip(ctx, g1); err == nil {
+		t.Fatal("expected Skip error on transient SetSourceWithID failure")
+	}
+	vt.mu.Lock()
+	vt.setSourceErr = nil
+	vt.mu.Unlock()
+
+	advance(5 * time.Second)
+	snap := mgr.Snapshot(g1)
+	if snap.Current == nil || snap.Current.ID != r1.Track.ID || snap.Elapsed != 15*time.Second {
+		t.Fatalf("expected old track and 15s elapsed preserved after non-session Skip failure, got current=%+v elapsed=%s", snap.Current, snap.Elapsed)
+	}
+
+	// 2. Session-detached SetSourceWithID failure (ErrSessionNotFound) clears current and resets progress.
+	if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "next-nosession.mp3"}); err != nil {
+		t.Fatalf("Play(next-nosession) error: %v", err)
+	}
+	vt.mu.Lock()
+	vt.setSourceErr = voice.ErrSessionNotFound
+	vt.mu.Unlock()
+	if _, _, err := mgr.Skip(ctx, g1); !errors.Is(err, voice.ErrSessionNotFound) {
+		t.Fatalf("Skip(ErrSessionNotFound) = %v, want voice.ErrSessionNotFound", err)
+	}
+	snapAfter := mgr.Snapshot(g1)
+	if snapAfter.Current != nil || snapAfter.State != PlaybackIdle || snapAfter.Elapsed != 0 {
+		t.Fatalf("expected cleared state and 0 elapsed after ErrSessionNotFound Skip failure, got %+v", snapAfter)
+	}
+}

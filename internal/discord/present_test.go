@@ -540,7 +540,7 @@ func TestStage3CommandPresentations(t *testing.T) {
 			}
 		}
 		// Playback context fields are separated from track metadata.
-		if len(emb.Fields) != 4 || emb.Fields[0].Name != "Channel" || emb.Fields[1].Name != "Requested" {
+		if len(emb.Fields) != 5 || emb.Fields[0].Name != "Channel" || emb.Fields[1].Name != "Requested" || emb.Fields[4].Name != "Progress" {
 			t.Fatalf("unexpected playback context fields: %+v", emb.Fields)
 		}
 
@@ -702,5 +702,43 @@ func TestFormatProgressBar(t *testing.T) {
 				t.Fatalf("formatProgressBar(%s, %s) = %q, want %q", tc.elapsed, tc.total, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPresentNowPlayingProgressIntegration(t *testing.T) {
+	known := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			Source: "song.mp3",
+			Metadata: audio.TrackMetadata{
+				Title:    "Song",
+				Duration: 210 * time.Second,
+				Provider: "local",
+			},
+		},
+	}
+	pKnown := presentNowPlaying("primary", PlaybackSnapshot{
+		State:   PlaybackPlaying,
+		Current: &known,
+		Elapsed: 105 * time.Second,
+	}, PlaybackContext{})
+	msgKnown := RenderDiscordMessage(pKnown, false)
+	plainKnown := RenderPlainText(pKnown)
+	if len(msgKnown.Embeds) != 1 || len(pKnown.Fields) == 0 ||
+		pKnown.Fields[len(pKnown.Fields)-1].Value != "[▓▓▓▓▓░░░░░] 01:45 / 03:30 (50%) • -01:45" ||
+		!strings.Contains(plainKnown, "[▓▓▓▓▓░░░░░] 01:45 / 03:30 (50%)") ||
+		!strings.Contains(plainKnown, "-01:45") {
+		t.Fatalf("expected progress bar in known-duration Now Playing, got:\n%s", plainKnown)
+	}
+
+	unknown := known
+	unknown.Spec.Metadata.Duration = 0
+	pUnknown := presentNowPlaying("primary", PlaybackSnapshot{
+		State:   PlaybackPlaying,
+		Current: &unknown,
+		Elapsed: 75 * time.Second,
+	}, PlaybackContext{})
+	if !strings.Contains(RenderPlainText(pUnknown), "01:15 elapsed") {
+		t.Fatalf("expected elapsed-only progress in unknown-duration Now Playing, got:\n%s", RenderPlainText(pUnknown))
 	}
 }

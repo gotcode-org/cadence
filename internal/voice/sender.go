@@ -60,6 +60,10 @@ var (
 	ErrEmptyAudioFrame = errors.New("voice: empty audio frame")
 )
 
+// TrackFirstFrameFunc is invoked outside AudioSender locks when a TrackSource transmits
+// its first Opus packet to the voice transport.
+type TrackFirstFrameFunc func(guildID snowflake.ID, trackID uint64, sourceGen uint64)
+
 // TrackEndReason describes why an active TrackSource ended naturally.
 type TrackEndReason uint8
 
@@ -96,6 +100,10 @@ type SenderOptions struct {
 	// OnTrackEnded is invoked outside AudioSender locks when a TrackSource ends
 	// naturally (EOF, read error, or empty frame). Callbacks must return promptly.
 	OnTrackEnded TrackEndedFunc
+
+	// OnFirstFrame is invoked outside AudioSender locks when a TrackSource
+	// transmits its first Opus frame. Callbacks must return promptly.
+	OnFirstFrame TrackFirstFrameFunc
 
 	// Deterministic test hooks.
 	nowFn func() time.Time
@@ -167,6 +175,8 @@ type AudioSender struct {
 	// Loop-private state (accessed solely by the pacing goroutine).
 	source            audio.TrackSource
 	sourceID          uint64
+	sourceGen         uint64
+	nextFallbackGen   uint64
 	stashedFrame      []byte
 	speaking          bool
 	spokenEpoch       uint64
@@ -189,6 +199,10 @@ type transitionMarker interface {
 
 type startupTraceProvider interface {
 	StartupTrace() *audio.StartupTrace
+}
+
+type sourceGenProvider interface {
+	SourceGen() uint64
 }
 
 func startupTraceFromSource(src audio.TrackSource) *audio.StartupTrace {
@@ -770,6 +784,12 @@ func (s *AudioSender) handleCmd(cmd senderCmd) {
 		if !c.clear {
 			s.source = c.src
 			s.sourceID = c.trackID
+			if p, ok := c.src.(sourceGenProvider); ok && p != nil && p.SourceGen() != 0 {
+				s.sourceGen = p.SourceGen()
+			} else {
+				s.nextFallbackGen++
+				s.sourceGen = s.nextFallbackGen
+			}
 			if tm, ok := c.src.(transitionMarker); ok && tm.TransitionPrevTrackID() != 0 && tm.TransitionPrevTrackID() == s.lastEOFTrackID && !s.lastEOFAt.IsZero() {
 				s.transitionStartAt = s.lastEOFAt
 				s.transitionPrevTrackID = s.lastEOFTrackID
@@ -784,6 +804,7 @@ func (s *AudioSender) handleCmd(cmd senderCmd) {
 			s.mu.Unlock()
 		} else {
 			s.sourceID = 0
+			s.sourceGen = 0
 			s.lastEOFAt = time.Time{}
 			s.lastEOFTrackID = 0
 			s.transitionStartAt = time.Time{}
@@ -1039,6 +1060,9 @@ func (s *AudioSender) stepFrame() {
 			st.LogStage(s.logger, "startup_complete", "ok", st.Elapsed(), nil)
 		}
 		s.firstFrameLogged = true
+		if s.opts.OnFirstFrame != nil && s.sourceID != 0 {
+			s.opts.OnFirstFrame(s.opts.GuildID, s.sourceID, s.sourceGen)
+		}
 	}
 }
 

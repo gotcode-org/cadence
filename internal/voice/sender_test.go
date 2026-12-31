@@ -1298,3 +1298,85 @@ func TestAudioSenderTransitionTimingInstrumentation(t *testing.T) {
 		t.Fatalf("track 13 without transition marker should not log transition_total_ms: %+v", firstFrames[2])
 	}
 }
+
+type genTestSource struct {
+	audio.TrackSource
+	gen uint64
+}
+
+func (g *genTestSource) SourceGen() uint64 { return g.gen }
+
+func TestAudioSenderOnFirstFrameCallbackContract(t *testing.T) {
+	st := NewSwitchableTransport()
+	tr := newFakeTransport()
+	tr.SetDAVEReady(true)
+	_ = st.Attach(tr)
+
+	type ffEvent struct {
+		guildID   snowflake.ID
+		trackID   uint64
+		sourceGen uint64
+	}
+	eventsCh := make(chan ffEvent, 8)
+	var sender *AudioSender
+	var err error
+	sender, err = NewAudioSender(st, SenderOptions{
+		GuildID:       555,
+		FrameInterval: 5 * time.Millisecond,
+		OnFirstFrame: func(guildID snowflake.ID, trackID uint64, sourceGen uint64) {
+			// Verify callback runs outside AudioSender locks by calling a locking method.
+			_ = sender.Err()
+			eventsCh <- ffEvent{guildID: guildID, trackID: trackID, sourceGen: sourceGen}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioSender() error: %v", err)
+	}
+	if err := sender.Start(); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	defer func() {
+		_ = sender.Close(context.Background())
+		_ = sender.WaitClosed(context.Background())
+	}()
+	if err := sender.ResumeTransport(); err != nil {
+		t.Fatalf("ResumeTransport() error: %v", err)
+	}
+
+	// 1. Source with SourceGen() fires OnFirstFrame once after first successful WriteOpusEpoch.
+	src1 := &genTestSource{
+		TrackSource: &fakeTrackSource{frames: [][]byte{{0x01}, {0x02}, {0x03}}},
+		gen:         42,
+	}
+	if err := sender.SetSourceWithID(context.Background(), 101, src1); err != nil {
+		t.Fatalf("SetSourceWithID(101) error: %v", err)
+	}
+	select {
+	case ev := <-eventsCh:
+		if ev.guildID != 555 || ev.trackID != 101 || ev.sourceGen != 42 {
+			t.Fatalf("first OnFirstFrame = %+v, want {555, 101, 42}", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first OnFirstFrame")
+	}
+
+	// 2. Replacing with a new source resets firstFrameLogged and fires once for the new source.
+	src2 := &fakeTrackSource{frames: [][]byte{{0x04}, {0x05}}}
+	if err := sender.SetSourceWithID(context.Background(), 102, src2); err != nil {
+		t.Fatalf("SetSourceWithID(102) error: %v", err)
+	}
+	select {
+	case ev := <-eventsCh:
+		if ev.guildID != 555 || ev.trackID != 102 || ev.sourceGen == 0 || ev.sourceGen == 42 {
+			t.Fatalf("second OnFirstFrame = %+v, want trackID=102 and non-zero fallback sourceGen", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second OnFirstFrame")
+	}
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case extra := <-eventsCh:
+		t.Fatalf("unexpected duplicate/silence OnFirstFrame: %+v", extra)
+	default:
+	}
+}

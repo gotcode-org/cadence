@@ -354,26 +354,37 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if voiceOpts.Session.Logger == nil && voiceOpts.SessionOptionsForGuild == nil {
 		voiceOpts.Session.Logger = logger
 	}
-	if mediaRoot != "" {
-		onTrackEnded := func(guildID snowflake.ID, trackID uint64, reason voice.TrackEndReason, err error) {
-			if c.playback != nil {
-				c.playback.OnTrackEnded(guildID, trackID, reason, err)
-			}
+	onTrackEnded := func(guildID snowflake.ID, trackID uint64, reason voice.TrackEndReason, err error) {
+		if c.playback != nil {
+			c.playback.OnTrackEnded(guildID, trackID, reason, err)
 		}
-		if voiceOpts.SessionOptionsForGuild != nil {
-			origFactory := voiceOpts.SessionOptionsForGuild
-			voiceOpts.SessionOptionsForGuild = func(guildID snowflake.ID) (voice.SessionOptions, error) {
-				so, err := origFactory(guildID)
-				if err != nil {
-					return so, err
-				}
-				if so.OnTrackEnded == nil {
-					so.OnTrackEnded = onTrackEnded
-				}
-				return so, nil
+	}
+	onFirstFrame := func(guildID snowflake.ID, trackID uint64, sourceGen uint64) {
+		if c.playback != nil {
+			c.playback.OnTrackStarted(guildID, trackID, sourceGen)
+		}
+	}
+	if voiceOpts.SessionOptionsForGuild != nil {
+		origFactory := voiceOpts.SessionOptionsForGuild
+		voiceOpts.SessionOptionsForGuild = func(guildID snowflake.ID) (voice.SessionOptions, error) {
+			so, err := origFactory(guildID)
+			if err != nil {
+				return so, err
 			}
-		} else if voiceOpts.Session.OnTrackEnded == nil {
+			if so.OnTrackEnded == nil {
+				so.OnTrackEnded = onTrackEnded
+			}
+			if so.OnFirstFrame == nil {
+				so.OnFirstFrame = onFirstFrame
+			}
+			return so, nil
+		}
+	} else {
+		if voiceOpts.Session.OnTrackEnded == nil {
 			voiceOpts.Session.OnTrackEnded = onTrackEnded
+		}
+		if voiceOpts.Session.OnFirstFrame == nil {
+			voiceOpts.Session.OnFirstFrame = onFirstFrame
 		}
 	}
 	sessions, err := voice.NewSessionManager(connFactory, voiceOpts)

@@ -313,6 +313,7 @@ type SessionOptions struct {
 	DetachTimeout         time.Duration
 	Logger                *slog.Logger
 	OnTrackEnded          TrackEndedFunc
+	OnFirstFrame          TrackFirstFrameFunc
 }
 
 // SessionSnapshot holds a concurrency-safe point-in-time view of a GuildSession.
@@ -388,6 +389,7 @@ func NewGuildSession(guildID snowflake.ID, connFactory ConnFactory, opts Session
 		GuildID:      guildID,
 		Logger:       norm.Logger,
 		OnTrackEnded: norm.OnTrackEnded,
+		OnFirstFrame: norm.OnFirstFrame,
 	})
 	if err != nil {
 		return nil, err

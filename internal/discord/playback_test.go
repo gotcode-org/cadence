@@ -1996,3 +1996,250 @@ func TestPlaybackManagerDefaultQueueCapacity8000AndAtomicity(t *testing.T) {
 		t.Fatalf("concurrent queue len = %d, want 8000", got)
 	}
 }
+
+type scriptSetSourceVoiceTarget struct {
+	*fakeVoiceTarget
+	onSetSource func(guildID snowflake.ID, trackID uint64, src audio.TrackSource) error
+}
+
+func (s *scriptSetSourceVoiceTarget) SetSourceWithID(ctx context.Context, guildID snowflake.ID, trackID uint64, src audio.TrackSource) error {
+	if s.onSetSource != nil {
+		if err := s.onSetSource(guildID, trackID, src); err != nil {
+			return err
+		}
+	}
+	return s.fakeVoiceTarget.SetSourceWithID(ctx, guildID, trackID, src)
+}
+
+func TestPlaybackManagerAdvancementSetSourceFailureRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Recoverable non-session SetSourceWithID failure closes failed TrackSource and advances to next queued track.
+	t.Run("TransientFailureAdvancesToNextQueuedTrack", func(t *testing.T) {
+		var openedMu sync.Mutex
+		opened := make(map[string]*fakePlaybackTrack)
+		var setCalls atomic.Int32
+
+		vt := &scriptSetSourceVoiceTarget{
+			fakeVoiceTarget: newFakeVoiceTarget(),
+			onSetSource: func(_ snowflake.ID, _ uint64, _ audio.TrackSource) error {
+				call := setCalls.Add(1)
+				if call == 2 {
+					return errors.New("transient sender error")
+				}
+				return nil
+			},
+		}
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				tr := &fakePlaybackTrack{name: spec.Source}
+				openedMu.Lock()
+				opened[spec.Source] = tr
+				openedMu.Unlock()
+				return tr, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager() error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(ctx) }()
+
+		const g = snowflake.ID(801)
+		r1, err := mgr.Play(ctx, g, TrackSpec{Source: "t1.mp3"})
+		if err != nil {
+			t.Fatalf("Play(t1) error: %v", err)
+		}
+		if _, err := mgr.Play(ctx, g, TrackSpec{Source: "t2.mp3"}); err != nil {
+			t.Fatalf("Play(t2) error: %v", err)
+		}
+		if _, err := mgr.Play(ctx, g, TrackSpec{Source: "t3.mp3"}); err != nil {
+			t.Fatalf("Play(t3) error: %v", err)
+		}
+
+		mgr.OnTrackEnded(g, r1.Track.ID, voice.TrackEndEOF, nil)
+
+		waitUntil(t, time.Second, "advancement past transient SetSourceWithID failure to t3.mp3", func() bool {
+			snap := mgr.Snapshot(g)
+			return snap.State == PlaybackPlaying && snap.Current != nil && snap.Current.Spec.Source == "t3.mp3"
+		})
+
+		openedMu.Lock()
+		t2 := opened["t2.mp3"]
+		openedMu.Unlock()
+		if t2 == nil || t2.closeCount.Load() != 1 {
+			t.Fatalf("expected failed t2 TrackSource to be closed once, got %+v", t2)
+		}
+		if snap := mgr.Snapshot(g); len(snap.Queue) != 0 {
+			t.Fatalf("expected empty remaining queue, got %d", len(snap.Queue))
+		}
+	})
+
+	// 2. Consecutive transient failures close all failed sources and settle cleanly into PlaybackIdle.
+	t.Run("ConsecutiveTransientFailuresReachIdle", func(t *testing.T) {
+		var openedMu sync.Mutex
+		var created []*fakePlaybackTrack
+		var setCalls atomic.Int32
+
+		vt := &scriptSetSourceVoiceTarget{
+			fakeVoiceTarget: newFakeVoiceTarget(),
+			onSetSource: func(_ snowflake.ID, _ uint64, _ audio.TrackSource) error {
+				if setCalls.Add(1) >= 2 {
+					return errors.New("transient sender error")
+				}
+				return nil
+			},
+		}
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				tr := &fakePlaybackTrack{name: spec.Source}
+				openedMu.Lock()
+				created = append(created, tr)
+				openedMu.Unlock()
+				return tr, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager() error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(ctx) }()
+
+		const g = snowflake.ID(802)
+		r1, _ := mgr.Play(ctx, g, TrackSpec{Source: "a1.mp3"})
+		_, _ = mgr.Play(ctx, g, TrackSpec{Source: "a2.mp3"})
+		_, _ = mgr.Play(ctx, g, TrackSpec{Source: "a3.mp3"})
+
+		mgr.OnTrackEnded(g, r1.Track.ID, voice.TrackEndEOF, nil)
+
+		waitUntil(t, time.Second, "consecutive SetSourceWithID failures settling to PlaybackIdle", func() bool {
+			snap := mgr.Snapshot(g)
+			return snap.State == PlaybackIdle && snap.Current == nil && len(snap.Queue) == 0 && setCalls.Load() == 3
+		})
+
+		openedMu.Lock()
+		for _, tr := range created[1:] {
+			if tr.closeCount.Load() != 1 {
+				openedMu.Unlock()
+				t.Fatalf("failed TrackSource %q closeCount = %d, want 1", tr.name, tr.closeCount.Load())
+			}
+		}
+		openedMu.Unlock()
+	})
+
+	// 3. Session-closed (isNoSessionErr) stops advancement, closes opened src, and preserves remaining queue.
+	t.Run("SessionErrorStopsAndPreservesRemainingQueue", func(t *testing.T) {
+		var openedMu sync.Mutex
+		opened := make(map[string]*fakePlaybackTrack)
+		var setCalls atomic.Int32
+
+		vt := &scriptSetSourceVoiceTarget{
+			fakeVoiceTarget: newFakeVoiceTarget(),
+			onSetSource: func(_ snowflake.ID, _ uint64, _ audio.TrackSource) error {
+				if setCalls.Add(1) == 2 {
+					return voice.ErrSessionClosed
+				}
+				return nil
+			},
+		}
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				tr := &fakePlaybackTrack{name: spec.Source}
+				openedMu.Lock()
+				opened[spec.Source] = tr
+				openedMu.Unlock()
+				return tr, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager() error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(ctx) }()
+
+		const g = snowflake.ID(803)
+		r1, _ := mgr.Play(ctx, g, TrackSpec{Source: "s1.mp3"})
+		_, _ = mgr.Play(ctx, g, TrackSpec{Source: "s2.mp3"})
+		_, _ = mgr.Play(ctx, g, TrackSpec{Source: "s3.mp3"})
+
+		mgr.OnTrackEnded(g, r1.Track.ID, voice.TrackEndEOF, nil)
+
+		waitUntil(t, time.Second, "session error stopping advancement", func() bool {
+			snap := mgr.Snapshot(g)
+			return snap.State == PlaybackIdle && snap.Current == nil && setCalls.Load() == 2
+		})
+
+		openedMu.Lock()
+		s2 := opened["s2.mp3"]
+		s3 := opened["s3.mp3"]
+		openedMu.Unlock()
+		if s2 == nil || s2.closeCount.Load() != 1 {
+			t.Fatalf("expected s2 closed once, got %+v", s2)
+		}
+		if s3 != nil {
+			t.Fatalf("expected s3 not to be opened after ErrSessionClosed")
+		}
+		snap := mgr.Snapshot(g)
+		if len(snap.Queue) != 1 || snap.Queue[0].Spec.Source != "s3.mp3" {
+			t.Fatalf("expected s3.mp3 preserved in queue, got %+v", snap.Queue)
+		}
+	})
+
+	// 4. Unstarted sender (voice.ErrSenderNotStarted) stops advancement, closes opened src, and preserves remaining queue.
+	t.Run("UnstartedSenderStopsAndPreservesRemainingQueue", func(t *testing.T) {
+		var openedMu sync.Mutex
+		opened := make(map[string]*fakePlaybackTrack)
+		var setCalls atomic.Int32
+
+		vt := &scriptSetSourceVoiceTarget{
+			fakeVoiceTarget: newFakeVoiceTarget(),
+			onSetSource: func(_ snowflake.ID, _ uint64, _ audio.TrackSource) error {
+				if setCalls.Add(1) == 2 {
+					return voice.ErrSenderNotStarted
+				}
+				return nil
+			},
+		}
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				tr := &fakePlaybackTrack{name: spec.Source}
+				openedMu.Lock()
+				opened[spec.Source] = tr
+				openedMu.Unlock()
+				return tr, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager() error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(ctx) }()
+
+		const g = snowflake.ID(805)
+		r1, _ := mgr.Play(ctx, g, TrackSpec{Source: "u1.mp3"})
+		_, _ = mgr.Play(ctx, g, TrackSpec{Source: "u2.mp3"})
+		_, _ = mgr.Play(ctx, g, TrackSpec{Source: "u3.mp3"})
+
+		mgr.OnTrackEnded(g, r1.Track.ID, voice.TrackEndEOF, nil)
+
+		waitUntil(t, time.Second, "unstarted sender error stopping advancement", func() bool {
+			snap := mgr.Snapshot(g)
+			return snap.State == PlaybackIdle && snap.Current == nil && setCalls.Load() == 2
+		})
+
+		openedMu.Lock()
+		u2 := opened["u2.mp3"]
+		u3 := opened["u3.mp3"]
+		openedMu.Unlock()
+		if u2 == nil || u2.closeCount.Load() != 1 {
+			t.Fatalf("expected u2 closed once, got %+v", u2)
+		}
+		if u3 != nil {
+			t.Fatalf("expected u3 not to be opened after ErrSenderNotStarted")
+		}
+		snap := mgr.Snapshot(g)
+		if len(snap.Queue) != 1 || snap.Queue[0].Spec.Source != "u3.mp3" {
+			t.Fatalf("expected u3.mp3 preserved in queue, got %+v", snap.Queue)
+		}
+	})
+}

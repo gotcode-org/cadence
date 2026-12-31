@@ -185,9 +185,44 @@ type PlaybackOptions struct {
 }
 
 type trackEndEvent struct {
-	trackID uint64
-	reason  voice.TrackEndReason
-	err     error
+	trackID  uint64
+	reason   voice.TrackEndReason
+	err      error
+	notifyAt time.Time
+}
+
+type transitionTrackSource struct {
+	inner       audio.TrackSource
+	prevTrackID uint64
+}
+
+func wrapTransitionTrackSource(inner audio.TrackSource, prevTrackID uint64) audio.TrackSource {
+	if inner == nil || prevTrackID == 0 {
+		return inner
+	}
+	return &transitionTrackSource{inner: inner, prevTrackID: prevTrackID}
+}
+
+func (t *transitionTrackSource) NextFrame(ctx context.Context) ([]byte, error) {
+	return t.inner.NextFrame(ctx)
+}
+
+func (t *transitionTrackSource) Close() error {
+	return t.inner.Close()
+}
+
+func (t *transitionTrackSource) TransitionPrevTrackID() uint64 {
+	return t.prevTrackID
+}
+
+func (t *transitionTrackSource) StartupTrace() *audio.StartupTrace {
+	type startupProvider interface {
+		StartupTrace() *audio.StartupTrace
+	}
+	if p, ok := t.inner.(startupProvider); ok && p != nil {
+		return p.StartupTrace()
+	}
+	return nil
 }
 
 // ======================================================================================
@@ -324,9 +359,10 @@ func (m *PlaybackManager) OnTrackEnded(guildID snowflake.ID, trackID uint64, rea
 	}
 	gp := v.(*GuildPlayback)
 	gp.latestEnd.Store(&trackEndEvent{
-		trackID: trackID,
-		reason:  reason,
-		err:     err,
+		trackID:  trackID,
+		reason:   reason,
+		err:      err,
+		notifyAt: m.nowFn(),
 	})
 	select {
 	case gp.wakeCh <- struct{}{}:
@@ -1298,6 +1334,9 @@ func (gp *GuildPlayback) handleTrackEnded() {
 	gp.current = nil
 	gp.mu.Unlock()
 
+	queueWaitDur := gp.mgr.nowFn().Sub(ev.notifyAt)
+	attempts := 0
+
 	for {
 		if gp.isResetPreempted(myResetGen) {
 			return
@@ -1312,10 +1351,18 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		if gp.mgr.lifecycleCtx.Err() != nil {
 			return
 		}
+		attempts++
+		openStart := gp.mgr.nowFn()
 		src, err := gp.mgr.openTrackBounded(gp.mgr.lifecycleCtx, gp, cand.Spec, myResetGen)
+		openDur := gp.mgr.nowFn().Sub(openStart)
 		if err != nil {
 			gp.mgr.logger.Warn("failed to open next queued track during advancement",
 				slog.Uint64("guild_id", uint64(gp.guildID)),
+				slog.Uint64("prev_track_id", ev.trackID),
+				slog.Uint64("track_id", cand.ID),
+				slog.Int64("advance_queue_wait_ms", queueWaitDur.Milliseconds()),
+				slog.Int64("advance_open_ms", openDur.Milliseconds()),
+				slog.Int("attempt", attempts),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", err),
 			)
@@ -1339,23 +1386,45 @@ func (gp *GuildPlayback) handleTrackEnded() {
 			_ = src.Close()
 			return
 		}
-		if err := gp.mgr.voice.SetSourceWithID(gp.mgr.lifecycleCtx, gp.guildID, cand.ID, src); err != nil {
-			_ = src.Close()
+		installedSrc := wrapTransitionTrackSource(src, ev.trackID)
+		setStart := gp.mgr.nowFn()
+		err = gp.mgr.voice.SetSourceWithID(gp.mgr.lifecycleCtx, gp.guildID, cand.ID, installedSrc)
+		setDur := gp.mgr.nowFn().Sub(setStart)
+		if err != nil {
+			_ = installedSrc.Close()
 			gp.mgr.logger.Warn("failed to install next queued track during advancement",
 				slog.Uint64("guild_id", uint64(gp.guildID)),
+				slog.Uint64("prev_track_id", ev.trackID),
+				slog.Uint64("track_id", cand.ID),
+				slog.Int64("advance_queue_wait_ms", queueWaitDur.Milliseconds()),
+				slog.Int64("advance_open_ms", openDur.Milliseconds()),
+				slog.Int64("set_source_ms", setDur.Milliseconds()),
+				slog.Int("attempt", attempts),
 				slog.String("track", cand.Spec.DisplayName),
 				slog.Any("err", err),
 			)
-			gp.mu.Lock()
-			gp.state = PlaybackIdle
-			gp.mu.Unlock()
-			return
+			if isNoSessionErr(err) || gp.mgr.lifecycleCtx.Err() != nil || gp.isResetPreempted(myResetGen) || errors.Is(err, context.Canceled) {
+				gp.mu.Lock()
+				gp.state = PlaybackIdle
+				gp.mu.Unlock()
+				return
+			}
+			continue
 		}
 
 		gp.mu.Lock()
 		gp.current = &cand
 		gp.state = PlaybackPlaying
 		gp.mu.Unlock()
+		gp.mgr.logger.Info("playback advanced to next track",
+			slog.Uint64("guild_id", uint64(gp.guildID)),
+			slog.Uint64("prev_track_id", ev.trackID),
+			slog.Uint64("track_id", cand.ID),
+			slog.Int64("advance_queue_wait_ms", queueWaitDur.Milliseconds()),
+			slog.Int64("advance_open_ms", openDur.Milliseconds()),
+			slog.Int64("set_source_ms", setDur.Milliseconds()),
+			slog.Int("attempts", attempts),
+		)
 		return
 	}
 }
@@ -1508,5 +1577,6 @@ func isNoSessionErr(err error) bool {
 	return errors.Is(err, voice.ErrSessionNotFound) ||
 		errors.Is(err, voice.ErrSessionClosed) ||
 		errors.Is(err, voice.ErrManagerClosed) ||
-		errors.Is(err, voice.ErrSenderClosed)
+		errors.Is(err, voice.ErrSenderClosed) ||
+		errors.Is(err, voice.ErrSenderNotStarted)
 }

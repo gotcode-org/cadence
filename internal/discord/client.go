@@ -94,8 +94,11 @@ type ClientOptions struct {
 	VoiceConnFactory                   voice.ConnFactory
 	MediaRootDir                       string
 	FFmpegPath                         string
+	FFprobePath                        string
+	YTDLPPath                          string
 	EmptyChannelGracePeriod            time.Duration
 	TrackOpenTimeout                   time.Duration
+	YouTubeTrackOpenTimeout            time.Duration
 	GuildSettings                      GuildSettingsStore
 	GuildLock                          func(guildID snowflake.ID) func()
 	DisableMetricsCallbacks            bool
@@ -380,20 +383,19 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 	c.sessions = sessions
 
-	if mediaRoot != "" {
-		pb, err := NewPlaybackManager(PlaybackOptions{
-			Voice:       &clientVoiceTarget{client: c},
-			OpenTrack:   LocalFileTrackOpener(opts.FFmpegPath),
-			OpenTimeout: opts.TrackOpenTimeout,
-			Logger:      logger,
-		})
-		if err != nil {
-			_ = sessions.Shutdown(context.Background())
-			rawClient.Close(context.Background())
-			return nil, fmt.Errorf("create playback manager: %w", err)
-		}
-		c.playback = pb
+	pb, err := NewPlaybackManager(PlaybackOptions{
+		Voice:              &clientVoiceTarget{client: c},
+		OpenTrack:          MediaTrackOpener(opts.FFmpegPath, audio.YouTubeOptions{YTDLPPath: opts.YTDLPPath}),
+		OpenTimeout:        opts.TrackOpenTimeout,
+		YouTubeOpenTimeout: opts.YouTubeTrackOpenTimeout,
+		Logger:             logger,
+	})
+	if err != nil {
+		_ = sessions.Shutdown(context.Background())
+		rawClient.Close(context.Background())
+		return nil, fmt.Errorf("create playback manager: %w", err)
 	}
+	c.playback = pb
 
 	c.listeners = []bot.EventListener{
 		bot.NewListenerFunc(c.onReady),

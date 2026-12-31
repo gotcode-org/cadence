@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2242,4 +2243,178 @@ func TestPlaybackManagerAdvancementSetSourceFailureRecovery(t *testing.T) {
 			t.Fatalf("expected u3.mp3 preserved in queue, got %+v", snap.Queue)
 		}
 	})
+}
+
+type playbackLogCapture struct {
+	mu      sync.Mutex
+	records []struct {
+		msg   string
+		attrs map[string]any
+	}
+}
+
+func (h *playbackLogCapture) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *playbackLogCapture) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, struct {
+		msg   string
+		attrs map[string]any
+	}{msg: r.Message, attrs: attrs})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *playbackLogCapture) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *playbackLogCapture) WithGroup(_ string) slog.Handler        { return h }
+
+func (h *playbackLogCapture) Find(msg string) []map[string]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []map[string]any
+	for _, rec := range h.records {
+		if rec.msg == msg {
+			out = append(out, rec.attrs)
+		}
+	}
+	return out
+}
+
+func TestPlaybackManagerAdvancementTransitionTimingLogs(t *testing.T) {
+	capture := &playbackLogCapture{}
+	logger := slog.New(capture)
+	vt := newFakeVoiceTarget()
+
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice:  vt,
+		Logger: logger,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return audio.NewStartupTrackSource(&fakePlaybackTrack{name: spec.Source}, spec.Startup), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	const g = snowflake.ID(804)
+	r1, err := mgr.Play(context.Background(), g, TrackSpec{Source: "p1.mp3"})
+	if err != nil {
+		t.Fatalf("Play(p1) error: %v", err)
+	}
+	r2, err := mgr.Play(context.Background(), g, TrackSpec{
+		Source:  "p2.mp3",
+		Startup: audio.NewStartupTrace("youtube", uint64(g), logger),
+	})
+	if err != nil {
+		t.Fatalf("Play(p2) error: %v", err)
+	}
+
+	mgr.OnTrackEnded(g, r1.Track.ID, voice.TrackEndEOF, nil)
+
+	waitUntil(t, time.Second, "advancement to p2.mp3 with timing log", func() bool {
+		snap := mgr.Snapshot(g)
+		return snap.State == PlaybackPlaying && snap.Current != nil && snap.Current.ID == r2.Track.ID
+	})
+
+	advs := capture.Find("playback advanced to next track")
+	if len(advs) != 1 {
+		t.Fatalf("expected 1 advancement log, got %d: %+v", len(advs), advs)
+	}
+	ev := advs[0]
+	if ev["prev_track_id"] != r1.Track.ID || ev["track_id"] != r2.Track.ID {
+		t.Fatalf("unexpected track IDs in advancement log: %+v", ev)
+	}
+	for _, key := range []string{"advance_queue_wait_ms", "advance_open_ms", "set_source_ms"} {
+		if ms, ok := ev[key].(int64); !ok || ms < 0 {
+			t.Fatalf("%s = %v, want int64 >= 0", key, ev[key])
+		}
+	}
+	if ev["attempts"] != int64(1) {
+		t.Fatalf("attempts = %v, want 1", ev["attempts"])
+	}
+}
+
+func TestPlaybackManagerProviderAwareTrackOpenTimeout(t *testing.T) {
+	vt := newFakeVoiceTarget()
+
+	// 1. Default YouTubeOpenTimeout is 25s (audio.DefaultYouTubeTrackOpenTimeout) while OpenTimeout is 10s.
+	defMgr, err := NewPlaybackManager(PlaybackOptions{Voice: vt})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager(default) error: %v", err)
+	}
+	defer func() { _ = defMgr.Shutdown(context.Background()) }()
+	if defMgr.openTimeout != DefaultTrackOpenTimeout || defMgr.youtubeOpenTimeout != audio.DefaultYouTubeTrackOpenTimeout {
+		t.Fatalf("defaults = (%s, %s), want (%s, %s)", defMgr.openTimeout, defMgr.youtubeOpenTimeout, DefaultTrackOpenTimeout, audio.DefaultYouTubeTrackOpenTimeout)
+	}
+	if _, err := NewPlaybackManager(PlaybackOptions{Voice: vt, YouTubeOpenTimeout: -time.Second}); !errors.Is(err, ErrInvalidOpenTimeout) {
+		t.Fatalf("expected ErrInvalidOpenTimeout for negative YouTubeOpenTimeout, got %v", err)
+	}
+
+	// 2. Local/generic tracks use OpenTimeout; YouTube tracks use YouTubeOpenTimeout.
+	var mu sync.Mutex
+	seenBudgets := make(map[string]time.Duration)
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice:              vt,
+		OpenTimeout:        30 * time.Millisecond,
+		YouTubeOpenTimeout: 200 * time.Millisecond,
+		OpenTrack: func(openCtx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			if dl, ok := openCtx.Deadline(); ok {
+				mu.Lock()
+				seenBudgets[spec.Source] = time.Until(dl)
+				mu.Unlock()
+			}
+			if spec.Source == "yt-slow" {
+				select {
+				case <-time.After(70 * time.Millisecond):
+					return &fakePlaybackTrack{name: spec.Source}, nil
+				case <-openCtx.Done():
+					return nil, openCtx.Err()
+				}
+			}
+			if spec.Source == "yt-too-slow" || spec.Source == "local-too-slow" {
+				<-openCtx.Done()
+				return nil, openCtx.Err()
+			}
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	// Generic track (empty provider) uses OpenTimeout (30ms).
+	if _, err := mgr.Play(ctx, 901, TrackSpec{Source: "generic.mp3"}); err != nil {
+		t.Fatalf("Play(generic) error: %v", err)
+	}
+	// Local track uses OpenTimeout (30ms) and times out when >30ms.
+	if _, err := mgr.Play(ctx, 902, TrackSpec{Source: "local-too-slow", Metadata: audio.TrackMetadata{Provider: "local"}}); !errors.Is(err, ErrTrackOpenTimeout) {
+		t.Fatalf("Play(local-too-slow) = %v, want ErrTrackOpenTimeout", err)
+	}
+	// YouTube track (70ms > OpenTimeout 30ms, < YouTubeOpenTimeout 200ms) succeeds!
+	if _, err := mgr.Play(ctx, 903, TrackSpec{Source: "yt-slow", Metadata: audio.TrackMetadata{Provider: " YouTube "}}); err != nil {
+		t.Fatalf("Play(yt-slow) error: %v", err)
+	}
+	// YouTube track exceeding YouTubeOpenTimeout returns ErrTrackOpenTimeout.
+	if _, err := mgr.Play(ctx, 904, TrackSpec{Source: "yt-too-slow", Metadata: audio.TrackMetadata{Provider: "youtube"}}); !errors.Is(err, ErrTrackOpenTimeout) {
+		t.Fatalf("Play(yt-too-slow) = %v, want ErrTrackOpenTimeout", err)
+	}
+
+	mu.Lock()
+	genBudget := seenBudgets["generic.mp3"]
+	ytBudget := seenBudgets["yt-slow"]
+	mu.Unlock()
+	if genBudget <= 0 || genBudget > 40*time.Millisecond {
+		t.Fatalf("generic budget = %s, want <= 40ms", genBudget)
+	}
+	if ytBudget < 100*time.Millisecond || ytBudget > 220*time.Millisecond {
+		t.Fatalf("youtube budget = %s, want ~200ms", ytBudget)
+	}
 }

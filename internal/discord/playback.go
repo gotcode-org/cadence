@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -38,6 +39,9 @@ const (
 	DefaultMaxQueueLen = 8000
 	// DefaultTrackOpenTimeout bounds how long a single TrackOpener invocation may take.
 	DefaultTrackOpenTimeout = 10 * time.Second
+	// DefaultDirectYouTubeOpenTimeout bounds a single direct FFmpeg stream attempt
+	// so sufficient budget remains for yt-dlp fallback on failure.
+	DefaultDirectYouTubeOpenTimeout = 2 * time.Second
 )
 
 var (
@@ -102,6 +106,8 @@ type TrackSpec struct {
 	Metadata        audio.TrackMetadata
 	RequestedBy     snowflake.ID
 	RequestedByName string
+	Stream          *audio.YouTubeStreamInfo
+	Startup         *audio.StartupTrace
 }
 
 // TrackOpener opens an audio.TrackSource for a TrackSpec.
@@ -121,6 +127,114 @@ func LocalFileTrackOpener(ffmpegPath string) TrackOpener {
 			return nil, err
 		}
 		return encSrc, nil
+	}
+}
+
+// MediaTrackOpener constructs a provider-aware TrackOpener supporting local files
+// and YouTube audio streams via direct FFmpeg streaming with yt-dlp pipe fallback.
+func MediaTrackOpener(ffmpegPath string, ytOpts audio.YouTubeOptions) TrackOpener {
+	return mediaTrackOpenerWithHooks(
+		ffmpegPath,
+		ytOpts,
+		func(ctx context.Context, s *audio.YouTubeStreamInfo, opts audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+			return audio.NewFFmpegURLPCMSource(ctx, s, opts)
+		},
+		audio.OpenYouTubeAudioStream,
+		func(ctx context.Context, r io.ReadCloser, opts audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+			return audio.NewFFmpegPipePCMSource(ctx, r, opts)
+		},
+		time.Now,
+	)
+}
+
+func mediaTrackOpenerWithHooks(
+	ffmpegPath string,
+	ytOpts audio.YouTubeOptions,
+	directFFmpegFn func(context.Context, *audio.YouTubeStreamInfo, audio.FFmpegOptions) (audio.PCMFrameSource, error),
+	ytStreamFn func(context.Context, string, audio.YouTubeOptions) (io.ReadCloser, error),
+	pipeFFmpegFn func(context.Context, io.ReadCloser, audio.FFmpegOptions) (audio.PCMFrameSource, error),
+	nowFn func() time.Time,
+) TrackOpener {
+	localOpener := LocalFileTrackOpener(ffmpegPath)
+	bin := strings.TrimSpace(ffmpegPath)
+	directBudget := ytOpts.DirectOpenTimeout
+	if directBudget <= 0 {
+		directBudget = DefaultDirectYouTubeOpenTimeout
+	}
+	streamMaxAge := ytOpts.StreamMaxAge
+	if streamMaxAge <= 0 {
+		streamMaxAge = audio.DefaultYouTubeStreamMaxAge
+	}
+	return func(openCtx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+		if strings.EqualFold(strings.TrimSpace(spec.Metadata.Provider), "youtube") {
+			if spec.Stream != nil && spec.Stream.IsFresh(nowFn(), streamMaxAge) {
+				directCtx, directCancel := context.WithTimeout(openCtx, directBudget)
+				directStart := nowFn()
+				pcmSrc, directErr := directFFmpegFn(directCtx, spec.Stream, audio.FFmpegOptions{BinaryPath: bin})
+				directDur := nowFn().Sub(directStart)
+				directCancel()
+				if directErr == nil {
+					if spec.Startup != nil {
+						spec.Startup.LogStage(nil, "ffmpeg_direct_open", "ok", directDur, nil, slog.String("stream_mode", "direct"))
+						spec.Startup.MarkDecodeStart()
+					}
+					encSrc, err := audio.NewPCMEncoderSource(pcmSrc, audio.PCMEncoderOptions{})
+					if err != nil {
+						_ = pcmSrc.Close()
+						return nil, err
+					}
+					return audio.NewStartupTrackSource(encSrc, spec.Startup), nil
+				}
+				if spec.Startup != nil {
+					attrs := append([]slog.Attr{slog.String("stream_mode", "direct")}, spec.Stream.DiagnosticAttrs()...)
+					spec.Startup.LogStage(nil, "ffmpeg_direct_open", "error", directDur, directErr, attrs...)
+				}
+				if openCtx.Err() != nil {
+					return nil, openCtx.Err()
+				}
+			}
+
+			ytStart := nowFn()
+			stream, err := ytStreamFn(openCtx, spec.Source, ytOpts)
+			ytDur := nowFn().Sub(ytStart)
+			if err != nil {
+				if spec.Startup != nil {
+					attrs := []slog.Attr{slog.String("stream_mode", "ytdlp_fallback")}
+					var diagErr interface{ DiagnosticAttrs() []slog.Attr }
+					if errors.As(err, &diagErr) {
+						attrs = append(attrs, diagErr.DiagnosticAttrs()...)
+					}
+					spec.Startup.LogStage(nil, "ytdlp_stream_open", "error", ytDur, err, attrs...)
+				}
+				return nil, err
+			}
+			if spec.Startup != nil {
+				spec.Startup.LogStage(nil, "ytdlp_stream_open", "ok", ytDur, nil, slog.String("stream_mode", "ytdlp_fallback"))
+			}
+			// Pass context.Background() as lifetime so openCtx cancellation on OpenTrack return
+			// does not terminate active playback; Close() owns process teardown.
+			ffStart := nowFn()
+			pcmSrc, err := pipeFFmpegFn(context.Background(), stream, audio.FFmpegOptions{BinaryPath: bin})
+			ffDur := nowFn().Sub(ffStart)
+			if err != nil {
+				if spec.Startup != nil {
+					spec.Startup.LogStage(nil, "ffmpeg_start", "error", ffDur, err, slog.String("stream_mode", "ytdlp_fallback"))
+				}
+				_ = stream.Close()
+				return nil, err
+			}
+			if spec.Startup != nil {
+				spec.Startup.LogStage(nil, "ffmpeg_start", "ok", ffDur, nil, slog.String("stream_mode", "ytdlp_fallback"))
+				spec.Startup.MarkDecodeStart()
+			}
+			encSrc, err := audio.NewPCMEncoderSource(pcmSrc, audio.PCMEncoderOptions{})
+			if err != nil {
+				_ = pcmSrc.Close()
+				return nil, err
+			}
+			return audio.NewStartupTrackSource(encSrc, spec.Startup), nil
+		}
+		return localOpener(openCtx, spec)
 	}
 }
 
@@ -175,11 +289,12 @@ type PlaybackVoiceTarget interface {
 
 // PlaybackOptions configures a PlaybackManager.
 type PlaybackOptions struct {
-	Voice       PlaybackVoiceTarget
-	OpenTrack   TrackOpener
-	OpenTimeout time.Duration
-	MaxQueueLen int
-	Logger      *slog.Logger
+	Voice              PlaybackVoiceTarget
+	OpenTrack          TrackOpener
+	OpenTimeout        time.Duration
+	YouTubeOpenTimeout time.Duration
+	MaxQueueLen        int
+	Logger             *slog.Logger
 
 	nowFn func() time.Time
 }
@@ -232,10 +347,11 @@ func (t *transitionTrackSource) StartupTrace() *audio.StartupTrace {
 // PlaybackManager owns independent per-guild playback queues and coordinators for a
 // single Discord BotIdentity / Client.
 type PlaybackManager struct {
-	voice       PlaybackVoiceTarget
-	openTrack   TrackOpener
-	openTimeout time.Duration
-	maxQueueLen int
+	voice              PlaybackVoiceTarget
+	openTrack          TrackOpener
+	openTimeout        time.Duration
+	youtubeOpenTimeout time.Duration
+	maxQueueLen        int
 	logger      *slog.Logger
 	nowFn       func() time.Time
 
@@ -263,9 +379,16 @@ func NewPlaybackManager(opts PlaybackOptions) (*PlaybackManager, error) {
 	if opts.OpenTimeout < 0 {
 		return nil, fmt.Errorf("%w: %s", ErrInvalidOpenTimeout, opts.OpenTimeout)
 	}
+	if opts.YouTubeOpenTimeout < 0 {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidOpenTimeout, opts.YouTubeOpenTimeout)
+	}
 	openTimeout := opts.OpenTimeout
 	if openTimeout == 0 {
 		openTimeout = DefaultTrackOpenTimeout
+	}
+	ytOpenTimeout := opts.YouTubeOpenTimeout
+	if ytOpenTimeout == 0 {
+		ytOpenTimeout = audio.DefaultYouTubeTrackOpenTimeout
 	}
 	maxLen := opts.MaxQueueLen
 	if maxLen <= 0 {
@@ -286,10 +409,11 @@ func NewPlaybackManager(opts PlaybackOptions) (*PlaybackManager, error) {
 
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	return &PlaybackManager{
-		voice:           opts.Voice,
-		openTrack:       openTrack,
-		openTimeout:     openTimeout,
-		maxQueueLen:     maxLen,
+		voice:              opts.Voice,
+		openTrack:          openTrack,
+		openTimeout:        openTimeout,
+		youtubeOpenTimeout: ytOpenTimeout,
+		maxQueueLen:        maxLen,
 		logger:          logger,
 		nowFn:           nowFn,
 		lifecycleCtx:    lifecycleCtx,
@@ -428,6 +552,9 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 	}
 	myResetGen := gp.resetGen
 	gp.nextTrackID++
+	if spec.Startup != nil {
+		spec.Startup.SetTrackID(gp.nextTrackID)
+	}
 	track := QueueTrack{
 		ID:              gp.nextTrackID,
 		Spec:            spec,
@@ -1434,6 +1561,17 @@ type openTrackResult struct {
 	err error
 }
 
+func isYouTubeTrackSpec(spec TrackSpec) bool {
+	return strings.EqualFold(strings.TrimSpace(spec.Metadata.Provider), "youtube")
+}
+
+func (m *PlaybackManager) openTimeoutForSpec(spec TrackSpec) time.Duration {
+	if isYouTubeTrackSpec(spec) {
+		return m.youtubeOpenTimeout
+	}
+	return m.openTimeout
+}
+
 func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildPlayback, spec TrackSpec, expectedResetGen uint64) (audio.TrackSource, error) {
 	if m.lifecycleCtx.Err() != nil {
 		return nil, ErrPlaybackClosed
@@ -1448,7 +1586,7 @@ func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildP
 		return nil, ErrTrackOpenInProgress
 	}
 
-	openCtx, openCancel := context.WithTimeout(m.lifecycleCtx, m.openTimeout)
+	openCtx, openCancel := context.WithTimeout(m.lifecycleCtx, m.openTimeoutForSpec(spec))
 	gp.mu.Lock()
 	if gp.resettingCount > 0 || gp.resetGen != expectedResetGen {
 		gp.mu.Unlock()

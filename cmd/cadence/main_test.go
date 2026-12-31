@@ -261,8 +261,9 @@ func TestRunLifecycleHealthMetricsAndBoundedShutdown(t *testing.T) {
 		capturedClientOpts.Voice.Session.MoveDisconnectTimeout != 5*time.Second ||
 		capturedClientOpts.Voice.Session.DetachTimeout != 350*time.Millisecond ||
 		capturedClientOpts.EmptyChannelGracePeriod != 30*time.Second ||
-		capturedClientOpts.TrackOpenTimeout != 10*time.Second {
-		t.Fatalf("unexpected Voice options propagated: session=%+v grace=%s open=%s", capturedClientOpts.Voice.Session, capturedClientOpts.EmptyChannelGracePeriod, capturedClientOpts.TrackOpenTimeout)
+		capturedClientOpts.TrackOpenTimeout != 10*time.Second ||
+		capturedClientOpts.YouTubeTrackOpenTimeout != 25*time.Second {
+		t.Fatalf("unexpected Voice/Media options propagated: session=%+v grace=%s open=%s yt_open=%s", capturedClientOpts.Voice.Session, capturedClientOpts.EmptyChannelGracePeriod, capturedClientOpts.TrackOpenTimeout, capturedClientOpts.YouTubeTrackOpenTimeout)
 	}
 
 	// Join an active voice session and verify voice metrics + gateway disconnect readiness.

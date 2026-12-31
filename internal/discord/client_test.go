@@ -479,7 +479,7 @@ func TestClientIdentityOptionsAndExternalDisconnectHook(t *testing.T) {
 }
 
 func TestClientPlaybackOwnershipExternalDisconnectAndRegistration(t *testing.T) {
-	t.Run("PlaybackNilWithoutMediaRootAndPresentWithMediaRoot", func(t *testing.T) {
+	t.Run("PlaybackInitializedWithoutMediaRootAndWithMediaRoot", func(t *testing.T) {
 		cNoMedia, err := NewClient(ClientOptions{
 			Token:   config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
 			Gateway: newStubGateway(),
@@ -488,8 +488,8 @@ func TestClientPlaybackOwnershipExternalDisconnectAndRegistration(t *testing.T) 
 			t.Fatalf("NewClient(no media) error: %v", err)
 		}
 		defer func() { _ = cNoMedia.Shutdown(context.Background()) }()
-		if cNoMedia.playback != nil {
-			t.Fatal("expected cNoMedia.playback == nil when MediaRootDir is empty")
+		if cNoMedia.playback == nil {
+			t.Fatal("expected cNoMedia.playback != nil when MediaRootDir is empty")
 		}
 
 		cMedia, err := NewClient(ClientOptions{

@@ -30,6 +30,7 @@ import (
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
 
+	"gotcode.org/gotcode/cadence/internal/audio"
 	"gotcode.org/gotcode/cadence/internal/config"
 	"gotcode.org/gotcode/cadence/internal/dave"
 	"gotcode.org/gotcode/cadence/internal/observe"
@@ -70,10 +71,13 @@ type RegistryOptions struct {
 	DAVE                    dave.FactoryOptions
 	EmptyChannelGracePeriod time.Duration
 	TrackOpenTimeout        time.Duration
+	YouTubeTrackOpenTimeout time.Duration
 	GuildSettings           GuildSettingsStore
+	MediaCatalogue          audio.MediaCatalogueStore
 	MediaRootDir            string
 	FFmpegPath              string
 	FFprobePath             string
+	YTDLPPath               string
 	ClientFactory           func(ClientOptions) (*Client, error)
 	DAVEFactory             func(dave.FactoryOptions) (*dave.Factory, error)
 }
@@ -336,10 +340,22 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 	}
 
 	mediaRoot := strings.TrimSpace(opts.MediaRootDir)
+	reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.FFprobePath, opts.Version)
+	reg.router.guildSettings = opts.GuildSettings
+	reg.router.defaultEmptyChannelGrace = opts.EmptyChannelGracePeriod
+	ytResolver := audio.NewYouTubeResolver(audio.YouTubeOptions{YTDLPPath: opts.YTDLPPath})
+	reg.router.youtubeResolveStreamFn = ytResolver.ResolveVideoStream
 	if mediaRoot != "" {
-		reg.router = newCommandRouter(reg, mediaRoot, opts.FFmpegPath, opts.FFprobePath, opts.Version)
-		reg.router.guildSettings = opts.GuildSettings
-		reg.router.defaultEmptyChannelGrace = opts.EmptyChannelGracePeriod
+		reg.router.mediaIndex = audio.NewMediaIndex(audio.MediaIndexOptions{
+			RootDir:   mediaRoot,
+			Catalogue: opts.MediaCatalogue,
+			Logger:    logger,
+			ProbeOpts: audio.ProbeOptions{
+				FFprobePath: opts.FFprobePath,
+				FFmpegPath:  opts.FFmpegPath,
+			},
+		})
+		reg.router.mediaIndex.Start()
 	}
 
 	var guildLock func(snowflake.ID) func()
@@ -384,8 +400,11 @@ func NewBotRegistry(opts RegistryOptions) (*BotRegistry, error) {
 			VoiceConnFactory:        spec.VoiceConnFactory,
 			MediaRootDir:            mediaRoot,
 			FFmpegPath:              opts.FFmpegPath,
+			FFprobePath:             opts.FFprobePath,
+			YTDLPPath:               opts.YTDLPPath,
 			EmptyChannelGracePeriod: opts.EmptyChannelGracePeriod,
 			TrackOpenTimeout:        opts.TrackOpenTimeout,
+			YouTubeTrackOpenTimeout: opts.YouTubeTrackOpenTimeout,
 			GuildSettings:           opts.GuildSettings,
 			GuildLock:               guildLock,
 			DisableMetricsCallbacks: true,
@@ -574,6 +593,9 @@ func (r *BotRegistry) Shutdown(ctx context.Context) error {
 	r.mu.Unlock()
 
 	r.allocator.Close()
+	if r.router != nil && r.router.mediaIndex != nil {
+		_ = r.router.mediaIndex.Close(ctx)
+	}
 
 	var (
 		wg   sync.WaitGroup

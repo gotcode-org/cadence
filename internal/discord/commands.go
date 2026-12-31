@@ -170,6 +170,8 @@ func parsePlaybackCommand(content string) (cmd, arg string, ok bool) {
 		return "nowplaying", "", true
 	case "!play":
 		return "play", "", true
+	case "!search":
+		return "search", "", true
 	case "!help":
 		return "help", "", true
 	case "!version":
@@ -181,6 +183,13 @@ func parsePlaybackCommand(content string) (cmd, arg string, ok bool) {
 			return "", "", false
 		}
 		return "play", strings.TrimSpace(rest), true
+	}
+	if strings.HasPrefix(trimmed, "!search") {
+		rest := strings.TrimPrefix(trimmed, "!search")
+		if rest[0] != ' ' && rest[0] != '\t' {
+			return "", "", false
+		}
+		return "search", strings.TrimSpace(rest), true
 	}
 	if strings.HasPrefix(trimmed, "!help") {
 		rest := strings.TrimPrefix(trimmed, "!help")
@@ -210,10 +219,12 @@ func parsePlaybackCommand(content string) (cmd, arg string, ok bool) {
 // voice channel.
 type CommandRouter struct {
 	registry                 *BotRegistry
+	logger                   *slog.Logger
 	mediaRootDir             string
 	ffmpegPath               string
 	version                  string
 	guildSettings            GuildSettingsStore
+	mediaIndex               *audio.MediaIndex
 	defaultEmptyChannelGrace time.Duration
 	dedupe                   *messageDeduper
 	locks                    *guildLockTable
@@ -230,7 +241,9 @@ type CommandRouter struct {
 	clearSrcFn       func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error
 	sessionStateFn   func(id *BotIdentity, guildID snowflake.ID) (voice.SessionState, snowflake.ID, bool)
 	playbackFn       func(id *BotIdentity) *PlaybackManager
-	probeMetaFn      func(ctx context.Context, path string) audio.TrackMetadata
+	probeMetaFn            func(ctx context.Context, path string) audio.TrackMetadata
+	youtubeResolveFn       func(ctx context.Context, rawURL string) (audio.TrackMetadata, error)
+	youtubeResolveStreamFn func(ctx context.Context, rawURL string) (audio.ResolvedYouTubeVideo, error)
 	respondFn        func(source *Client, e *events.ApplicationCommandInteractionCreate, content string, ephemeral bool) error
 	respondPresFn    func(source *Client, e *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error
 	deferFn          func(source *Client, e *events.ApplicationCommandInteractionCreate) error
@@ -241,6 +254,7 @@ type CommandRouter struct {
 type commandRequest struct {
 	Command        string
 	Arg            string
+	PlayMode       string
 	GuildID        snowflake.ID
 	TextChannelID  snowflake.ID
 	AuthorID       snowflake.ID
@@ -258,8 +272,15 @@ type commandOutcome struct {
 
 func newCommandRouter(reg *BotRegistry, mediaRootDir, ffmpegPath, ffprobePath, version string) *CommandRouter {
 	trimmedProbe := strings.TrimSpace(ffprobePath)
+	var logger *slog.Logger
+	if reg != nil && reg.logger != nil {
+		logger = reg.logger
+	} else {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &CommandRouter{
 		registry:     reg,
+		logger:       logger,
 		mediaRootDir: strings.TrimSpace(mediaRootDir),
 		ffmpegPath:   strings.TrimSpace(ffmpegPath),
 		version:      strings.TrimSpace(version),
@@ -405,23 +426,25 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 		return
 	}
 
-	opCtx, done, admitted := source.admitCommandOp(context.Background())
+	guildID := e.GuildID
+	channelID := e.ChannelID
+	authorID := author.ID
+	execClient := r.resolvePrefixExecutionClient(source, guildID, authorID)
+
+	opCtx, done, admitted := execClient.admitCommandOp(context.Background())
 	if !admitted {
 		return
 	}
 
-	guildID := e.GuildID
-	channelID := e.ChannelID
-	authorID := author.ID
 	authorName := effectiveMessageAuthorName(author, e.Message.Member)
-	canManage := r.canManageGuildFn(source, guildID, authorID, e.Message.Member)
+	canManage := r.canManageGuildFn(execClient, guildID, authorID, e.Message.Member)
 
 	go func() {
 		defer done()
 		unlock := r.locks.Lock(guildID)
 		defer unlock()
 
-		out := r.executeCommand(opCtx, source, commandRequest{
+		out := r.executeCommand(opCtx, execClient, commandRequest{
 			Command:        cmd,
 			Arg:            arg,
 			GuildID:        guildID,
@@ -431,7 +454,7 @@ func (r *CommandRouter) HandleMessage(source *Client, e *events.GuildMessageCrea
 			CanManageGuild: canManage,
 			IsSlash:        false,
 		})
-		targetClient := replyClient(source, out.Target)
+		targetClient := r.resolvePrefixReplyClient(execClient, guildID, authorID, out.Target)
 		if out.Presentation != nil {
 			r.replyPresFn(targetClient, opCtx, channelID, *out.Presentation)
 		} else if out.Message != "" {
@@ -447,10 +470,46 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	}
 	data := e.SlashCommandInteractionData()
 	cmd := data.CommandName()
-	var arg string
+	var (
+		arg      string
+		playMode string
+	)
 	switch cmd {
 	case "play":
-		arg = strings.TrimSpace(data.String("file"))
+		arg = strings.TrimSpace(data.String("query"))
+		if arg == "" {
+			arg = strings.TrimSpace(data.String("file"))
+		}
+		playMode = strings.TrimSpace(data.String("mode"))
+	case "search":
+		q := strings.TrimSpace(data.String("query"))
+		art := strings.TrimSpace(data.String("artist"))
+		alb := strings.TrimSpace(data.String("album"))
+		tr := strings.TrimSpace(data.String("track"))
+		nonEmpty := 0
+		if q != "" {
+			nonEmpty++
+			arg = q
+			playMode = "auto"
+		}
+		if art != "" {
+			nonEmpty++
+			arg = art
+			playMode = "artist"
+		}
+		if alb != "" {
+			nonEmpty++
+			arg = alb
+			playMode = "album"
+		}
+		if tr != "" {
+			nonEmpty++
+			arg = tr
+			playMode = "track"
+		}
+		if nonEmpty > 1 {
+			playMode = "conflict"
+		}
 	case "help":
 		arg = strings.TrimSpace(data.String("topic"))
 	case "settings":
@@ -498,6 +557,7 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	req := commandRequest{
 		Command:        cmd,
 		Arg:            arg,
+		PlayMode:       playMode,
 		GuildID:        guildID,
 		TextChannelID:  e.Channel().ID(),
 		AuthorID:       authorID,
@@ -511,7 +571,10 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	if cmd != "settings" {
 		if msg, failed := r.prevalidateSlash(source, req); failed {
 			pres := presentErrorReason("", "Command unavailable.", msg)
-			if msg == "Join a voice channel in this server first." || msg == "No bot identity is connected to your voice channel." || strings.HasPrefix(msg, "Usage:") {
+			if msg == "Join a voice channel in this server first." ||
+				msg == "No bot identity is connected to your voice channel." ||
+				strings.HasPrefix(msg, "Usage:") ||
+				strings.HasPrefix(msg, "This voice channel is currently handled by") {
 				pres = presentStatus(ToneError, "", msg)
 			}
 			if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
@@ -618,18 +681,28 @@ func updateInteractionPresentation(
 }
 
 func (r *CommandRouter) prevalidateSlash(source *Client, req commandRequest) (string, bool) {
+	if req.Command == "search" {
+		if _, errMsg := parseSearchArgs(req.Arg, req.PlayMode, true); errMsg != "" {
+			return errMsg, true
+		}
+		return "", false
+	}
+
 	vs, ok := r.voiceStateFn(source, req.GuildID, req.AuthorID)
 	if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
 		return "Join a voice channel in this server first.", true
 	}
 	targetChannel := *vs.ChannelID
 
-	if req.Command == "play" {
-		if req.Arg == "" {
-			return "Usage: /play file:<local-file>", true
+	if assignedID, assigned := r.registry.allocator.LookupChannel(req.GuildID, targetChannel); assigned {
+		if source != nil && source.identityID != "" && assignedID != source.identityID {
+			return fmt.Sprintf("This voice channel is currently handled by [%s]. Use slash commands on [%s] (or prefix commands) instead.", assignedID, assignedID), true
 		}
-		if _, err := audio.ResolveMediaPath(r.mediaRootDir, req.Arg); err != nil {
-			return presentUserError(err), true
+	}
+
+	if req.Command == "play" {
+		if _, errMsg := parsePlayArgs(req.Arg, req.PlayMode, true); errMsg != "" {
+			return errMsg, true
 		}
 		return "", false
 	}
@@ -660,12 +733,24 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 	if req.Command == "settings" {
 		return r.runSettings(ctx, source, req)
 	}
+	if req.Command == "search" {
+		return r.runSearch(ctx, req.Arg, req.PlayMode, req.IsSlash)
+	}
 
 	vs, ok := r.voiceStateFn(source, req.GuildID, req.AuthorID)
 	if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
 		return presentOutcome(nil, presentStatus(ToneError, "", "Join a voice channel in this server first."), true)
 	}
 	targetChannel := *vs.ChannelID
+
+	if req.IsSlash {
+		if assignedID, assigned := r.registry.allocator.LookupChannel(req.GuildID, targetChannel); assigned {
+			if source != nil && source.identityID != "" && assignedID != source.identityID {
+				msg := fmt.Sprintf("This voice channel is currently handled by [%s]. Use slash commands on [%s] (or prefix commands) instead.", assignedID, assignedID)
+				return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+			}
+		}
+	}
 
 	switch req.Command {
 	case "join":
@@ -677,7 +762,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 		if req.IsSlash {
 			preferred = source.identityID
 		}
-		return r.runPlay(ctx, req.GuildID, targetChannel, req.AuthorID, req.AuthorName, req.Arg, req.IsSlash, preferred)
+		return r.runPlay(ctx, req.GuildID, targetChannel, req.AuthorID, req.AuthorName, req.Arg, req.PlayMode, req.IsSlash, preferred)
 	case "nowplaying":
 		return r.runNowPlaying(req.GuildID, targetChannel)
 	case "queue":
@@ -864,45 +949,505 @@ func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel sno
 	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Left voice channel."), false)
 }
 
-func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, relPath string, isSlash bool, preferredID string) commandOutcome {
-	if relPath == "" {
-		usage := "Usage: !play <local-file>"
-		if isSlash {
-			usage = "Usage: /play file:<local-file>"
-		}
-		return presentOutcome(nil, presentStatus(ToneError, "", usage), true)
+type playSearchMode uint8
+
+const (
+	playModeAuto playSearchMode = iota
+	playModeTrack
+	playModeAlbum
+	playModeArtist
+)
+
+type playRequest struct {
+	mode         playSearchMode
+	query        string
+	explicitFile bool
+}
+
+func playUsageMessage(isSlash bool) string {
+	if isSlash {
+		return "Usage: /play query:<name or local-file> [mode:auto|track|album|artist]"
 	}
-	absPath, err := audio.ResolveMediaPath(r.mediaRootDir, relPath)
-	if err != nil {
-		return presentOutcome(nil, presentError("", "Invalid media file.", err), true)
+	return "Usage: !play [--track|-t | --album|-a | --artist|-r] <query|local-file>"
+}
+
+func parsePlayArgs(raw, slashMode string, isSlash bool) (playRequest, string) {
+	mode := playModeAuto
+	hasSlashMode := false
+	if s := strings.ToLower(strings.TrimSpace(slashMode)); s != "" {
+		hasSlashMode = true
+		switch s {
+		case "auto":
+			mode = playModeAuto
+		case "track":
+			mode = playModeTrack
+		case "album":
+			mode = playModeAlbum
+		case "artist":
+			mode = playModeArtist
+		default:
+			return playRequest{}, "Invalid play mode. Use auto, track, album, or artist."
+		}
 	}
 
-	var meta audio.TrackMetadata
-	if r.probeMetaFn != nil {
-		meta = r.probeMetaFn(ctx, absPath)
-	} else {
-		meta = audio.TrackMetadata{
-			Title:    filepath.Base(absPath),
-			Provider: "local",
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return playRequest{}, playUsageMessage(isSlash)
+	}
+
+	if !hasSlashMode {
+		modeSet := false
+		for s != "" {
+			if !strings.HasPrefix(s, "-") {
+				break
+			}
+			var tok, rest string
+			if idx := strings.IndexAny(s, " \t\r\n"); idx >= 0 {
+				tok = s[:idx]
+				rest = strings.TrimSpace(s[idx+1:])
+			} else {
+				tok = s
+				rest = ""
+			}
+			if tok == "--" {
+				s = rest
+				break
+			}
+			var parsed playSearchMode
+			switch tok {
+			case "--track", "-t":
+				parsed = playModeTrack
+			case "--album", "-a":
+				parsed = playModeAlbum
+			case "--artist", "-r":
+				parsed = playModeArtist
+			default:
+				return playRequest{}, fmt.Sprintf("Unknown flag %q. %s", tok, playUsageMessage(isSlash))
+			}
+			if modeSet && parsed != mode {
+				return playRequest{}, "Conflicting search mode flags. Specify at most one of --track (-t), --album (-a), or --artist (-r)."
+			}
+			mode = parsed
+			modeSet = true
+			s = rest
 		}
 	}
 
-	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return playRequest{}, playUsageMessage(isSlash)
+	}
+
+	explicitFile := false
+	if len(s) > 5 && strings.EqualFold(s[:5], "file:") {
+		if mode == playModeAlbum || mode == playModeArtist {
+			return playRequest{}, "file: paths are only supported for track playback, not --album or --artist searches."
+		}
+		explicitFile = true
+		s = strings.TrimSpace(s[5:])
+		if s == "" {
+			return playRequest{}, playUsageMessage(isSlash)
+		}
+	}
+
+	return playRequest{
+		mode:         mode,
+		query:        s,
+		explicitFile: explicitFile,
+	}, ""
+}
+
+func searchUsageMessage(isSlash bool) string {
+	if isSlash {
+		return "Usage: /search query:<text> | artist:<name> | album:<title> | track:<title>"
+	}
+	return "Usage: !search [--track|-t | --album|-a | --artist|-r] <query>"
+}
+
+func parseSearchArgs(raw, slashMode string, isSlash bool) (playRequest, string) {
+	if strings.EqualFold(strings.TrimSpace(slashMode), "conflict") {
+		return playRequest{}, "Specify only one of query, artist, album, or track."
+	}
+	mode := playModeAuto
+	hasSlashMode := false
+	if s := strings.ToLower(strings.TrimSpace(slashMode)); s != "" {
+		hasSlashMode = true
+		switch s {
+		case "auto":
+			mode = playModeAuto
+		case "track":
+			mode = playModeTrack
+		case "album":
+			mode = playModeAlbum
+		case "artist":
+			mode = playModeArtist
+		default:
+			return playRequest{}, "Invalid search mode. Use auto, track, album, or artist."
+		}
+	}
+
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return playRequest{}, searchUsageMessage(isSlash)
+	}
+
+	if !hasSlashMode {
+		modeSet := false
+		for s != "" {
+			if !strings.HasPrefix(s, "-") {
+				break
+			}
+			var tok, rest string
+			if idx := strings.IndexAny(s, " \t\r\n"); idx >= 0 {
+				tok = s[:idx]
+				rest = strings.TrimSpace(s[idx+1:])
+			} else {
+				tok = s
+				rest = ""
+			}
+			if tok == "--" {
+				s = rest
+				break
+			}
+			var parsed playSearchMode
+			switch tok {
+			case "--track", "-t":
+				parsed = playModeTrack
+			case "--album", "-a":
+				parsed = playModeAlbum
+			case "--artist", "-r":
+				parsed = playModeArtist
+			default:
+				return playRequest{}, fmt.Sprintf("Unknown flag %q. %s", tok, searchUsageMessage(isSlash))
+			}
+			if modeSet && parsed != mode {
+				return playRequest{}, "Conflicting search mode flags. Specify at most one of --track (-t), --album (-a), or --artist (-r)."
+			}
+			mode = parsed
+			modeSet = true
+			s = rest
+		}
+	}
+
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return playRequest{}, searchUsageMessage(isSlash)
+	}
+
+	return playRequest{
+		mode:  mode,
+		query: s,
+	}, ""
+}
+
+func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, isSlash bool) commandOutcome {
+	req, errMsg := parseSearchArgs(raw, slashMode, isSlash)
+	if errMsg != "" {
+		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
+	}
+	if r.mediaIndex == nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
+	}
+
+	var (
+		artists []audio.ArtistGroup
+		albums  []audio.AlbumGroup
+		tracks  []audio.MediaEntry
+	)
+
+	if req.mode == playModeAuto || req.mode == playModeArtist {
+		res, err := r.mediaIndex.SearchArtists(ctx, req.query)
+		if err != nil {
+			return presentOutcome(nil, presentError("", "Unable to search local artists.", err), true)
+		}
+		if res.Status == audio.MatchFound && res.Artist != nil {
+			artists = append(artists, *res.Artist)
+		} else if res.Status == audio.MatchAmbiguous {
+			for i := range res.Candidates {
+				artists = append(artists, res.Candidates[i].Artist)
+			}
+		}
+	}
+
+	if req.mode == playModeAuto || req.mode == playModeAlbum {
+		res, err := r.mediaIndex.SearchAlbums(ctx, req.query)
+		if err != nil {
+			return presentOutcome(nil, presentError("", "Unable to search local albums.", err), true)
+		}
+		if res.Status == audio.MatchFound && res.Album != nil {
+			albums = append(albums, *res.Album)
+		} else if res.Status == audio.MatchAmbiguous {
+			for i := range res.Candidates {
+				albums = append(albums, res.Candidates[i].Album)
+			}
+		}
+	}
+
+	if req.mode == playModeAuto || req.mode == playModeTrack {
+		res, err := r.mediaIndex.SearchTracks(ctx, req.query)
+		if err != nil {
+			return presentOutcome(nil, presentError("", "Unable to search local tracks.", err), true)
+		}
+		if res.Status == audio.MatchFound && res.Match != nil {
+			tracks = append(tracks, *res.Match)
+		} else if res.Status == audio.MatchAmbiguous {
+			for i := range res.Candidates {
+				tracks = append(tracks, res.Candidates[i].Entry)
+			}
+		}
+	}
+
+	modeLabel := "artists, albums, or tracks"
+	switch req.mode {
+	case playModeArtist:
+		modeLabel = "artists"
+	case playModeAlbum:
+		modeLabel = "albums"
+	case playModeTrack:
+		modeLabel = "tracks"
+	}
+
+	return presentOutcome(nil, presentSearchResults(req.query, modeLabel, artists, albums, tracks), false)
+}
+
+func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, query, slashMode string, isSlash bool, preferredID string) commandOutcome {
+	req, errMsg := parsePlayArgs(query, slashMode, isSlash)
+	if errMsg != "" {
+		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
+	}
+
+	switch req.mode {
+	case playModeAlbum:
+		return r.runPlayAlbum(ctx, guildID, targetChannel, authorID, authorName, req.query, preferredID)
+	case playModeArtist:
+		return r.runPlayArtist(ctx, guildID, targetChannel, authorID, authorName, req.query, preferredID)
+	default:
+		// Default (!play <query>) and --track (-t) resolve and play a track.
+		return r.runPlayTrack(ctx, guildID, targetChannel, authorID, authorName, req, preferredID)
+	}
+}
+
+func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, req playRequest, preferredID string) commandOutcome {
+	if !req.explicitFile && audio.LooksLikeHTTPURL(req.query) {
+		canonicalURL, urlErr := audio.ParseYouTubeVideoURL(req.query)
+		if urlErr != nil {
+			return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(urlErr)), true)
+		}
+		if r.youtubeResolveStreamFn == nil && r.youtubeResolveFn == nil {
+			return presentOutcome(nil, presentStatus(ToneError, "", "YouTube playback is not configured."), true)
+		}
+		startup := audio.NewStartupTrace("youtube", uint64(guildID), r.logger)
+		resolveStart := time.Now()
+		var (
+			meta   audio.TrackMetadata
+			stream *audio.YouTubeStreamInfo
+			resErr error
+		)
+		if r.youtubeResolveFn != nil {
+			meta, resErr = r.youtubeResolveFn(ctx, canonicalURL)
+		} else {
+			var resolved audio.ResolvedYouTubeVideo
+			resolved, resErr = r.youtubeResolveStreamFn(ctx, canonicalURL)
+			meta = resolved.Metadata
+			stream = resolved.Stream
+		}
+		resolveDur := time.Since(resolveStart)
+		if resErr != nil {
+			startup.LogStage(r.logger, "youtube_resolve", "error", resolveDur, resErr)
+			return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(resErr)), true)
+		}
+		startup.LogStage(r.logger, "youtube_resolve", "ok", resolveDur, nil)
+		if strings.TrimSpace(meta.Provider) == "" {
+			meta.Provider = "youtube"
+		}
+		if strings.TrimSpace(meta.SourceURL) == "" {
+			meta.SourceURL = canonicalURL
+		}
+		return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, canonicalURL, meta, preferredID, stream, startup)
+	}
+
+	resolvedExact, exactErr := audio.ResolveMediaPath(r.mediaRootDir, req.query)
+	if exactErr == nil {
+		var meta audio.TrackMetadata
+		if r.probeMetaFn != nil {
+			meta = r.probeMetaFn(ctx, resolvedExact)
+		} else {
+			meta = audio.TrackMetadata{
+				Title:    filepath.Base(resolvedExact),
+				Provider: "local",
+			}
+		}
+		return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, resolvedExact, meta, preferredID, nil, nil)
+	}
+	if req.explicitFile || r.mediaIndex == nil {
+		if r.mediaIndex == nil && strings.TrimSpace(r.mediaRootDir) == "" {
+			return presentOutcome(nil, presentStatus(ToneError, "", "Local media library is not configured; provide a supported YouTube video URL."), true)
+		}
+		return presentOutcome(nil, presentError("", "Invalid media file.", exactErr), true)
+	}
+
+	searchRes, searchErr := r.mediaIndex.SearchTracks(ctx, req.query)
+	if searchErr != nil {
+		return presentOutcome(nil, presentError("", "Unable to search local media library.", searchErr), true)
+	}
+	switch searchRes.Status {
+	case audio.MatchNone:
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
+	case audio.MatchAmbiguous:
+		return presentOutcome(nil, presentPlayAmbiguous("", req.query, searchRes.Candidates), true)
+	case audio.MatchFound:
+		return r.enqueueMatchedTrack(ctx, guildID, targetChannel, authorID, authorName, searchRes.Match, req.query, preferredID)
+	default:
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
+	}
+}
+
+func (r *CommandRouter) runPlayAlbum(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
+	if r.mediaIndex == nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
+	}
+	albumRes, err := r.mediaIndex.SearchAlbums(ctx, query)
 	if err != nil {
+		return presentOutcome(nil, presentError("", "Unable to search local albums.", err), true)
+	}
+	switch albumRes.Status {
+	case audio.MatchNone:
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
+	case audio.MatchAmbiguous:
+		lines := make([]string, 0, len(albumRes.Candidates))
+		for i := range albumRes.Candidates {
+			alb := albumRes.Candidates[i].Album
+			label := fmt.Sprintf("%d. [Album] %s", i+1, alb.Title)
+			if artist := strings.TrimSpace(alb.Artist); artist != "" {
+				label += " — " + artist
+			}
+			meta := pluralTracks(alb.TrackCount)
+			if alb.TotalDuration > 0 {
+				meta += ", " + formatTrackDuration(alb.TotalDuration)
+			}
+			label += fmt.Sprintf(" (%s)", meta)
+			lines = append(lines, label)
+		}
+		return presentOutcome(nil, presentPlayEntityAmbiguous("", "album", query, lines), true)
+	case audio.MatchFound:
+		if albumRes.Album == nil {
+			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
+		}
+		return r.enqueueAlbum(ctx, guildID, targetChannel, authorID, authorName, *albumRes.Album, preferredID)
+	default:
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
+	}
+}
+
+func (r *CommandRouter) runPlayArtist(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
+	if r.mediaIndex == nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
+	}
+	artistRes, err := r.mediaIndex.SearchArtists(ctx, query)
+	if err != nil {
+		return presentOutcome(nil, presentError("", "Unable to search local artists.", err), true)
+	}
+	switch artistRes.Status {
+	case audio.MatchNone:
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
+	case audio.MatchAmbiguous:
+		lines := make([]string, 0, len(artistRes.Candidates))
+		for i := range artistRes.Candidates {
+			art := artistRes.Candidates[i].Artist
+			label := fmt.Sprintf("%d. [Artist] %s (%d album", i+1, art.Name, len(art.Albums))
+			if len(art.Albums) != 1 {
+				label += "s"
+			}
+			label += ")"
+			lines = append(lines, label)
+		}
+		return presentOutcome(nil, presentPlayEntityAmbiguous("", "artist", query, lines), true)
+	case audio.MatchFound:
+		if artistRes.Artist == nil {
+			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
+		}
+		return r.enqueueArtist(ctx, guildID, targetChannel, authorID, authorName, *artistRes.Artist, preferredID)
+	default:
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
+	}
+}
+
+func (r *CommandRouter) enqueueMatchedTrack(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, match *audio.MediaEntry, query, preferredID string) commandOutcome {
+	if match == nil {
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", query)), true)
+	}
+	revalidated, revalErr := audio.ResolveMediaPath(r.mediaRootDir, match.RelPath)
+	if revalErr != nil {
+		r.mediaIndex.DeleteEntry(ctx, match.RelPath)
+		return presentOutcome(nil, presentStatus(ToneError, "", "The matched local media file is no longer available."), true)
+	}
+	meta := match.Metadata
+	if strings.TrimSpace(meta.Provider) == "" {
+		meta.Provider = "local"
+	}
+	return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, revalidated, meta, preferredID, nil, nil)
+}
+
+func youtubeUserError(err error) string {
+	switch {
+	case errors.Is(err, audio.ErrYouTubePlaylistUnsupported):
+		return "YouTube playlist URLs are not supported yet. Provide a single YouTube video URL."
+	case errors.Is(err, audio.ErrYouTubeLiveStream):
+		return "Live YouTube streams are not supported."
+	case errors.Is(err, audio.ErrInvalidYouTubeURL):
+		return "Unsupported or invalid YouTube URL. Provide an https:// YouTube video URL."
+	case errors.Is(err, audio.ErrYouTubeUnavailable):
+		return "This YouTube video is unavailable (private, deleted, or restricted)."
+	case errors.Is(err, audio.ErrYouTubeExtractorUnavailable):
+		return "YouTube playback is unavailable because yt-dlp could not be started."
+	case errors.Is(err, audio.ErrYouTubeMetadataTooLarge):
+		return "Unable to load YouTube video metadata (response exceeded size limit)."
+	case errors.Is(err, context.DeadlineExceeded):
+		return "Timed out resolving YouTube video."
+	case errors.Is(err, context.Canceled):
+		return "YouTube lookup was canceled."
+	default:
+		return fmt.Sprintf("Unable to play YouTube video: %s", presentUserError(err))
+	}
+}
+
+func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, absPath string, meta audio.TrackMetadata, preferredID string, stream *audio.YouTubeStreamInfo, startup *audio.StartupTrace) commandOutcome {
+	joinStart := time.Now()
+	id, existingConn, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
+	joinDur := time.Since(joinStart)
+	if err != nil {
+		if startup != nil {
+			startup.LogStage(r.logger, "voice_connect", "error", joinDur, err)
+		}
 		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+	}
+	if startup != nil {
+		startup.LogStage(r.logger, "voice_connect", "ok", joinDur, nil, slog.Bool("already_connected", existingConn))
 	}
 
 	if pb := r.playbackFn(id); pb != nil {
+		displayName := strings.TrimSpace(meta.Title)
+		if displayName == "" {
+			displayName = filepath.Base(absPath)
+		}
 		res, err := pb.Play(ctx, guildID, TrackSpec{
 			Source:          absPath,
-			DisplayName:     filepath.Base(absPath),
+			DisplayName:     displayName,
 			Metadata:        meta,
 			RequestedBy:     authorID,
 			RequestedByName: authorName,
+			Stream:          stream,
+			Startup:         startup,
 		})
 		if err != nil {
 			if errors.Is(err, ErrQueueFull) {
-				return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue is full (maximum %s).", pluralTracks(DefaultMaxQueueLen))), true)
+				return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue is full (maximum %s).", pluralTracks(pb.MaxQueueLen()))), true)
 			}
 			return presentOutcome(id, presentError(id.ID, "Unable to play track.", err), true)
 		}
@@ -927,6 +1472,126 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 		return presentOutcome(id, presentError(id.ID, "Unable to start playback.", err), true)
 	}
 	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, fmt.Sprintf("Playback queued: %s", safeFilename(filepath.Base(absPath)))), false)
+}
+
+func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, album audio.AlbumGroup, preferredID string) commandOutcome {
+	if len(album.Tracks) == 0 {
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Album %q contains no playable tracks.", album.Title)), true)
+	}
+
+	// Preflight: validate every track on disk before touching voice or playback queue.
+	specs := make([]TrackSpec, 0, len(album.Tracks))
+	for _, tr := range album.Tracks {
+		revalidated, revalErr := audio.ResolveMediaPath(r.mediaRootDir, tr.RelPath)
+		if revalErr != nil {
+			r.mediaIndex.DeleteEntry(ctx, tr.RelPath)
+			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Unable to queue album %q: track %q is no longer available.", album.Title, tr.RelPath)), true)
+		}
+		meta := tr.Metadata
+		if strings.TrimSpace(meta.Provider) == "" {
+			meta.Provider = "local"
+		}
+		specs = append(specs, TrackSpec{
+			Source:          revalidated,
+			DisplayName:     filepath.Base(revalidated),
+			Metadata:        meta,
+			RequestedBy:     authorID,
+			RequestedByName: authorName,
+		})
+	}
+
+	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
+	if err != nil {
+		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+	}
+
+	pb := r.playbackFn(id)
+	if pb == nil {
+		return presentOutcome(id, presentStatus(ToneError, id.ID, "Album queueing requires an active playback manager."), true)
+	}
+
+	res, err := pb.PlayBatch(ctx, guildID, specs)
+	if err != nil {
+		if errors.Is(err, ErrQueueFull) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue does not have room for %s from %q (maximum %s pending).", pluralTracks(len(specs)), album.Title, pluralTracks(pb.MaxQueueLen()))), true)
+		}
+		if errors.Is(err, ErrPlaybackResetInProgress) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback is currently resetting. Try again in a moment."), true)
+		}
+		if errors.Is(err, ErrPlaybackClosed) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback manager is shutting down."), true)
+		}
+		return presentOutcome(id, presentError(id.ID, fmt.Sprintf("Unable to queue album %q.", album.Title), err), true)
+	}
+	return presentOutcome(id, presentAlbumPlay(id.ID, album, res, r.resolvePlaybackContext(id, guildID)), false)
+}
+
+func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, artist audio.ArtistGroup, preferredID string) commandOutcome {
+	// Only queue albums owned by the artist (never compilation/guest appearances).
+	if len(artist.Albums) == 0 {
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Artist %q has no owned albums to play.", artist.Name)), true)
+	}
+
+	var (
+		specs    []TrackSpec
+		totalDur time.Duration
+	)
+	seen := make(map[string]struct{})
+	for _, alb := range artist.Albums {
+		for _, tr := range alb.Tracks {
+			if _, dup := seen[tr.RelPath]; dup {
+				continue
+			}
+			seen[tr.RelPath] = struct{}{}
+			revalidated, revalErr := audio.ResolveMediaPath(r.mediaRootDir, tr.RelPath)
+			if revalErr != nil {
+				r.mediaIndex.DeleteEntry(ctx, tr.RelPath)
+				return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Unable to queue artist %q: track %q is no longer available.", artist.Name, tr.RelPath)), true)
+			}
+			meta := tr.Metadata
+			if strings.TrimSpace(meta.Provider) == "" {
+				meta.Provider = "local"
+			}
+			if meta.Duration > 0 {
+				totalDur += meta.Duration
+			}
+			specs = append(specs, TrackSpec{
+				Source:          revalidated,
+				DisplayName:     filepath.Base(revalidated),
+				Metadata:        meta,
+				RequestedBy:     authorID,
+				RequestedByName: authorName,
+			})
+		}
+	}
+	if len(specs) == 0 {
+		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Artist %q contains no playable tracks.", artist.Name)), true)
+	}
+
+	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
+	if err != nil {
+		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+	}
+
+	pb := r.playbackFn(id)
+	if pb == nil {
+		return presentOutcome(id, presentStatus(ToneError, id.ID, "Artist queueing requires an active playback manager."), true)
+	}
+
+	res, err := pb.PlayBatch(ctx, guildID, specs)
+	if err != nil {
+		if errors.Is(err, ErrQueueFull) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue does not have room for %s from %q (maximum %s pending).", pluralTracks(len(specs)), artist.Name, pluralTracks(pb.MaxQueueLen()))), true)
+		}
+		if errors.Is(err, ErrPlaybackResetInProgress) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback is currently resetting. Try again in a moment."), true)
+		}
+		if errors.Is(err, ErrPlaybackClosed) {
+			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback manager is shutting down."), true)
+		}
+		return presentOutcome(id, presentError(id.ID, fmt.Sprintf("Unable to queue artist %q.", artist.Name), err), true)
+	}
+	return presentOutcome(id, presentArtistPlay(id.ID, artist, totalDur, res, r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) runNowPlaying(guildID, targetChannel snowflake.ID) commandOutcome {
@@ -1097,9 +1762,27 @@ func effectiveInteractionUserName(user disgodiscord.User, member *disgodiscord.R
 	return strings.TrimSpace(user.EffectiveName())
 }
 
-func replyClient(source *Client, id *BotIdentity) *Client {
-	if id != nil && id.Client != nil {
-		return id.Client
+func (r *CommandRouter) resolvePrefixExecutionClient(source *Client, guildID, authorID snowflake.ID) *Client {
+	return r.resolvePrefixReplyClient(source, guildID, authorID, nil)
+}
+
+func (r *CommandRouter) resolvePrefixReplyClient(source *Client, guildID, authorID snowflake.ID, explicit *BotIdentity) *Client {
+	if explicit != nil && explicit.Client != nil {
+		return explicit.Client
+	}
+	if r != nil && r.registry != nil {
+		if r.voiceStateFn != nil && guildID != 0 && authorID != 0 {
+			if vs, ok := r.voiceStateFn(source, guildID, authorID); ok && vs.ChannelID != nil && *vs.ChannelID != 0 {
+				if id, _, found := r.lookupChannelIdentity(guildID, *vs.ChannelID); found && id != nil && id.Client != nil {
+					return id.Client
+				}
+			}
+		}
+		for _, bi := range r.registry.Identities() {
+			if bi != nil && bi.Client != nil {
+				return bi.Client
+			}
+		}
 	}
 	return source
 }

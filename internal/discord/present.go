@@ -25,10 +25,13 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
 )
 
 // ResponseTone classifies the semantic purpose of a command response.
@@ -611,7 +614,7 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 	if dur := formatTrackDuration(t.Spec.Metadata.Duration); dur != "" {
 		detailParts = append(detailParts, "Duration: "+dur)
 	}
-	if prov := strings.TrimSpace(t.Spec.Metadata.Provider); prov != "" {
+	if prov := presentProviderLabel(t.Spec.Metadata.Provider); prov != "" {
 		detailParts = append(detailParts, "Source: "+prov)
 	}
 
@@ -649,6 +652,14 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 	}
 }
 
+func presentProviderLabel(provider string) string {
+	p := strings.TrimSpace(provider)
+	if strings.EqualFold(p, "local") {
+		return "Local Library"
+	}
+	return p
+}
+
 func presentPlayStarted(id string, res EnqueueResult, pctx PlaybackContext) ResponsePresentation {
 	return presentTrackDetails(id, "Now Playing", ToneSuccess, res.Track, pctx, "", "")
 }
@@ -658,8 +669,14 @@ func presentPlayQueued(id string, res EnqueueResult) ResponsePresentation {
 	if artist := strings.TrimSpace(res.Track.Spec.Metadata.Artist); artist != "" {
 		fields = append(fields, PresentationField{Name: "Artist", Value: artist, Inline: true})
 	}
+	if album := strings.TrimSpace(res.Track.Spec.Metadata.Album); album != "" {
+		fields = append(fields, PresentationField{Name: "Album", Value: album, Inline: true})
+	}
 	if dur := formatTrackDuration(res.Track.Spec.Metadata.Duration); dur != "" {
 		fields = append(fields, PresentationField{Name: "Duration", Value: dur, Inline: true})
+	}
+	if prov := presentProviderLabel(res.Track.Spec.Metadata.Provider); prov != "" {
+		fields = append(fields, PresentationField{Name: "Source", Value: prov, Inline: true})
 	}
 	if req := strings.TrimSpace(res.Track.RequestedByName); req != "" {
 		fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
@@ -671,6 +688,278 @@ func presentPlayQueued(id string, res EnqueueResult) ResponsePresentation {
 		TitleURL:   res.Track.Spec.Metadata.SourceURL,
 		Thumbnail:  res.Track.Spec.Metadata.ArtworkURL,
 		Fields:     fields,
+	}
+}
+
+func presentPlayAmbiguous(id, query string, candidates []audio.SearchCandidate) ResponsePresentation {
+	var lines []string
+	for i, cand := range candidates {
+		c := cand.Entry
+		title := strings.TrimSpace(c.Metadata.Title)
+		if title == "" {
+			title = c.Filename
+		}
+		label := fmt.Sprintf("%d. [Track] %s", i+1, title)
+		if artist := strings.TrimSpace(c.Metadata.Artist); artist != "" {
+			label += " — " + artist
+		}
+		label += fmt.Sprintf(" (`%s`)", c.RelPath)
+		lines = append(lines, label)
+	}
+	desc := fmt.Sprintf("Multiple local tracks matched %q. Refine your query or specify a relative path:\n\n%s",
+		strings.TrimSpace(query), strings.Join(lines, "\n"))
+	return ResponsePresentation{
+		Tone:        ToneWarning,
+		IdentityID:  id,
+		Title:       "Multiple Local Matches",
+		Description: desc,
+	}
+}
+
+func presentPlayEntityAmbiguous(id, kindLabel, query string, lines []string) ResponsePresentation {
+	desc := fmt.Sprintf("Multiple local %ss matched %q. Refine your query:\n\n%s",
+		kindLabel, strings.TrimSpace(query), strings.Join(lines, "\n"))
+	return ResponsePresentation{
+		Tone:        ToneWarning,
+		IdentityID:  id,
+		Title:       "Multiple Local Matches",
+		Description: desc,
+	}
+}
+
+func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+	title := fmt.Sprintf("Now Playing Album — %s", album.Title)
+	if !res.StartedNow {
+		endPos := res.FirstPosition + len(res.Tracks) - 1
+		if endPos > res.FirstPosition {
+			title = fmt.Sprintf("Queued Album #%d–#%d — %s", res.FirstPosition, endPos, album.Title)
+		} else {
+			title = fmt.Sprintf("Queued Album #%d — %s", res.FirstPosition, album.Title)
+		}
+	}
+
+	var fields []PresentationField
+	if artist := strings.TrimSpace(album.Artist); artist != "" {
+		fields = append(fields, PresentationField{Name: "Artist", Value: artist, Inline: true})
+	}
+	fields = append(fields, PresentationField{Name: "Tracks", Value: pluralTracks(album.TrackCount), Inline: true})
+	if album.TotalDuration > 0 {
+		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(album.TotalDuration), Inline: true})
+	}
+	if len(res.Tracks) > 0 {
+		if req := strings.TrimSpace(res.Tracks[0].RequestedByName); req != "" {
+			fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
+		}
+	}
+	if res.StartedNow {
+		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
+			fields = append(fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
+		}
+	}
+
+	const maxPreview = 8
+	var lines []string
+	for i, tr := range album.Tracks {
+		if i >= maxPreview {
+			break
+		}
+		name := strings.TrimSpace(tr.Metadata.Title)
+		if name == "" {
+			name = tr.Filename
+		}
+		line := fmt.Sprintf("%d. %s", i+1, name)
+		if tr.Metadata.Duration > 0 {
+			line += fmt.Sprintf(" (%s)", formatTrackDuration(tr.Metadata.Duration))
+		}
+		lines = append(lines, line)
+	}
+	if len(album.Tracks) > maxPreview {
+		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(len(album.Tracks)-maxPreview)))
+	}
+
+	var thumb string
+	for _, tr := range album.Tracks {
+		if u := strings.TrimSpace(tr.Metadata.ArtworkURL); u != "" {
+			thumb = u
+			break
+		}
+	}
+
+	return ResponsePresentation{
+		Tone:        ToneSuccess,
+		IdentityID:  id,
+		Title:       title,
+		Description: strings.Join(lines, "\n"),
+		Thumbnail:   thumb,
+		Fields:      fields,
+	}
+}
+
+func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+	title := fmt.Sprintf("Now Playing Artist — %s", artist.Name)
+	if !res.StartedNow {
+		endPos := res.FirstPosition + len(res.Tracks) - 1
+		if endPos > res.FirstPosition {
+			title = fmt.Sprintf("Queued Artist #%d–#%d — %s", res.FirstPosition, endPos, artist.Name)
+		} else {
+			title = fmt.Sprintf("Queued Artist #%d — %s", res.FirstPosition, artist.Name)
+		}
+	}
+
+	fields := []PresentationField{
+		{Name: "Albums", Value: fmt.Sprintf("%d", len(artist.Albums)), Inline: true},
+		{Name: "Tracks", Value: pluralTracks(len(res.Tracks)), Inline: true},
+	}
+	if totalDur > 0 {
+		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(totalDur), Inline: true})
+	}
+	if len(res.Tracks) > 0 {
+		if req := strings.TrimSpace(res.Tracks[0].RequestedByName); req != "" {
+			fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
+		}
+	}
+	if res.StartedNow {
+		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
+			fields = append(fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
+		}
+	}
+
+	const maxPreview = 8
+	var lines []string
+	var thumb string
+	for i, qt := range res.Tracks {
+		if thumb == "" {
+			if u := strings.TrimSpace(qt.Spec.Metadata.ArtworkURL); u != "" {
+				thumb = u
+			}
+		}
+		if i >= maxPreview {
+			continue
+		}
+		name := trackDisplayTitle(qt)
+		line := fmt.Sprintf("%d. %s", i+1, name)
+		if alb := strings.TrimSpace(qt.Spec.Metadata.Album); alb != "" {
+			line += " — " + alb
+		}
+		if qt.Spec.Metadata.Duration > 0 {
+			line += fmt.Sprintf(" (%s)", formatTrackDuration(qt.Spec.Metadata.Duration))
+		}
+		lines = append(lines, line)
+	}
+	if len(res.Tracks) > maxPreview {
+		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(len(res.Tracks)-maxPreview)))
+	}
+
+	return ResponsePresentation{
+		Tone:        ToneSuccess,
+		IdentityID:  id,
+		Title:       title,
+		Description: strings.Join(lines, "\n"),
+		Thumbnail:   thumb,
+		Fields:      fields,
+	}
+}
+
+func presentSearchResults(query string, modeLabel string, artists []audio.ArtistGroup, albums []audio.AlbumGroup, tracks []audio.MediaEntry) ResponsePresentation {
+	if len(artists) == 0 && len(albums) == 0 && len(tracks) == 0 {
+		msg := fmt.Sprintf("No matching %s found in the local media library for %q.", modeLabel, strings.TrimSpace(query))
+		return ResponsePresentation{
+			Tone:        ToneInfo,
+			Title:       "No Search Results",
+			Description: msg,
+		}
+	}
+
+	var sections []string
+	if len(artists) > 0 {
+		var lines []string
+		lines = append(lines, "Artists:")
+		for i, a := range artists {
+			line := fmt.Sprintf("%d. %s (%d album", i+1, a.Name, len(a.Albums))
+			if len(a.Albums) != 1 {
+				line += "s"
+			}
+			if a.TrackCount > 0 {
+				line += ", " + pluralTracks(a.TrackCount)
+			}
+			if len(a.AppearsOn) > 0 {
+				line += fmt.Sprintf(", +%d compilation", len(a.AppearsOn))
+				if len(a.AppearsOn) != 1 {
+					line += "s"
+				}
+			}
+			line += ")"
+			lines = append(lines, line)
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+
+	if len(albums) > 0 {
+		var lines []string
+		lines = append(lines, "Albums:")
+		for i, alb := range albums {
+			line := fmt.Sprintf("%d. %s", i+1, alb.Title)
+			if artist := strings.TrimSpace(alb.Artist); artist != "" {
+				line += " — " + artist
+			}
+			meta := pluralTracks(alb.TrackCount)
+			if alb.TotalDuration > 0 {
+				meta += ", " + formatTrackDuration(alb.TotalDuration)
+			}
+			line += fmt.Sprintf(" (%s)", meta)
+			lines = append(lines, line)
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+
+	if len(tracks) > 0 {
+		var lines []string
+		lines = append(lines, "Tracks:")
+		for i, tr := range tracks {
+			title := strings.TrimSpace(tr.Metadata.Title)
+			if title == "" {
+				title = tr.Filename
+			}
+			line := fmt.Sprintf("%d. %s", i+1, title)
+			if artist := strings.TrimSpace(tr.Metadata.Artist); artist != "" {
+				line += " — " + artist
+			}
+			var details []string
+			if album := strings.TrimSpace(tr.Metadata.Album); album != "" {
+				details = append(details, album)
+			}
+			if tr.Metadata.TrackNumber > 0 {
+				details = append(details, fmt.Sprintf("#%d", tr.Metadata.TrackNumber))
+			}
+			if dur := formatTrackDuration(tr.Metadata.Duration); dur != "" {
+				details = append(details, dur)
+			}
+			if len(details) > 0 {
+				line += " (" + strings.Join(details, ", ") + ")"
+			}
+			line += fmt.Sprintf(" (`%s`)", tr.RelPath)
+			lines = append(lines, line)
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+
+	var fields []PresentationField
+	if len(artists) > 0 {
+		fields = append(fields, PresentationField{Name: "Artists", Value: fmt.Sprintf("%d", len(artists)), Inline: true})
+	}
+	if len(albums) > 0 {
+		fields = append(fields, PresentationField{Name: "Albums", Value: fmt.Sprintf("%d", len(albums)), Inline: true})
+	}
+	if len(tracks) > 0 {
+		fields = append(fields, PresentationField{Name: "Tracks", Value: fmt.Sprintf("%d", len(tracks)), Inline: true})
+	}
+
+	return ResponsePresentation{
+		Tone:        ToneInfo,
+		Title:       fmt.Sprintf("Search Results — %s", strings.TrimSpace(query)),
+		Description: strings.Join(sections, "\n\n"),
+		Fields:      fields,
+		Footer:      "Use !play <query> or !play --album \"<album>\" to start playback.",
 	}
 }
 

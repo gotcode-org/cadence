@@ -253,6 +253,9 @@ func TestHelpSyncWithCatalogAndLength(t *testing.T) {
 		if !ok {
 			t.Fatalf("FormatHelp(%q) returned ok=false", def.Name)
 		}
+		if def.Name == "play" && (!strings.Contains(topicOut, "8,000") || !strings.Contains(topicOut, "pending")) {
+			t.Fatalf("FormatHelp(\"play\") missing 8,000 pending-track limit: %q", topicOut)
+		}
 		assertValidFencedText(t, topicOut)
 	}
 
@@ -437,7 +440,7 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 		"Artist: Daft Punk",
 		"Album: Discovery",
 		"Duration: 03:44",
-		"Source: local",
+		"Source: Local Library",
 		"Requested: Justin",
 		"Channel: #707",
 		"Now Playing",

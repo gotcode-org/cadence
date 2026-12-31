@@ -327,14 +327,14 @@ func TestPlaybackCommandsLifecycleCleanupConcurrencyAndShutdown(t *testing.T) {
 
 func TestHelpCatalogAndPrefixCommandParsing(t *testing.T) {
 	cmds := BuildSlashCommands()
-	if len(cmds) != 11 {
-		t.Fatalf("BuildSlashCommands() len = %d, want 11", len(cmds))
+	if len(cmds) != 12 {
+		t.Fatalf("BuildSlashCommands() len = %d, want 12", len(cmds))
 	}
 	gotNames := make(map[string]bool, len(cmds))
 	for _, cmd := range cmds {
 		gotNames[cmd.CommandName()] = true
 	}
-	for _, want := range []string{"play", "nowplaying", "queue", "skip", "pause", "resume", "clear", "stop", "leave", "help", "settings"} {
+	for _, want := range []string{"play", "search", "nowplaying", "queue", "skip", "pause", "resume", "clear", "stop", "leave", "help", "settings"} {
 		if !gotNames[want] {
 			t.Fatalf("BuildSlashCommands() missing /%s", want)
 		}
@@ -355,7 +355,8 @@ func TestHelpCatalogAndPrefixCommandParsing(t *testing.T) {
 
 	playHelp, ok := FormatHelp("PLAY")
 	if !ok || !strings.HasPrefix(playHelp, "```text\n") || !strings.HasSuffix(playHelp, "\n```") ||
-		!strings.Contains(playHelp, "!play <local-file>") || !strings.Contains(playHelp, "/play file:<local-file>") {
+		!strings.Contains(playHelp, "!play [--track|-t | --album|-a | --artist|-r] <query|local-file|youtube-url>") ||
+		!strings.Contains(playHelp, "/play query:<name, local-file, or youtube-url> [mode:auto|track|album|artist]") {
 		t.Fatalf("FormatHelp(\"PLAY\") = (%q, %v)", playHelp, ok)
 	}
 	npHelp, ok := FormatHelp("np")

@@ -524,7 +524,7 @@ func TestStage3CommandPresentations(t *testing.T) {
 		if emb.Title != "Midnight City" || emb.URL != "https://example.com/tracks/1" {
 			t.Fatalf("unexpected title/URL: %q / %q", emb.Title, emb.URL)
 		}
-		if !strings.Contains(emb.Description, "Artist: M83") || !strings.Contains(emb.Description, "Duration: 04:03 • Source: local") {
+		if !strings.Contains(emb.Description, "Artist: M83") || !strings.Contains(emb.Description, "Duration: 04:03 • Source: Local Library") {
 			t.Fatalf("expected prominent track metadata in Description, got %q", emb.Description)
 		}
 		if emb.Thumbnail != nil {

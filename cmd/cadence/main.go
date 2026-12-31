@@ -37,6 +37,7 @@ import (
 	"syscall"
 	"time"
 
+	"gotcode.org/gotcode/cadence/internal/audio"
 	"gotcode.org/gotcode/cadence/internal/config"
 	"gotcode.org/gotcode/cadence/internal/dave"
 	"gotcode.org/gotcode/cadence/internal/discord"
@@ -235,9 +236,12 @@ func runWithFactories(
 		MediaRootDir:            cfg.Media.RootDir,
 		FFmpegPath:              cfg.Media.FFmpegPath,
 		FFprobePath:             cfg.Media.FFprobePath,
+		YTDLPPath:               cfg.Media.YTDLPPath,
 		EmptyChannelGracePeriod: cfg.Voice.EmptyChannelGracePeriod,
 		TrackOpenTimeout:        cfg.Voice.TrackOpenTimeout,
+		YouTubeTrackOpenTimeout: cfg.Media.YouTubeTrackOpenTimeout,
 		GuildSettings:           newGuildSettingsAdapter(store),
+		MediaCatalogue:          newMediaCatalogueAdapter(store),
 		ClientFactory:           newClient,
 		DAVEFactory:             newDAVE,
 	})
@@ -531,4 +535,82 @@ func toDiscordGuildSettings(s storage.GuildSettings) discord.GuildSettings {
 		EmptyChannelGraceMs: s.EmptyChannelGraceMs,
 		UpdatedAt:           s.UpdatedAt,
 	}
+}
+
+type mediaCatalogueAdapter struct {
+	store *storage.Store
+}
+
+func newMediaCatalogueAdapter(store *storage.Store) audio.MediaCatalogueStore {
+	if store == nil {
+		return nil
+	}
+	return &mediaCatalogueAdapter{store: store}
+}
+
+func (a *mediaCatalogueAdapter) ListMediaTracks(ctx context.Context) ([]audio.MediaCatalogueEntry, error) {
+	rows, err := a.store.ListMediaTracks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]audio.MediaCatalogueEntry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, audio.MediaCatalogueEntry{
+			ID:       r.ID,
+			RelPath:  r.RelPath,
+			Filename: r.Filename,
+			Metadata: audio.TrackMetadata{
+				Title:       r.Title,
+				Artist:      r.Artist,
+				AlbumArtist: r.AlbumArtist,
+				Album:       r.Album,
+				TrackNumber: r.TrackNumber,
+				DiscNumber:  r.DiscNumber,
+				Duration:    time.Duration(r.DurationMs) * time.Millisecond,
+				Provider:    "local",
+			},
+			Size:      r.SizeBytes,
+			ModTimeNs: r.ModTimeNs,
+			IndexedAt: r.IndexedAt,
+		})
+	}
+	return out, nil
+}
+
+func (a *mediaCatalogueAdapter) UpsertMediaTracks(ctx context.Context, entries []audio.MediaCatalogueEntry) error {
+	rows := make([]storage.MediaTrackRecord, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, toStorageMediaTrack(e))
+	}
+	return a.store.UpsertMediaTracks(ctx, rows)
+}
+
+func (a *mediaCatalogueAdapter) SyncMediaTracks(ctx context.Context, entries []audio.MediaCatalogueEntry) error {
+	rows := make([]storage.MediaTrackRecord, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, toStorageMediaTrack(e))
+	}
+	return a.store.SyncMediaTracks(ctx, rows)
+}
+
+func toStorageMediaTrack(e audio.MediaCatalogueEntry) storage.MediaTrackRecord {
+	return storage.MediaTrackRecord{
+		ID:          e.ID,
+		RelPath:     e.RelPath,
+		Filename:    e.Filename,
+		Title:       e.Metadata.Title,
+		Artist:      e.Metadata.Artist,
+		AlbumArtist: e.Metadata.AlbumArtist,
+		Album:       e.Metadata.Album,
+		TrackNumber: e.Metadata.TrackNumber,
+		DiscNumber:  e.Metadata.DiscNumber,
+		DurationMs:  e.Metadata.Duration.Milliseconds(),
+		SizeBytes:   e.Size,
+		ModTimeNs:   e.ModTimeNs,
+		IndexedAt:   e.IndexedAt,
+	}
+}
+
+func (a *mediaCatalogueAdapter) DeleteMediaTrack(ctx context.Context, relPath string) error {
+	return a.store.DeleteMediaTrack(ctx, relPath)
 }

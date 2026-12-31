@@ -746,9 +746,15 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 		t.Fatalf("/play c.mp3 = %+v", s)
 	}
 
-	// Slash /nowplaying on Channel A invoked on bot2 -> responds via bot2 (interaction owner), reports bot1's track.
+	// Slash /nowplaying on Channel A invoked on bot2 -> rejected ephemerally via bot2 naming [bot1].
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
-	if s := <-slashCh; s.source != bot2.Client || s.deferred || !strings.Contains(s.text, "[bot1]") || !strings.Contains(s.text, "Now Playing") {
+	if s := <-slashCh; s.source != bot2.Client || !s.ephemeral || s.deferred || !strings.Contains(s.text, "[bot1]") {
+		t.Fatalf("/nowplaying wrong-identity = %+v", s)
+	}
+
+	// Slash /nowplaying on Channel A invoked on bot1 -> responds via bot1, reports bot1's track.
+	router.HandleInteraction(bot1.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
+	if s := <-slashCh; s.source != bot1.Client || s.deferred || !strings.Contains(s.text, "[bot1]") || !strings.Contains(s.text, "Now Playing") {
 		t.Fatalf("/nowplaying = %+v", s)
 	}
 
@@ -881,8 +887,8 @@ func TestCommandRouterVersionDeduplicationWithoutVoice(t *testing.T) {
 
 	select {
 	case got := <-replies:
-		if got.client != bot2.Client {
-			t.Fatalf("!version reply client = %p, want claiming client bot2=%p", got.client, bot2.Client)
+		if got.client != bot1.Client {
+			t.Fatalf("!version reply client = %p, want primary/first client bot1=%p (claiming bot2=%p)", got.client, bot1.Client, bot2.Client)
 		}
 		if !strings.Contains(got.content, "Cadence v0.1.0") || !strings.Contains(got.content, "Go Runtime:") {
 			t.Fatalf("unexpected !version reply:\n%s", got.content)
@@ -920,7 +926,11 @@ func TestSettingsCommandShowUpdatePermissionsAndValidation(t *testing.T) {
 		t.Fatalf("NewBotRegistry() error: %v", err)
 	}
 	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
 	bot1, _ := reg.Identity("primary")
+	bot1.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 1001}})
 
 	var replies []ResponsePresentation
 	var mu sync.Mutex
@@ -1050,5 +1060,785 @@ func TestSettingsCommandShowUpdatePermissionsAndValidation(t *testing.T) {
 	// 7. Fail-closed defaultCanManageGuild when caches are unavailable.
 	if defaultCanManageGuild(bot1.Client, 10, 99, nil) {
 		t.Fatal("defaultCanManageGuild must fail closed when cache is unavailable")
+	}
+}
+
+type testMediaCatalogue struct {
+	mu      sync.Mutex
+	entries []audio.MediaCatalogueEntry
+}
+
+func (c *testMediaCatalogue) ListMediaTracks(_ context.Context) ([]audio.MediaCatalogueEntry, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]audio.MediaCatalogueEntry, len(c.entries))
+	copy(out, c.entries)
+	return out, nil
+}
+
+func (c *testMediaCatalogue) SyncMediaTracks(_ context.Context, entries []audio.MediaCatalogueEntry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = make([]audio.MediaCatalogueEntry, len(entries))
+	copy(c.entries, entries)
+	return nil
+}
+
+func (c *testMediaCatalogue) UpsertMediaTracks(_ context.Context, entries []audio.MediaCatalogueEntry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	byPath := make(map[string]audio.MediaCatalogueEntry, len(c.entries)+len(entries))
+	for _, e := range c.entries {
+		byPath[e.RelPath] = e
+	}
+	for _, e := range entries {
+		byPath[e.RelPath] = e
+	}
+	out := make([]audio.MediaCatalogueEntry, 0, len(byPath))
+	for _, e := range byPath {
+		out = append(out, e)
+	}
+	c.entries = out
+	return nil
+}
+
+func (c *testMediaCatalogue) DeleteMediaTrack(_ context.Context, relPath string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.entries[:0]
+	for _, e := range c.entries {
+		if e.RelPath != relPath {
+			out = append(out, e)
+		}
+	}
+	c.entries = out
+	return nil
+}
+
+func TestPlayCommandLocalSearchAmbiguityAndExactPathCompatibility(t *testing.T) {
+	mediaDir := t.TempDir()
+	daftDir := filepath.Join(mediaDir, "Daft Punk")
+	if err := os.MkdirAll(daftDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll error: %v", err)
+	}
+	aroundFile := filepath.Join(daftDir, "07 - Around the World.flac")
+	oneMoreFile := filepath.Join(daftDir, "01 - One More Time.flac")
+	if err := os.WriteFile(aroundFile, []byte("a"), 0o600); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+	if err := os.WriteFile(oneMoreFile, []byte("b"), 0o600); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+	stA, _ := os.Stat(aroundFile)
+	stB, _ := os.Stat(oneMoreFile)
+
+	cat := &testMediaCatalogue{
+		entries: []audio.MediaCatalogueEntry{
+			{
+				RelPath:  "Daft Punk/07 - Around the World.flac",
+				Filename: "07 - Around the World",
+				Metadata: audio.TrackMetadata{
+					Title:    "Around the World",
+					Artist:   "Daft Punk",
+					Album:    "Homework",
+					Duration: 429 * time.Second,
+					Provider: "local",
+				},
+				Size:      stA.Size(),
+				ModTimeNs: stA.ModTime().UTC().UnixNano(),
+			},
+			{
+				RelPath:  "Daft Punk/01 - One More Time.flac",
+				Filename: "01 - One More Time",
+				Metadata: audio.TrackMetadata{
+					Title:    "One More Time",
+					Artist:   "Daft Punk",
+					Album:    "Discovery",
+					Duration: 320 * time.Second,
+					Provider: "local",
+				},
+				Size:      stB.Size(),
+				ModTimeNs: stB.ModTime().UTC().UnixNano(),
+			},
+		},
+	}
+
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+		},
+		Version:        "v0.1.0",
+		MediaRootDir:   mediaDir,
+		MediaCatalogue: cat,
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	bot1, _ := reg.Identity("primary")
+	bot1.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 1001}})
+
+	chID := snowflake.ID(200)
+	reg.router.voiceStateFn = func(_ *Client, guildID, userID snowflake.ID) (disgodiscord.VoiceState, bool) {
+		return disgodiscord.VoiceState{GuildID: guildID, UserID: userID, ChannelID: &chID}, true
+	}
+
+	var joinCalls int
+	var playedPaths []string
+	reg.router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error {
+		joinCalls++
+		return nil
+	}
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return nil }
+	reg.router.newPCMFn = func(_ context.Context, path string, _ audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+		playedPaths = append(playedPaths, path)
+		return &stubPCMFrameSource{}, nil
+	}
+	reg.router.setSourceFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, src audio.TrackSource) error {
+		_ = src.Close()
+		return nil
+	}
+
+	// 1. Ambiguous track query ("Daft Punk") returns Multiple Local Matches and does NOT join voice or enqueue.
+	ambOut := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:  "play",
+		Arg:      "Daft Punk",
+		GuildID:  10,
+		AuthorID: 99,
+	})
+	if ambOut.Presentation == nil || ambOut.Presentation.Tone != ToneWarning || !strings.Contains(ambOut.Presentation.Title, "Multiple Local Matches") {
+		t.Fatalf("ambiguous outcome = %+v", ambOut.Presentation)
+	}
+	if joinCalls != 0 || len(playedPaths) != 0 {
+		t.Fatalf("ambiguous match must not join or play: joinCalls=%d played=%v", joinCalls, playedPaths)
+	}
+
+	// 2. No-match query does NOT join voice or enqueue.
+	noneOut := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:  "play",
+		Arg:      "nonexistent track title",
+		GuildID:  10,
+		AuthorID: 99,
+	})
+	if noneOut.Presentation == nil || noneOut.Presentation.Tone != ToneError {
+		t.Fatalf("no-match outcome = %+v", noneOut.Presentation)
+	}
+	if joinCalls != 0 || len(playedPaths) != 0 {
+		t.Fatalf("no-match must not join or play: joinCalls=%d played=%v", joinCalls, playedPaths)
+	}
+
+	// 3. Name-based track search ("Around the World") resolves and plays Around the World.
+	nameOut := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:  "play",
+		Arg:      "Around the World",
+		GuildID:  10,
+		AuthorID: 99,
+		IsSlash:  true,
+	})
+	if nameOut.Presentation == nil || nameOut.Presentation.Tone != ToneSuccess {
+		t.Fatalf("name search outcome = %+v", nameOut.Presentation)
+	}
+	if len(playedPaths) != 1 || filepath.Base(playedPaths[0]) != "07 - Around the World.flac" {
+		t.Fatalf("playedPaths = %v, want Around the World", playedPaths)
+	}
+
+	// 4. Exact relative path and file: prefix remain compatible.
+	exactOut := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:  "play",
+		Arg:      "file:Daft Punk/01 - One More Time.flac",
+		GuildID:  10,
+		AuthorID: 99,
+	})
+	if exactOut.Presentation == nil || exactOut.Presentation.Tone != ToneSuccess {
+		t.Fatalf("exact file: outcome = %+v", exactOut.Presentation)
+	}
+	if len(playedPaths) != 2 || filepath.Base(playedPaths[1]) != "01 - One More Time.flac" {
+		t.Fatalf("playedPaths = %v, want One More Time", playedPaths)
+	}
+
+	// 5. Deleted-after-index file fails cleanly during revalidation without joining.
+	_ = os.Remove(aroundFile)
+	prevJoins := joinCalls
+	delOut := reg.router.executeCommand(context.Background(), bot1.Client, commandRequest{
+		Command:  "play",
+		Arg:      "Around the World",
+		GuildID:  10,
+		AuthorID: 99,
+	})
+	if delOut.Presentation == nil || delOut.Presentation.Tone != ToneError || joinCalls != prevJoins {
+		t.Fatalf("deleted-after-index outcome = %+v, joinCalls=%d/%d", delOut.Presentation, joinCalls, prevJoins)
+	}
+}
+
+func TestPrefixResponseOwnershipDeterministicRouting(t *testing.T) {
+	mediaDir := t.TempDir()
+	daftDir := filepath.Join(mediaDir, "Daft Punk")
+	if err := os.MkdirAll(daftDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll error: %v", err)
+	}
+	f1 := filepath.Join(daftDir, "01 - Track A.mp3")
+	f2 := filepath.Join(daftDir, "02 - Track B.mp3")
+	_ = os.WriteFile(f1, []byte("a"), 0o600)
+	_ = os.WriteFile(f2, []byte("b"), 0o600)
+
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+			{ID: "secondary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token2"), Gateway: newStubGateway()},
+			{ID: "tertiary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token3"), Gateway: newStubGateway()},
+		},
+		Version:      "v0.1.0",
+		MediaRootDir: mediaDir,
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	primary, _ := reg.Identity("primary")
+	secondary, _ := reg.Identity("secondary")
+	tertiary, _ := reg.Identity("tertiary")
+	primary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9001}})
+	secondary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9002}})
+	tertiary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9003}})
+
+	const guildID = snowflake.ID(42)
+	const ch1 = snowflake.ID(201)
+	const ch2 = snowflake.ID(202)
+	const user1 = snowflake.ID(1001)
+	const user2 = snowflake.ID(1002)
+	const userNoVoice = snowflake.ID(1003)
+
+	reg.router.voiceStateFn = func(_ *Client, gid, uid snowflake.ID) (disgodiscord.VoiceState, bool) {
+		if gid != guildID {
+			return disgodiscord.VoiceState{}, false
+		}
+		switch uid {
+		case user1:
+			c := ch1
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		case user2:
+			c := ch2
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		default:
+			return disgodiscord.VoiceState{}, false
+		}
+	}
+
+	type reply struct {
+		client *Client
+		text   string
+	}
+	replies := make(chan reply, 8)
+	reg.router.replyFn = func(c *Client, _ context.Context, _ snowflake.ID, content string) {
+		replies <- reply{client: c, text: content}
+	}
+	reg.router.replyPresFn = func(c *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		replies <- reply{client: c, text: RenderPlainText(p)}
+	}
+
+	expectReplyFrom := func(want *Client, label string) {
+		t.Helper()
+		select {
+		case got := <-replies:
+			if got.client != want {
+				t.Fatalf("%s: reply client = %s (%p), want %s (%p)", label, got.client.identityID, got.client, want.identityID, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timed out waiting for reply", label)
+		}
+	}
+
+	// Reserve primary for ch1 and secondary for ch2.
+	if _, _, err := reg.allocator.ReservePreferring(guildID, ch1, "primary", reg.Identities()); err != nil {
+		t.Fatalf("Reserve(ch1) error: %v", err)
+	}
+	if err := reg.allocator.Confirm(guildID, ch1, "primary"); err != nil {
+		t.Fatalf("Confirm(ch1) error: %v", err)
+	}
+	if _, _, err := reg.allocator.ReservePreferring(guildID, ch2, "secondary", reg.Identities()); err != nil {
+		t.Fatalf("Reserve(ch2) error: %v", err)
+	}
+	if err := reg.allocator.Confirm(guildID, ch2, "secondary"); err != nil {
+		t.Fatalf("Confirm(ch2) error: %v", err)
+	}
+
+	// 1. Tertiary wins deduplication for user1 in ch1 (primary assigned) on out.Target == nil outcomes.
+	for i, content := range []string{"!play Daft Punk", "!play nonexistent", "!help", "!settings"} {
+		ev := newTestMessageEvent(guildID, 500, user1, false, false, content)
+		ev.MessageID = snowflake.ID(91000 + i)
+		reg.router.HandleMessage(tertiary.Client, ev)
+		reg.router.HandleMessage(secondary.Client, ev)
+		reg.router.HandleMessage(primary.Client, ev)
+		expectReplyFrom(primary.Client, fmt.Sprintf("ch1 %s", content))
+	}
+
+	// 2. User without an assigned voice channel falls back to primary even when tertiary wins dedupe.
+	for i, content := range []string{"!help", "!version", "!settings"} {
+		ev := newTestMessageEvent(guildID, 500, userNoVoice, false, false, content)
+		ev.MessageID = snowflake.ID(92000 + i)
+		reg.router.HandleMessage(tertiary.Client, ev)
+		reg.router.HandleMessage(secondary.Client, ev)
+		reg.router.HandleMessage(primary.Client, ev)
+		expectReplyFrom(primary.Client, fmt.Sprintf("no-voice %s", content))
+	}
+
+	// 3. Concurrent/two-channel routing: ch2 (secondary assigned) routes to secondary even when tertiary wins dedupe.
+	evCh2 := newTestMessageEvent(guildID, 500, user2, false, false, "!play nonexistent")
+	evCh2.MessageID = 93001
+	reg.router.HandleMessage(tertiary.Client, evCh2)
+	reg.router.HandleMessage(primary.Client, evCh2)
+	reg.router.HandleMessage(secondary.Client, evCh2)
+	expectReplyFrom(secondary.Client, "ch2 !play nonexistent")
+
+	// 4. Explicit out.Target (e.g. !stop in ch2) continues to reply as secondary.
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return nil }
+	reg.router.clearSrcFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error { return nil }
+	evStop := newTestMessageEvent(guildID, 500, user2, false, false, "!stop")
+	evStop.MessageID = 93002
+	reg.router.HandleMessage(tertiary.Client, evStop)
+	reg.router.HandleMessage(primary.Client, evStop)
+	reg.router.HandleMessage(secondary.Client, evStop)
+	expectReplyFrom(secondary.Client, "ch2 !stop explicit Target")
+}
+
+func TestSlashCommandOwnershipEnforcement(t *testing.T) {
+	mediaDir := t.TempDir()
+	trackPath := filepath.Join(mediaDir, "demo.mp3")
+	if err := os.WriteFile(trackPath, []byte("audio"), 0o600); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+			{ID: "secondary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token2"), Gateway: newStubGateway()},
+			{ID: "tertiary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token3"), Gateway: newStubGateway()},
+		},
+		Version:      "v0.1.0",
+		MediaRootDir: mediaDir,
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	primary, _ := reg.Identity("primary")
+	secondary, _ := reg.Identity("secondary")
+	tertiary, _ := reg.Identity("tertiary")
+	primary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9101}})
+	secondary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9102}})
+	tertiary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9103}})
+
+	const guildID = snowflake.ID(77)
+	const ch1 = snowflake.ID(301)
+	const ch2 = snowflake.ID(302)
+	const ch3 = snowflake.ID(303)
+	const user1 = snowflake.ID(2001)
+	const user2 = snowflake.ID(2002)
+	const user3 = snowflake.ID(2003)
+
+	reg.router.voiceStateFn = func(_ *Client, gid, uid snowflake.ID) (disgodiscord.VoiceState, bool) {
+		if gid != guildID {
+			return disgodiscord.VoiceState{}, false
+		}
+		switch uid {
+		case user1:
+			c := ch1
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		case user2:
+			c := ch2
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		case user3:
+			c := ch3
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		default:
+			return disgodiscord.VoiceState{}, false
+		}
+	}
+
+	var mu sync.Mutex
+	var mutatingOps int
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return nil }
+	reg.router.newPCMFn = func(_ context.Context, _ string, _ audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+		mu.Lock()
+		mutatingOps++
+		mu.Unlock()
+		return &stubPCMFrameSource{}, nil
+	}
+	reg.router.setSourceFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, src audio.TrackSource) error {
+		_ = src.Close()
+		return nil
+	}
+	reg.router.clearSrcFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		mu.Lock()
+		mutatingOps++
+		mu.Unlock()
+		return nil
+	}
+	reg.router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error {
+		return nil
+	}
+	reg.router.leaveFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		mu.Lock()
+		mutatingOps++
+		mu.Unlock()
+		return nil
+	}
+
+	type slashReply struct {
+		client    *Client
+		pres      ResponsePresentation
+		ephemeral bool
+		deferred  bool
+	}
+	replies := make(chan slashReply, 16)
+	reg.router.respondPresFn = func(c *Client, _ *events.ApplicationCommandInteractionCreate, p ResponsePresentation, ephemeral bool) error {
+		replies <- slashReply{client: c, pres: p, ephemeral: ephemeral}
+		return nil
+	}
+	reg.router.deferFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate) error {
+		return nil
+	}
+	reg.router.updatePresFn = func(c *Client, _ *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error {
+		replies <- slashReply{client: c, pres: p, deferred: true}
+		return nil
+	}
+
+	// Reserve primary for ch1 and secondary for ch2.
+	if _, _, err := reg.allocator.ReservePreferring(guildID, ch1, "primary", reg.Identities()); err != nil {
+		t.Fatalf("Reserve(ch1) error: %v", err)
+	}
+	_ = reg.allocator.Confirm(guildID, ch1, "primary")
+	if _, _, err := reg.allocator.ReservePreferring(guildID, ch2, "secondary", reg.Identities()); err != nil {
+		t.Fatalf("Reserve(ch2) error: %v", err)
+	}
+	_ = reg.allocator.Confirm(guildID, ch2, "secondary")
+
+	// 1-5. Wrong identity (tertiary) invoking any voice/playback slash command in ch1 is rejected
+	// ephemerally via tertiary's interaction token, names [primary], and performs zero operations.
+	for _, tc := range []struct {
+		cmd     string
+		optName string
+		optVal  string
+	}{
+		{"play", "query", "demo.mp3"},
+		{"skip", "", ""},
+		{"stop", "", ""},
+		{"pause", "", ""},
+		{"resume", "", ""},
+		{"clear", "", ""},
+		{"nowplaying", "", ""},
+		{"queue", "", ""},
+		{"leave", "", ""},
+	} {
+		ev := makeTestSlashInteraction(t, guildID, 500, user1, tc.cmd, tc.optName, tc.optVal)
+		reg.router.HandleInteraction(tertiary.Client, ev)
+		select {
+		case got := <-replies:
+			if got.client != tertiary.Client {
+				t.Fatalf("/%s rejection client = %s, want invoking tertiary", tc.cmd, got.client.identityID)
+			}
+			if !got.ephemeral || got.deferred {
+				t.Fatalf("/%s rejection expected immediate ephemeral response, got %+v", tc.cmd, got)
+			}
+			text := RenderPlainText(got.pres)
+			if !strings.Contains(text, "[primary]") {
+				t.Fatalf("/%s rejection should identify [primary], got:\n%s", tc.cmd, text)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("/%s timed out waiting for rejection", tc.cmd)
+		}
+	}
+	mu.Lock()
+	if mutatingOps != 0 {
+		t.Fatalf("rejected slash commands triggered %d operations, want 0", mutatingOps)
+	}
+	mu.Unlock()
+
+	// 6. Owning identities in ch1 (primary) and ch2 (secondary) succeed independently.
+	reg.router.HandleInteraction(primary.Client, makeTestSlashInteraction(t, guildID, 500, user1, "play", "query", "demo.mp3"))
+	select {
+	case got := <-replies:
+		if got.client != primary.Client || got.pres.Tone != ToneSuccess {
+			t.Fatalf("primary /play in ch1 = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("primary /play timed out")
+	}
+
+	reg.router.HandleInteraction(secondary.Client, makeTestSlashInteraction(t, guildID, 500, user2, "play", "query", "demo.mp3"))
+	select {
+	case got := <-replies:
+		if got.client != secondary.Client || got.pres.Tone != ToneSuccess {
+			t.Fatalf("secondary /play in ch2 = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("secondary /play timed out")
+	}
+
+	// 7. Unassigned ch3 preserves existing ReservePreferring allocation via tertiary.
+	reg.router.HandleInteraction(tertiary.Client, makeTestSlashInteraction(t, guildID, 500, user3, "play", "query", "demo.mp3"))
+	select {
+	case got := <-replies:
+		if got.client != tertiary.Client || got.pres.Tone != ToneSuccess {
+			t.Fatalf("tertiary /play in unassigned ch3 = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tertiary /play in ch3 timed out")
+	}
+	if assignedID, ok := reg.allocator.LookupChannel(guildID, ch3); !ok || assignedID != "tertiary" {
+		t.Fatalf("LookupChannel(ch3) = (%q, %v), want (tertiary, true)", assignedID, ok)
+	}
+
+	// 8. Deferred executeCommand defense-in-depth also rejects wrong identity under guild lock.
+	raceOut := reg.router.executeCommand(context.Background(), tertiary.Client, commandRequest{
+		Command:  "play",
+		Arg:      "demo.mp3",
+		GuildID:  guildID,
+		AuthorID: user1,
+		IsSlash:  true,
+	})
+	if raceOut.Presentation == nil || raceOut.Presentation.Tone != ToneError || !strings.Contains(RenderPlainText(*raceOut.Presentation), "[primary]") {
+		t.Fatalf("executeCommand wrong-identity slash = %+v", raceOut.Presentation)
+	}
+}
+
+func TestPrefixPooledRoutingAcrossDedupeWinnersAndConcurrentChannels(t *testing.T) {
+	mediaDir := t.TempDir()
+	trackPath := filepath.Join(mediaDir, "demo.mp3")
+	if err := os.WriteFile(trackPath, []byte("audio"), 0o600); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+			{ID: "secondary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token2"), Gateway: newStubGateway()},
+			{ID: "tertiary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token3"), Gateway: newStubGateway()},
+		},
+		Version:      "v0.1.0",
+		MediaRootDir: mediaDir,
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	primary, _ := reg.Identity("primary")
+	secondary, _ := reg.Identity("secondary")
+	tertiary, _ := reg.Identity("tertiary")
+	primary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9201}})
+	secondary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9202}})
+	tertiary.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 9203}})
+
+	const guildID = snowflake.ID(88)
+	const ch1 = snowflake.ID(401)
+	const ch2 = snowflake.ID(402)
+	const ch3 = snowflake.ID(403)
+	const user1 = snowflake.ID(3001)
+	const user2 = snowflake.ID(3002)
+	const user3 = snowflake.ID(3003)
+	const userNoVoice = snowflake.ID(3004)
+
+	reg.router.voiceStateFn = func(_ *Client, gid, uid snowflake.ID) (disgodiscord.VoiceState, bool) {
+		if gid != guildID {
+			return disgodiscord.VoiceState{}, false
+		}
+		switch uid {
+		case user1:
+			c := ch1
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		case user2:
+			c := ch2
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		case user3:
+			c := ch3
+			return disgodiscord.VoiceState{GuildID: gid, UserID: uid, ChannelID: &c}, true
+		default:
+			return disgodiscord.VoiceState{}, false
+		}
+	}
+
+	var execMu sync.Mutex
+	var execIDs []string
+	var pbIDs []string
+	reg.router.playbackFn = func(id *BotIdentity) *PlaybackManager {
+		execMu.Lock()
+		pbIDs = append(pbIDs, id.ID)
+		execMu.Unlock()
+		return nil
+	}
+	reg.router.newPCMFn = func(_ context.Context, _ string, _ audio.FFmpegOptions) (audio.PCMFrameSource, error) {
+		return &stubPCMFrameSource{}, nil
+	}
+	reg.router.setSourceFn = func(id *BotIdentity, _ context.Context, _ snowflake.ID, src audio.TrackSource) error {
+		execMu.Lock()
+		execIDs = append(execIDs, id.ID)
+		execMu.Unlock()
+		_ = src.Close()
+		return nil
+	}
+	reg.router.clearSrcFn = func(id *BotIdentity, _ context.Context, _ snowflake.ID) error {
+		execMu.Lock()
+		execIDs = append(execIDs, id.ID)
+		execMu.Unlock()
+		return nil
+	}
+	reg.router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error {
+		return nil
+	}
+
+	type reply struct {
+		client *Client
+		text   string
+	}
+	replies := make(chan reply, 32)
+	reg.router.replyFn = func(c *Client, _ context.Context, _ snowflake.ID, content string) {
+		replies <- reply{client: c, text: content}
+	}
+	reg.router.replyPresFn = func(c *Client, _ context.Context, _ snowflake.ID, p ResponsePresentation) {
+		replies <- reply{client: c, text: RenderPlainText(p)}
+	}
+
+	// Reserve primary for ch1 and secondary for ch2.
+	if _, _, err := reg.allocator.ReservePreferring(guildID, ch1, "primary", reg.Identities()); err != nil {
+		t.Fatalf("Reserve(ch1) error: %v", err)
+	}
+	_ = reg.allocator.Confirm(guildID, ch1, "primary")
+	if _, _, err := reg.allocator.ReservePreferring(guildID, ch2, "secondary", reg.Identities()); err != nil {
+		t.Fatalf("Reserve(ch2) error: %v", err)
+	}
+	_ = reg.allocator.Confirm(guildID, ch2, "secondary")
+
+	bots := []*BotIdentity{primary, secondary, tertiary}
+	var msgSeq snowflake.ID = 95000
+
+	// 1-4. Regardless of whether primary, secondary, or tertiary wins dedupe,
+	// ch1 executes & responds on primary, and ch2 executes & responds on secondary.
+	for _, winner := range bots {
+		// ch1 (!play demo.mp3)
+		msgSeq++
+		ev1 := newTestMessageEvent(guildID, 500, user1, false, false, "!play demo.mp3")
+		ev1.MessageID = msgSeq
+		reg.router.HandleMessage(winner.Client, ev1)
+		for _, other := range bots {
+			if other != winner {
+				reg.router.HandleMessage(other.Client, ev1)
+			}
+		}
+		select {
+		case got := <-replies:
+			if got.client != primary.Client {
+				t.Fatalf("ch1 winner=%s reply=%s, want primary", winner.ID, got.client.identityID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ch1 winner=%s timed out", winner.ID)
+		}
+
+		// ch2 (!stop)
+		msgSeq++
+		ev2 := newTestMessageEvent(guildID, 500, user2, false, false, "!stop")
+		ev2.MessageID = msgSeq
+		reg.router.HandleMessage(winner.Client, ev2)
+		for _, other := range bots {
+			if other != winner {
+				reg.router.HandleMessage(other.Client, ev2)
+			}
+		}
+		select {
+		case got := <-replies:
+			if got.client != secondary.Client {
+				t.Fatalf("ch2 winner=%s reply=%s, want secondary", winner.ID, got.client.identityID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ch2 winner=%s timed out", winner.ID)
+		}
+	}
+
+	execMu.Lock()
+	for i := 0; i < 3; i++ {
+		if pbIDs[i*2] != "primary" || pbIDs[i*2+1] != "secondary" {
+			t.Fatalf("unexpected PlaybackManager routing sequence: %v", pbIDs)
+		}
+		if execIDs[i*2] != "primary" || execIDs[i*2+1] != "secondary" {
+			t.Fatalf("unexpected voice execution routing sequence: %v", execIDs)
+		}
+	}
+	execMu.Unlock()
+
+	// 5. Concurrent message delivery across ch1 and ch2 simultaneously.
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			uid := user1
+			if n%2 == 1 {
+				uid = user2
+			}
+			ev := newTestMessageEvent(guildID, 500, uid, false, false, "!stop")
+			ev.MessageID = snowflake.ID(96000 + n)
+			winner := bots[n%len(bots)]
+			reg.router.HandleMessage(winner.Client, ev)
+			for _, other := range bots {
+				if other != winner {
+					reg.router.HandleMessage(other.Client, ev)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	for range 6 {
+		select {
+		case got := <-replies:
+			if got.client != primary.Client && got.client != secondary.Client {
+				t.Fatalf("concurrent reply routed to non-owning client %s", got.client.identityID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent replies timed out")
+		}
+	}
+
+	// 6. Unassigned ch3 preserves existing allocation (allocates tertiary, the remaining free bot).
+	ev3 := newTestMessageEvent(guildID, 500, user3, false, false, "!play demo.mp3")
+	ev3.MessageID = 97001
+	reg.router.HandleMessage(primary.Client, ev3)
+	reg.router.HandleMessage(secondary.Client, ev3)
+	reg.router.HandleMessage(tertiary.Client, ev3)
+	select {
+	case got := <-replies:
+		if got.client != tertiary.Client {
+			t.Fatalf("unassigned ch3 allocated %s, want tertiary", got.client.identityID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unassigned ch3 timed out")
+	}
+
+	// 7. !help and !version remain usable without voice-channel ownership.
+	for i, cmd := range []string{"!help", "!version"} {
+		ev := newTestMessageEvent(guildID, 500, userNoVoice, false, false, cmd)
+		ev.MessageID = snowflake.ID(98000 + i)
+		reg.router.HandleMessage(tertiary.Client, ev)
+		select {
+		case got := <-replies:
+			if got.client != primary.Client {
+				t.Fatalf("%s without voice replied as %s, want primary", cmd, got.client.identityID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s timed out", cmd)
+		}
 	}
 }

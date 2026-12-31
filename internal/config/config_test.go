@@ -107,6 +107,7 @@ observability:
 media:
   root_dir: "` + mediaDir + `"
   ffmpeg_path: /usr/bin/ffmpeg
+  youtube_track_open_timeout: 30s
 `
 	if err := os.WriteFile(yamlPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -124,6 +125,7 @@ media:
 		"CADENCE_VOICE_TRACK_OPEN_TIMEOUT":         "12s",
 		"CADENCE_MEDIA_FFMPEG_PATH":                "/opt/bin/ffmpeg",
 		"CADENCE_MEDIA_FFPROBE_PATH":               "/opt/bin/ffprobe",
+		"CADENCE_MEDIA_YOUTUBE_TRACK_OPEN_TIMEOUT": "35s",
 	}
 	getenv := func(k string) string { return env[k] }
 
@@ -180,6 +182,9 @@ media:
 	}
 	if cfg.Media.FFprobePath != "/opt/bin/ffprobe" {
 		t.Fatalf("Media.FFprobePath = %q, want env override /opt/bin/ffprobe", cfg.Media.FFprobePath)
+	}
+	if cfg.Media.YouTubeTrackOpenTimeout != 35*time.Second {
+		t.Fatalf("Media.YouTubeTrackOpenTimeout = %s, want env override 35s", cfg.Media.YouTubeTrackOpenTimeout)
 	}
 
 	// -config flag overrides CADENCE_CONFIG.
@@ -299,6 +304,18 @@ func TestLoadValidationErrors(t *testing.T) {
 		{
 			name: "InvalidTrackOpenTimeoutEnv",
 			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_VOICE_TRACK_OPEN_TIMEOUT": "not-a-duration"},
+		},
+		{
+			name: "NonPositiveYouTubeTrackOpenTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_MEDIA_YOUTUBE_TRACK_OPEN_TIMEOUT": "0s"},
+		},
+		{
+			name: "NegativeYouTubeTrackOpenTimeout",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_MEDIA_YOUTUBE_TRACK_OPEN_TIMEOUT": "-1s"},
+		},
+		{
+			name: "InvalidYouTubeTrackOpenTimeoutEnv",
+			env:  map[string]string{"CADENCE_DISCORD_TOKEN": "tok", "CADENCE_MEDIA_YOUTUBE_TRACK_OPEN_TIMEOUT": "not-a-duration"},
 		},
 		{
 			name: "InvalidDurationEnv",
@@ -516,6 +533,9 @@ func TestEmptyChannelGracePeriodDefaultAndZero(t *testing.T) {
 	}
 	if def.Voice.TrackOpenTimeout != 10*time.Second {
 		t.Fatalf("Default().Voice.TrackOpenTimeout = %s, want 10s", def.Voice.TrackOpenTimeout)
+	}
+	if def.Media.YouTubeTrackOpenTimeout != 25*time.Second {
+		t.Fatalf("Default().Media.YouTubeTrackOpenTimeout = %s, want 25s", def.Media.YouTubeTrackOpenTimeout)
 	}
 
 	cfg, err := Load(nil, func(k string) string {

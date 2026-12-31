@@ -23,9 +23,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,23 +145,32 @@ func (b *limitedBuffer) String() string {
 // ======================================================================================
 // FFmpegPCMSource
 // ======================================================================================
-// FFmpegPCMSource decodes a local audio file via an external FFmpeg subprocess into
-// owned 48 kHz stereo s16le 20 ms PCM frames (PCMFrameBytes bytes).
+// FFmpegPCMSource decodes a local audio file or piped audio stream via an external
+// FFmpeg subprocess into owned 48 kHz stereo s16le 20 ms PCM frames (PCMFrameBytes bytes).
 //
 // Ownership and Lifecycle:
 //
-// The subprocess is owned by an internal process context canceled only by Close(),
-// allowing per-read NextPCMFrame(ctx) cancellation during transport pauses without
-// terminating the decoder.
+// The subprocess is owned by an internal process context canceled by Close() or
+// (for pipe sources) cancellation of the parent lifetime context, allowing per-read
+// NextPCMFrame(ctx) cancellation during transport pauses without terminating the decoder.
 type FFmpegPCMSource struct {
-	procCtx      context.Context
-	procCancel   context.CancelFunc
-	closeTimeout time.Duration
+	procCtx         context.Context
+	procCancel      context.CancelFunc
+	stopParentWatch func() bool
+	closeTimeout    time.Duration
 
-	frameCh    chan []byte
-	closedCh   chan struct{}
-	readerDone chan struct{}
-	termErr    error
+	input          io.ReadCloser
+	closeInputOnce sync.Once
+	feedDone       chan struct{}
+	feedMu         sync.Mutex
+	feedErr        error
+
+	frameCh         chan []byte
+	closedCh        chan struct{}
+	readerDone      chan struct{}
+	termErr         error
+	prefetchMu      sync.Mutex
+	prefetchedFrame []byte
 
 	closeOnce sync.Once
 	closeErr  error
@@ -167,7 +178,17 @@ type FFmpegPCMSource struct {
 
 var _ PCMFrameSource = (*FFmpegPCMSource)(nil)
 
+func (s *FFmpegPCMSource) closeInput() {
+	if s.input == nil {
+		return
+	}
+	s.closeInputOnce.Do(func() {
+		_ = s.input.Close()
+	})
+}
+
 // NewFFmpegPCMSource validates path and starts an FFmpeg subprocess decoding it to PCM.
+// The subprocess outlives open ctx and remains active until Close().
 func NewFFmpegPCMSource(ctx context.Context, path string, opts FFmpegOptions) (*FFmpegPCMSource, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -185,6 +206,160 @@ func NewFFmpegPCMSource(ctx context.Context, path string, opts FFmpegOptions) (*
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: target is not a regular file", ErrInvalidMediaPath)
 	}
+	return startFFmpegSource(ctx, context.Background(), path, nil, opts)
+}
+
+// NewFFmpegPipePCMSource takes ownership of input and starts an FFmpeg subprocess
+// decoding the streamed input on stdin into 20 ms PCM frames.
+// Canceling ctx terminates the source and closes input; per-call NextPCMFrame(ctx)
+// cancellation only cancels that read call (supporting pause/resume).
+func NewFFmpegPipePCMSource(ctx context.Context, input io.ReadCloser, opts FFmpegOptions) (*FFmpegPCMSource, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		if input != nil {
+			_ = input.Close()
+		}
+		return nil, err
+	}
+	if input == nil {
+		return nil, ErrNilSource
+	}
+	return startFFmpegSource(ctx, ctx, "", input, opts)
+}
+
+// NewFFmpegURLPCMSource opens a validated progressive HTTPS audio stream directly
+// with FFmpeg, waiting under openCtx for the first decoded PCM frame before returning.
+// After returning, the FFmpeg process outlives openCtx and runs until Close().
+func NewFFmpegURLPCMSource(openCtx context.Context, stream *YouTubeStreamInfo, opts FFmpegOptions) (*FFmpegPCMSource, error) {
+	if openCtx == nil {
+		openCtx = context.Background()
+	}
+	if err := openCtx.Err(); err != nil {
+		return nil, err
+	}
+	if stream == nil {
+		return nil, fmt.Errorf("%w: nil stream info", ErrInvalidMediaPath)
+	}
+	rawURL := strings.TrimSpace(stream.URL)
+	if rawURL == "" || strings.ContainsAny(rawURL, "\x00\r\n \t") {
+		return nil, fmt.Errorf("%w: invalid stream url", ErrInvalidMediaPath)
+	}
+	if !strings.EqualFold(strings.TrimSpace(stream.Protocol), "https") {
+		return nil, fmt.Errorf("%w: unsupported stream protocol", ErrInvalidMediaPath)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return nil, fmt.Errorf("%w: invalid https stream url", ErrInvalidMediaPath)
+	}
+	hdrs, err := formatFFmpegHeaders(stream.HTTPHeaders)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMediaPath, err)
+	}
+
+	args := []string{
+		"-nostdin",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+		"-rw_timeout", "2000000",
+	}
+	if hdrs != "" {
+		args = append(args, "-headers", hdrs)
+	}
+	args = append(args,
+		"-i", rawURL,
+		"-f", "s16le",
+		"-ar", strconv.Itoa(SampleRate),
+		"-ac", strconv.Itoa(Channels),
+		"pipe:1",
+	)
+
+	src, err := startFFmpegArgs(openCtx, context.Background(), args, nil, opts)
+	if err != nil {
+		return nil, redactStreamSecrets(err, rawURL, stream.HTTPHeaders)
+	}
+
+	select {
+	case <-openCtx.Done():
+		_ = src.Close()
+		return nil, openCtx.Err()
+	case frame, ok := <-src.frameCh:
+		if !ok {
+			termErr := src.termErr
+			_ = src.Close()
+			if termErr != nil {
+				return nil, redactStreamSecrets(termErr, rawURL, stream.HTTPHeaders)
+			}
+			return nil, io.ErrUnexpectedEOF
+		}
+		src.prefetchedFrame = frame
+		return src, nil
+	}
+}
+
+func formatFFmpegHeaders(headers map[string]string) (string, error) {
+	if len(headers) == 0 {
+		return "", nil
+	}
+	keys := make([]string, 0, len(headers))
+	for k, v := range headers {
+		cleanK := strings.TrimSpace(k)
+		if cleanK == "" || strings.ContainsAny(cleanK, "\x00\r\n: \t") || strings.ContainsAny(v, "\x00\r\n") {
+			return "", errors.New("invalid http header")
+		}
+		keys = append(keys, cleanK)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteString(": ")
+		b.WriteString(headers[k])
+		b.WriteString("\r\n")
+	}
+	return b.String(), nil
+}
+
+func redactStreamSecrets(err error, rawURL string, headers map[string]string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if rawURL != "" {
+		msg = strings.ReplaceAll(msg, rawURL, "[redacted-url]")
+	}
+	for _, v := range headers {
+		if v != "" {
+			msg = strings.ReplaceAll(msg, v, "[redacted-header]")
+		}
+	}
+	return errors.New(msg)
+}
+
+func startFFmpegSource(openCtx, lifetimeCtx context.Context, inputPath string, input io.ReadCloser, opts FFmpegOptions) (*FFmpegPCMSource, error) {
+	if openCtx == nil {
+		openCtx = context.Background()
+	}
+	if lifetimeCtx == nil {
+		lifetimeCtx = context.Background()
+	}
+	closeOnErr := func() {
+		if input != nil {
+			_ = input.Close()
+		}
+	}
+	if err := openCtx.Err(); err != nil {
+		closeOnErr()
+		return nil, err
+	}
+	if err := lifetimeCtx.Err(); err != nil {
+		closeOnErr()
+		return nil, err
+	}
 
 	bin := strings.TrimSpace(opts.BinaryPath)
 	if bin == "" {
@@ -192,6 +367,7 @@ func NewFFmpegPCMSource(ctx context.Context, path string, opts FFmpegOptions) (*
 	}
 	closeTimeout := opts.CloseTimeout
 	if closeTimeout < 0 {
+		closeOnErr()
 		return nil, fmt.Errorf("audio: invalid close timeout %s", closeTimeout)
 	}
 	if closeTimeout == 0 {
@@ -202,19 +378,72 @@ func NewFFmpegPCMSource(ctx context.Context, path string, opts FFmpegOptions) (*
 		cmdFn = exec.CommandContext
 	}
 
-	procCtx, procCancel := context.WithCancel(context.Background())
-	cmd := cmdFn(
-		procCtx,
-		bin,
-		"-nostdin",
-		"-hide_banner",
-		"-loglevel", "error",
-		"-i", path,
-		"-f", "s16le",
-		"-ar", strconv.Itoa(SampleRate),
-		"-ac", strconv.Itoa(Channels),
-		"pipe:1",
-	)
+	var args []string
+	if input != nil {
+		args = []string{
+			"-hide_banner",
+			"-loglevel", "error",
+			"-i", "pipe:0",
+			"-f", "s16le",
+			"-ar", strconv.Itoa(SampleRate),
+			"-ac", strconv.Itoa(Channels),
+			"pipe:1",
+		}
+	} else {
+		args = []string{
+			"-nostdin",
+			"-hide_banner",
+			"-loglevel", "error",
+			"-i", inputPath,
+			"-f", "s16le",
+			"-ar", strconv.Itoa(SampleRate),
+			"-ac", strconv.Itoa(Channels),
+			"pipe:1",
+		}
+	}
+	return startFFmpegArgs(openCtx, lifetimeCtx, args, input, opts)
+}
+
+func startFFmpegArgs(openCtx, lifetimeCtx context.Context, args []string, input io.ReadCloser, opts FFmpegOptions) (*FFmpegPCMSource, error) {
+	if openCtx == nil {
+		openCtx = context.Background()
+	}
+	if lifetimeCtx == nil {
+		lifetimeCtx = context.Background()
+	}
+	closeOnErr := func() {
+		if input != nil {
+			_ = input.Close()
+		}
+	}
+	if err := openCtx.Err(); err != nil {
+		closeOnErr()
+		return nil, err
+	}
+	if err := lifetimeCtx.Err(); err != nil {
+		closeOnErr()
+		return nil, err
+	}
+
+	bin := strings.TrimSpace(opts.BinaryPath)
+	if bin == "" {
+		bin = DefaultFFmpegBinary
+	}
+	closeTimeout := opts.CloseTimeout
+	if closeTimeout < 0 {
+		closeOnErr()
+		return nil, fmt.Errorf("audio: invalid close timeout %s", closeTimeout)
+	}
+	if closeTimeout == 0 {
+		closeTimeout = DefaultFFmpegCloseTimeout
+	}
+	cmdFn := opts.cmdFn
+	if cmdFn == nil {
+		cmdFn = exec.CommandContext
+	}
+
+	procCtx, procCancel := context.WithCancel(lifetimeCtx)
+	cmd := cmdFn(procCtx, bin, args...)
 	cmd.WaitDelay = closeTimeout
 
 	stderr := &limitedBuffer{max: maxFFmpegStderrBytes}
@@ -223,10 +452,23 @@ func NewFFmpegPCMSource(ctx context.Context, path string, opts FFmpegOptions) (*
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		procCancel()
+		closeOnErr()
 		return nil, fmt.Errorf("create ffmpeg stdout pipe: %w", err)
 	}
+
+	var stdin io.WriteCloser
+	if input != nil {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			procCancel()
+			closeOnErr()
+			return nil, fmt.Errorf("create ffmpeg stdin pipe: %w", err)
+		}
+	}
+
 	if err := cmd.Start(); err != nil {
 		procCancel()
+		closeOnErr()
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 
@@ -234,12 +476,33 @@ func NewFFmpegPCMSource(ctx context.Context, path string, opts FFmpegOptions) (*
 		procCtx:      procCtx,
 		procCancel:   procCancel,
 		closeTimeout: closeTimeout,
+		input:        input,
 		frameCh:      make(chan []byte, defaultFFmpegFrameBuffer),
 		closedCh:     make(chan struct{}),
 		readerDone:   make(chan struct{}),
 	}
+	if input != nil {
+		src.feedDone = make(chan struct{})
+		go src.feedLoop(stdin)
+	}
+	src.stopParentWatch = context.AfterFunc(lifetimeCtx, func() {
+		_ = src.Close()
+	})
 	go src.readLoop(cmd, stdout, stderr)
 	return src, nil
+}
+
+func (s *FFmpegPCMSource) feedLoop(stdin io.WriteCloser) {
+	defer close(s.feedDone)
+	defer s.closeInput()
+	defer func() { _ = stdin.Close() }()
+
+	_, err := io.Copy(stdin, s.input)
+	if err != nil && s.procCtx.Err() == nil {
+		s.feedMu.Lock()
+		s.feedErr = err
+		s.feedMu.Unlock()
+	}
 }
 
 func (s *FFmpegPCMSource) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderr *limitedBuffer) {
@@ -282,10 +545,26 @@ func (s *FFmpegPCMSource) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderr *
 
 waitProc:
 	waitErr := cmd.Wait()
+	// Interrupt feedLoop if FFmpeg exited early while input.Read() is blocked.
+	s.closeInput()
+	if s.feedDone != nil {
+		timer := time.NewTimer(s.closeTimeout)
+		select {
+		case <-s.feedDone:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+
 	if s.procCtx.Err() != nil {
 		s.termErr = ErrSourceClosed
 		return
 	}
+
+	s.feedMu.Lock()
+	fErr := s.feedErr
+	s.feedMu.Unlock()
+
 	if readErr != nil {
 		if waitErr != nil {
 			s.termErr = fmt.Errorf("%w (exit: %w; stderr: %s)", readErr, waitErr, stderr.String())
@@ -296,11 +575,20 @@ waitProc:
 	}
 	if waitErr != nil {
 		msg := stderr.String()
-		if msg != "" {
+		switch {
+		case fErr != nil && msg != "":
+			s.termErr = fmt.Errorf("ffmpeg failed (input: %w): %w: %s", fErr, waitErr, msg)
+		case fErr != nil:
+			s.termErr = fmt.Errorf("ffmpeg failed (input: %w): %w", fErr, waitErr)
+		case msg != "":
 			s.termErr = fmt.Errorf("ffmpeg failed: %w: %s", waitErr, msg)
-		} else {
+		default:
 			s.termErr = fmt.Errorf("ffmpeg failed: %w", waitErr)
 		}
+		return
+	}
+	if fErr != nil {
+		s.termErr = fmt.Errorf("read media input: %w", fErr)
 	}
 }
 
@@ -319,6 +607,15 @@ func (s *FFmpegPCMSource) NextPCMFrame(ctx context.Context) ([]byte, error) {
 	default:
 	}
 
+	s.prefetchMu.Lock()
+	if len(s.prefetchedFrame) > 0 {
+		frame := s.prefetchedFrame
+		s.prefetchedFrame = nil
+		s.prefetchMu.Unlock()
+		return frame, nil
+	}
+	s.prefetchMu.Unlock()
+
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -335,18 +632,32 @@ func (s *FFmpegPCMSource) NextPCMFrame(ctx context.Context) ([]byte, error) {
 	}
 }
 
-// Close terminates the FFmpeg subprocess and waits boundedly for reader exit.
+// Close terminates the FFmpeg subprocess and waits boundedly for reader and feeder exit
+// using one shared shutdown deadline.
 func (s *FFmpegPCMSource) Close() error {
 	s.closeOnce.Do(func() {
-		close(s.closedCh)
+		if s.stopParentWatch != nil {
+			s.stopParentWatch()
+		}
 		s.procCancel()
+		s.closeInput()
+		close(s.closedCh)
 
 		timer := time.NewTimer(s.closeTimeout)
 		defer timer.Stop()
+
 		select {
 		case <-s.readerDone:
 		case <-timer.C:
 			s.closeErr = ErrDecoderCloseTimeout
+			return
+		}
+		if s.feedDone != nil {
+			select {
+			case <-s.feedDone:
+			case <-timer.C:
+				s.closeErr = ErrDecoderCloseTimeout
+			}
 		}
 	})
 	return s.closeErr

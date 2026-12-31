@@ -41,6 +41,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"gotcode.org/gotcode/cadence/internal/audio"
 )
 
 // Redacted is the placeholder emitted whenever a non-empty Secret is formatted or logged.
@@ -217,11 +219,13 @@ type ObservabilityConfig struct {
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
 }
 
-// MediaConfig holds local media directory and external FFmpeg/FFprobe settings.
+// MediaConfig holds local media directory and external FFmpeg/FFprobe/yt-dlp settings.
 type MediaConfig struct {
-	RootDir     string `yaml:"root_dir"`
-	FFmpegPath  string `yaml:"ffmpeg_path"`
-	FFprobePath string `yaml:"ffprobe_path"`
+	RootDir                 string        `yaml:"root_dir"`
+	FFmpegPath              string        `yaml:"ffmpeg_path"`
+	FFprobePath             string        `yaml:"ffprobe_path"`
+	YTDLPPath               string        `yaml:"ytdlp_path"`
+	YouTubeTrackOpenTimeout time.Duration `yaml:"youtube_track_open_timeout"`
 }
 
 // StorageConfig holds SQLite persistence and backup configuration.
@@ -292,7 +296,8 @@ func Default() Config {
 			ReadHeaderTimeout: defaultReadHeaderTimeout,
 		},
 		Media: MediaConfig{
-			FFmpegPath: defaultMediaFFmpegPath,
+			FFmpegPath:              defaultMediaFFmpegPath,
+			YouTubeTrackOpenTimeout: audio.DefaultYouTubeTrackOpenTimeout,
 		},
 		Storage: StorageConfig{
 			BackupRetention: defaultStorageBackupRetention,
@@ -340,6 +345,7 @@ func (c Config) LogValue() slog.Value {
 			slog.String("root_dir", strings.TrimSpace(c.Media.RootDir)),
 			slog.String("ffmpeg_path", strings.TrimSpace(c.Media.FFmpegPath)),
 			slog.String("ffprobe_path", strings.TrimSpace(c.Media.FFprobePath)),
+			slog.Duration("youtube_track_open_timeout", c.Media.YouTubeTrackOpenTimeout),
 		),
 		slog.Group("storage",
 			slog.Bool("enabled", c.Storage.Enabled()),
@@ -624,6 +630,16 @@ func applyEnv(cfg *Config, getenv func(string) string) error {
 	if v := getenv("CADENCE_MEDIA_FFPROBE_PATH"); v != "" {
 		cfg.Media.FFprobePath = strings.TrimSpace(v)
 	}
+	if v := getenv("CADENCE_MEDIA_YTDLP_PATH"); v != "" {
+		cfg.Media.YTDLPPath = strings.TrimSpace(v)
+	}
+	if v := getenv("CADENCE_MEDIA_YOUTUBE_TRACK_OPEN_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%w: CADENCE_MEDIA_YOUTUBE_TRACK_OPEN_TIMEOUT: %w", ErrInvalidConfig, err)
+		}
+		cfg.Media.YouTubeTrackOpenTimeout = d
+	}
 	if v := getenv("CADENCE_STORAGE_DATA_DIR"); v != "" {
 		cfg.Storage.DataDir = strings.TrimSpace(v)
 	}
@@ -711,6 +727,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Voice.TrackOpenTimeout <= 0 {
 		return fmt.Errorf("%w: voice.track_open_timeout must be positive, got %s", ErrInvalidConfig, c.Voice.TrackOpenTimeout)
+	}
+	if c.Media.YouTubeTrackOpenTimeout <= 0 {
+		return fmt.Errorf("%w: media.youtube_track_open_timeout must be positive, got %s", ErrInvalidConfig, c.Media.YouTubeTrackOpenTimeout)
 	}
 
 	if _, err := c.Logging.SlogLevel(); err != nil {

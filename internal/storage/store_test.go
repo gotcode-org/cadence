@@ -54,8 +54,8 @@ func TestStoreOpenPragmasReopenAndCloseLifecycle(t *testing.T) {
 		t.Fatalf("HealthCheck() failed: %v", err)
 	}
 	ver, err := s.SchemaVersion(context.Background())
-	if err != nil || ver != 1 {
-		t.Fatalf("SchemaVersion() = (%d, %v), want (1, nil)", ver, err)
+	if err != nil || ver != 3 {
+		t.Fatalf("SchemaVersion() = (%d, %v), want (3, nil)", ver, err)
 	}
 
 	// Verify per-connection PRAGMAs via SQLite queries.
@@ -128,16 +128,16 @@ func TestStoreMigrationsRollbackAndFutureVersionRejection(t *testing.T) {
 
 	// Partial/failing migration must roll back without advancing schema_migrations.
 	badMigrations := append(append([]migration{}, schemaMigrations...), migration{
-		version: 2,
-		name:    "0002_broken",
+		version: 4,
+		name:    "0004_broken",
 		sql:     "CREATE TABLE ok_table (id INTEGER); THIS IS INVALID SQL;",
 	})
 	if err := s.migrateWith(context.Background(), badMigrations); err == nil {
 		t.Fatal("expected error from broken migration, got nil")
 	}
 	ver, err := s.SchemaVersion(context.Background())
-	if err != nil || ver != 1 {
-		t.Fatalf("SchemaVersion after failed migration = (%d, %v), want (1, nil)", ver, err)
+	if err != nil || ver != 3 {
+		t.Fatalf("SchemaVersion after failed migration = (%d, %v), want (3, nil)", ver, err)
 	}
 
 	// Simulate a future schema version written to schema_migrations.
@@ -374,8 +374,8 @@ func TestStoreConcurrentOpenOnFreshDatabase(t *testing.T) {
 	}
 
 	ver, err := opened[0].SchemaVersion(context.Background())
-	if err != nil || ver != 1 {
-		t.Fatalf("SchemaVersion() = (%d, %v), want (1, nil)", ver, err)
+	if err != nil || ver != 3 {
+		t.Fatalf("SchemaVersion() = (%d, %v), want (3, nil)", ver, err)
 	}
 	vol := 75
 	if _, err := opened[0].UpsertGuildSettings(context.Background(), GuildSettings{
@@ -625,4 +625,229 @@ func TestSetEmptyChannelGraceMsConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestMediaTracksCRUDAndReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "media_tracks.db")
+	s, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	initial := []MediaTrackRecord{
+		{
+			RelPath:     "Daft Punk/Homework/07 Around the World.flac",
+			Filename:    "07 Around the World",
+			Title:       "Around the World",
+			Artist:      "Daft Punk",
+			AlbumArtist: "Daft Punk",
+			Album:       "Homework",
+			TrackNumber: 7,
+			DiscNumber:  1,
+			DurationMs:  429000,
+			SizeBytes:   123456,
+			ModTimeNs:   1000,
+			IndexedAt:   now,
+		},
+		{
+			RelPath:   "Ambient/Track.mp3",
+			Filename:  "Track",
+			Title:     "Track",
+			SizeBytes: 5000,
+			ModTimeNs: 2000,
+			IndexedAt: now,
+		},
+	}
+	if err := s.SyncMediaTracks(ctx, initial); err != nil {
+		t.Fatalf("SyncMediaTracks(initial) error: %v", err)
+	}
+
+	// Reject absolute or escaping paths without modifying existing catalogue.
+	if err := s.SyncMediaTracks(ctx, []MediaTrackRecord{{RelPath: "/etc/passwd"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("absolute RelPath err = %v, want ErrInvalidConfig", err)
+	}
+	if err := s.SyncMediaTracks(ctx, []MediaTrackRecord{{RelPath: "../secret.mp3"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("escaping RelPath err = %v, want ErrInvalidConfig", err)
+	}
+
+	list, err := s.ListMediaTracks(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListMediaTracks() = (%d, %v), want (2, nil)", len(list), err)
+	}
+
+	// Reconcile: update one, drop one.
+	if err := s.SyncMediaTracks(ctx, []MediaTrackRecord{
+		{
+			RelPath:     "Daft Punk/Homework/07 Around the World.flac",
+			Filename:    "07 Around the World",
+			Title:       "Around the World",
+			Artist:      "Daft Punk feat. Guest",
+			AlbumArtist: "Daft Punk",
+			Album:       "Homework",
+			TrackNumber: 7,
+			DiscNumber:  2,
+			DurationMs:  430000,
+			SizeBytes:   123456,
+			ModTimeNs:   1001,
+			IndexedAt:   now,
+		},
+	}); err != nil {
+		t.Fatalf("SyncMediaTracks(reconcile) error: %v", err)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if _, err := s.ListMediaTracks(ctx); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("ListMediaTracks after Close = %v, want ErrStoreClosed", err)
+	}
+
+	// Reopen and verify persistence across restart.
+	s2, err := Open(ctx, Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("reopen Open() error: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	reloaded, err := s2.ListMediaTracks(ctx)
+	if err != nil || len(reloaded) != 1 {
+		t.Fatalf("reloaded = (%+v, %v), want 1 entry", reloaded, err)
+	}
+	if reloaded[0].ID <= 0 || reloaded[0].DurationMs != 430000 || reloaded[0].Artist != "Daft Punk feat. Guest" ||
+		reloaded[0].AlbumArtist != "Daft Punk" || reloaded[0].TrackNumber != 7 || reloaded[0].DiscNumber != 2 {
+		t.Fatalf("reloaded[0] = %+v, unexpected fields", reloaded[0])
+	}
+
+	if err := s2.DeleteMediaTrack(ctx, "Daft Punk/Homework/07 Around the World.flac"); err != nil {
+		t.Fatalf("DeleteMediaTrack() error: %v", err)
+	}
+	afterDel, err := s2.ListMediaTracks(ctx)
+	if err != nil || len(afterDel) != 0 {
+		t.Fatalf("afterDel = (%d, %v), want (0, nil)", len(afterDel), err)
+	}
+}
+
+func TestStoreUpsertMediaTracksPreservesExistingRows(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "upsert.db")
+	s, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx := context.Background()
+	if err := s.SyncMediaTracks(ctx, []MediaTrackRecord{
+		{
+			RelPath:   "Artist/Album/01 One.mp3",
+			Filename:  "01 One",
+			Title:     "One",
+			Artist:    "Artist",
+			SizeBytes: 100,
+			ModTimeNs: 10,
+		},
+		{
+			RelPath:   "Artist/Album/02 Two.mp3",
+			Filename:  "02 Two",
+			Title:     "Two",
+			Artist:    "Artist",
+			SizeBytes: 200,
+			ModTimeNs: 20,
+		},
+	}); err != nil {
+		t.Fatalf("SyncMediaTracks() error: %v", err)
+	}
+
+	// Upsert updates 02 Two and adds 03 Three without removing 01 One.
+	if err := s.UpsertMediaTracks(ctx, []MediaTrackRecord{
+		{
+			RelPath:     "Artist/Album/02 Two.mp3",
+			Filename:    "02 Two",
+			Title:       "Two Updated",
+			Artist:      "Artist",
+			AlbumArtist: "Album Artist",
+			TrackNumber: 2,
+			DiscNumber:  1,
+			SizeBytes:   250,
+			ModTimeNs:   25,
+		},
+		{
+			RelPath:   "Artist/Album/03 Three.mp3",
+			Filename:  "03 Three",
+			Title:     "Three",
+			Artist:    "Artist",
+			SizeBytes: 300,
+			ModTimeNs: 30,
+		},
+	}); err != nil {
+		t.Fatalf("UpsertMediaTracks() error: %v", err)
+	}
+
+	if err := s.UpsertMediaTracks(ctx, []MediaTrackRecord{{RelPath: "../escape.mp3"}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("UpsertMediaTracks(invalid path) = %v, want ErrInvalidConfig", err)
+	}
+
+	got, err := s.ListMediaTracks(ctx)
+	if err != nil {
+		t.Fatalf("ListMediaTracks() error: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(ListMediaTracks) = %d, want 3", len(got))
+	}
+	byPath := make(map[string]MediaTrackRecord, len(got))
+	for _, r := range got {
+		byPath[r.RelPath] = r
+	}
+	if byPath["Artist/Album/01 One.mp3"].Title != "One" {
+		t.Fatalf("existing row 01 One was not preserved: %+v", byPath["Artist/Album/01 One.mp3"])
+	}
+	if byPath["Artist/Album/02 Two.mp3"].Title != "Two Updated" || byPath["Artist/Album/02 Two.mp3"].TrackNumber != 2 {
+		t.Fatalf("updated row 02 Two = %+v", byPath["Artist/Album/02 Two.mp3"])
+	}
+	if byPath["Artist/Album/03 Three.mp3"].Title != "Three" {
+		t.Fatalf("inserted row 03 Three = %+v", byPath["Artist/Album/03 Three.mp3"])
+	}
+}
+
+func TestMigrationV2ToV3PreservesMediaTracksAndResetsModTime(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2_upgrade.db")
+	// Open a DB and manually simulate a v2-only schema with a seeded row.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open error: %v", err)
+	}
+	for _, stmt := range []string{
+		createMigrationsTableSQL,
+		schemaMigrations[0].sql,
+		schemaMigrations[1].sql,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '0001_foundation', '2026-01-01T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, '0002_media_tracks', '2026-01-01T00:00:00Z');`,
+		`INSERT INTO media_tracks (rel_path, filename, title, artist, album, duration_ms, size_bytes, mod_time_ns, indexed_at)
+		 VALUES ('Artist/Album/03 - Track.mp3', '03 - Track', 'Track', 'Artist', 'Album', 120000, 4096, 999999999, '2026-01-01T00:00:00Z');`,
+	} {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v2 SQL %q failed: %v", stmt, err)
+		}
+	}
+	_ = rawDB.Close()
+
+	s, err := Open(context.Background(), Options{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open(v2->v3) error: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ver, err := s.SchemaVersion(context.Background())
+	if err != nil || ver != 3 {
+		t.Fatalf("SchemaVersion = (%d, %v), want (3, nil)", ver, err)
+	}
+	rows, err := s.ListMediaTracks(context.Background())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListMediaTracks after v2->v3 = (%+v, %v), want 1 preserved row", rows, err)
+	}
+	if rows[0].RelPath != "Artist/Album/03 - Track.mp3" || rows[0].ModTimeNs != 0 || rows[0].TrackNumber != 0 || rows[0].DiscNumber != 0 || rows[0].AlbumArtist != "" {
+		t.Fatalf("migrated row = %+v, want ModTimeNs=0 and zeroed new columns", rows[0])
+	}
 }

@@ -42,6 +42,32 @@ CREATE TABLE IF NOT EXISTS guild_settings (
 	updated_at             TEXT NOT NULL
 );`,
 	},
+	{
+		version: 2,
+		name:    "0002_media_tracks",
+		sql: `
+CREATE TABLE IF NOT EXISTS media_tracks (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	rel_path    TEXT NOT NULL UNIQUE,
+	filename    TEXT NOT NULL,
+	title       TEXT NOT NULL,
+	artist      TEXT NOT NULL DEFAULT '',
+	album       TEXT NOT NULL DEFAULT '',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	size_bytes  INTEGER NOT NULL DEFAULT 0,
+	mod_time_ns INTEGER NOT NULL DEFAULT 0,
+	indexed_at  TEXT NOT NULL
+);`,
+	},
+	{
+		version: 3,
+		name:    "0003_media_track_ordering",
+		sql: `
+ALTER TABLE media_tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT '';
+ALTER TABLE media_tracks ADD COLUMN track_number INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE media_tracks ADD COLUMN disc_number INTEGER NOT NULL DEFAULT 0;
+UPDATE media_tracks SET mod_time_ns = 0;`,
+	},
 }
 
 const createMigrationsTableSQL = `

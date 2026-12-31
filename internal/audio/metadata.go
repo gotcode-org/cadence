@@ -20,6 +20,7 @@ package audio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"os/exec"
@@ -42,13 +43,16 @@ const (
 // Title always falls back to a filename or source label when embedded metadata is
 // unavailable. All other fields are optional; zero values indicate unavailable data.
 type TrackMetadata struct {
-	Title      string
-	Artist     string
-	Album      string
-	Duration   time.Duration
-	Provider   string
-	SourceURL  string
-	ArtworkURL string
+	Title       string
+	Artist      string
+	AlbumArtist string
+	Album       string
+	TrackNumber int
+	DiscNumber  int
+	Duration    time.Duration
+	Provider    string
+	SourceURL   string
+	ArtworkURL  string
 }
 
 // ProbeOptions configures best-effort local file metadata extraction via ffprobe.
@@ -113,22 +117,34 @@ func fallbackTrackTitle(path string) string {
 // timeouts, cancellation, or malformed output never panic and fall back cleanly
 // to filename-based Title metadata.
 func ProbeLocalMetadata(ctx context.Context, path string, opts ProbeOptions) TrackMetadata {
+	meta, _ := ProbeLocalMetadataResult(ctx, path, opts)
+	return meta
+}
+
+// ProbeLocalMetadataResult performs best-effort metadata extraction on a local audio
+// file using ffprobe, returning both fallback TrackMetadata and any probe failure
+// (except when ffprobe is unavailable on the host, in which case filename fallback is used).
+func ProbeLocalMetadataResult(ctx context.Context, path string, opts ProbeOptions) (TrackMetadata, error) {
 	meta := TrackMetadata{
-		Title:    fallbackTrackTitle(path),
-		Provider: "local",
+		Title:       fallbackTrackTitle(path),
+		TrackNumber: ParseFilenameTrackNumber(path),
+		Provider:    "local",
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
-		return meta
+	if err := ctx.Err(); err != nil {
+		return meta, err
 	}
 	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') {
-		return meta
+		return meta, ErrInvalidMediaPath
 	}
 	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return meta
+	if err != nil {
+		return meta, err
+	}
+	if !info.Mode().IsRegular() {
+		return meta, ErrInvalidMediaPath
 	}
 
 	timeout := opts.Timeout
@@ -160,15 +176,18 @@ func ProbeLocalMetadata(ctx context.Context, path string, opts ProbeOptions) Tra
 	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
-		return meta
+		if errors.Is(err, exec.ErrNotFound) || os.IsNotExist(err) {
+			return meta, nil
+		}
+		return meta, err
 	}
 	if stdout.buf.Len() == 0 {
-		return meta
+		return meta, errors.New("audio: ffprobe returned empty output")
 	}
 
 	var parsed ffprobeJSON
 	if err := json.Unmarshal([]byte(stdout.String()), &parsed); err != nil {
-		return meta
+		return meta, err
 	}
 
 	if title := firstTagValue(parsed, "title"); title != "" {
@@ -177,13 +196,62 @@ func ProbeLocalMetadata(ctx context.Context, path string, opts ProbeOptions) Tra
 	if artist := firstTagValue(parsed, "artist", "album_artist"); artist != "" {
 		meta.Artist = artist
 	}
+	if albumArtist := firstTagValue(parsed, "album_artist", "albumartist"); albumArtist != "" {
+		meta.AlbumArtist = albumArtist
+	}
 	if album := firstTagValue(parsed, "album"); album != "" {
 		meta.Album = album
+	}
+	if track := parseTagIndex(firstTagValue(parsed, "track", "tracknumber")); track > 0 {
+		meta.TrackNumber = track
+	}
+	if disc := parseTagIndex(firstTagValue(parsed, "disc", "discnumber", "tpos")); disc > 0 {
+		meta.DiscNumber = disc
 	}
 	if dur := parseFFprobeDuration(parsed); dur > 0 {
 		meta.Duration = dur
 	}
-	return meta
+	return meta, nil
+}
+
+// ParseFilenameTrackNumber extracts a leading 1..999 track number from a filename
+// (for example, "07 - Around the World.flac" -> 7), returning 0 when absent.
+func ParseFilenameTrackNumber(path string) int {
+	base := strings.TrimSpace(filepath.Base(strings.TrimSpace(path)))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return 0
+	}
+	i := 0
+	for i < len(base) && base[i] >= '0' && base[i] <= '9' {
+		i++
+	}
+	if i == 0 || i > 3 || i >= len(base) {
+		return 0
+	}
+	next := base[i]
+	if next != ' ' && next != '-' && next != '.' && next != '_' {
+		return 0
+	}
+	n, err := strconv.Atoi(base[:i])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func parseTagIndex(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if slash := strings.IndexByte(s, '/'); slash >= 0 {
+		s = strings.TrimSpace(s[:slash])
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func firstTagValue(parsed ffprobeJSON, keys ...string) string {

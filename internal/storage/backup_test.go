@@ -39,14 +39,29 @@ func TestStoreBackupWithUncheckpointedWALAndIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertGuildSettings failed: %v", err)
 	}
+	if err := s.SyncMediaTracks(context.Background(), []MediaTrackRecord{{
+		RelPath:     "Daft Punk/Homework/07 Around the World.flac",
+		Filename:    "07 Around the World",
+		Title:       "Around the World",
+		Artist:      "Daft Punk feat. Guest",
+		AlbumArtist: "Daft Punk",
+		Album:       "Homework",
+		TrackNumber: 7,
+		DiscNumber:  2,
+		DurationMs:  429000,
+		SizeBytes:   1234,
+		ModTimeNs:   5678,
+	}}); err != nil {
+		t.Fatalf("SyncMediaTracks failed: %v", err)
+	}
 
 	// Verify WAL contains committed data and VACUUM INTO captures it into a standalone backup.
 	res, err := s.Backup(context.Background(), backupDir)
 	if err != nil {
 		t.Fatalf("Backup() failed: %v", err)
 	}
-	if res.SchemaVersion != 1 || res.Size <= 0 {
-		t.Fatalf("BackupResult = %+v, want SchemaVersion=1, Size>0", res)
+	if res.SchemaVersion != 3 || res.Size <= 0 {
+		t.Fatalf("BackupResult = %+v, want SchemaVersion=3, Size>0", res)
 	}
 	if !managedBackupNamePattern.MatchString(filepath.Base(res.Path)) {
 		t.Fatalf("unexpected backup filename %q", filepath.Base(res.Path))
@@ -74,6 +89,13 @@ func TestStoreBackupWithUncheckpointedWALAndIsolation(t *testing.T) {
 	}
 	if got.DefaultVolume == nil || *got.DefaultVolume != 95 {
 		t.Fatalf("DefaultVolume = %v, want 95", got.DefaultVolume)
+	}
+	tracks, err := isolatedStore.ListMediaTracks(context.Background())
+	if err != nil || len(tracks) != 1 {
+		t.Fatalf("ListMediaTracks from isolated backup = (%+v, %v), want 1 track", tracks, err)
+	}
+	if tracks[0].AlbumArtist != "Daft Punk" || tracks[0].TrackNumber != 7 || tracks[0].DiscNumber != 2 {
+		t.Fatalf("backup media track fields = %+v, want AlbumArtist/TrackNumber/DiscNumber preserved", tracks[0])
 	}
 }
 

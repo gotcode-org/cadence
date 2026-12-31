@@ -95,7 +95,7 @@ func TestRestoreSuccessLockedRejectionAndInvalidBackups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Restore(fresh) failed: %v", err)
 	}
-	if res.RecoveredInterrupted || res.SchemaVersion != 1 {
+	if res.RecoveredInterrupted || res.SchemaVersion != 3 {
 		t.Fatalf("RestoreResult = %+v", res)
 	}
 	assertGuildVolume(t, dbPath, "111", 88)

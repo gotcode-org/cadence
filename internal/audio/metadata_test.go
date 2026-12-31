@@ -217,3 +217,67 @@ func TestFFprobeHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 }
+
+func TestProbeLocalMetadataTrackDiscAlbumArtistAndFilenameFallback(t *testing.T) {
+	helperCmd := func(mode, payload string) func(context.Context, string, ...string) *exec.Cmd {
+		return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestFFprobeHelperProcess", "--", mode)
+			cmd.Env = append(os.Environ(), "GO_WANT_FFPROBE_HELPER=1", "FFPROBE_HELPER_PAYLOAD="+payload)
+			return cmd
+		}
+	}
+
+	mediaDir := t.TempDir()
+	trackPath := filepath.Join(mediaDir, "07 - Around the World.flac")
+	if err := os.WriteFile(trackPath, []byte("flac"), 0o600); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+
+	payload := `{
+		"format": {
+			"duration": "429.5",
+			"tags": {
+				"TITLE": "Around the World",
+				"ARTIST": "Daft Punk feat. Guest",
+				"ALBUM_ARTIST": "Daft Punk",
+				"ALBUM": "Homework",
+				"TRACK": "07/16",
+				"DISC": "1/2"
+			}
+		}
+	}`
+	meta := ProbeLocalMetadata(context.Background(), trackPath, ProbeOptions{
+		cmdFn: helperCmd("stdout", payload),
+	})
+	if meta.Title != "Around the World" || meta.Artist != "Daft Punk feat. Guest" || meta.AlbumArtist != "Daft Punk" {
+		t.Fatalf("unexpected artist/title metadata: %+v", meta)
+	}
+	if meta.Album != "Homework" || meta.TrackNumber != 7 || meta.DiscNumber != 1 {
+		t.Fatalf("unexpected album/track/disc metadata: %+v", meta)
+	}
+
+	// Malformed/absent track tag falls back to filename leading track number.
+	badTagPayload := `{
+		"format": {
+			"tags": {
+				"title": "Around the World",
+				"track": "invalid",
+				"disc": "2/2"
+			}
+		}
+	}`
+	metaFallback := ProbeLocalMetadata(context.Background(), trackPath, ProbeOptions{
+		cmdFn: helperCmd("stdout", badTagPayload),
+	})
+	if metaFallback.TrackNumber != 7 || metaFallback.DiscNumber != 2 {
+		t.Fatalf("expected filename TrackNumber=7 and tag DiscNumber=2, got %+v", metaFallback)
+	}
+
+	// Year prefixes (4 digits) must not be misread as track numbers.
+	if got := ParseFilenameTrackNumber("2024 - Live Set.mp3"); got != 0 {
+		t.Fatalf("ParseFilenameTrackNumber(2024 - Live Set.mp3) = %d, want 0", got)
+	}
+	if got := ParseFilenameTrackNumber("03.Track.mp3"); got != 3 {
+		t.Fatalf("ParseFilenameTrackNumber(03.Track.mp3) = %d, want 3", got)
+	}
+}

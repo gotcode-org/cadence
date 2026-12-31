@@ -726,11 +726,16 @@ func TestYouTubePlaylistPrefixSlashParityOrderingLazyOpenAndErrors(t *testing.T)
 		return nil
 	}
 
-	var openedSpecs []TrackSpec
+	var (
+		openedMu    sync.Mutex
+		openedSpecs []TrackSpec
+	)
 	pb, err := NewPlaybackManager(PlaybackOptions{
 		Voice: newFakeVoiceTarget(),
 		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			openedMu.Lock()
 			openedSpecs = append(openedSpecs, spec)
+			openedMu.Unlock()
 			return &trackingStreamSource{frames: 5}, nil
 		},
 	})
@@ -826,8 +831,14 @@ func TestYouTubePlaylistPrefixSlashParityOrderingLazyOpenAndErrors(t *testing.T)
 	if plOut.Presentation.Thumbnail != "https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg" {
 		t.Fatalf("unexpected playlist thumbnail: %q", plOut.Presentation.Thumbnail)
 	}
-	if len(openedSpecs) != 1 || openedSpecs[0].Stream != nil || openedSpecs[0].Source != "https://www.youtube.com/watch?v=aaaaaaaaaaa" {
-		t.Fatalf("expected lazy Stream=nil open for first track, got %+v", openedSpecs)
+	openedMu.Lock()
+	gotOpened := append([]TrackSpec(nil), openedSpecs...)
+	openedMu.Unlock()
+	if len(gotOpened) < 1 || len(gotOpened) > 2 || gotOpened[0].Stream != nil || gotOpened[0].Source != "https://www.youtube.com/watch?v=aaaaaaaaaaa" {
+		t.Fatalf("expected lazy Stream=nil open for first track (and at most one-track-ahead prep), got %+v", gotOpened)
+	}
+	if len(gotOpened) == 2 && (gotOpened[1].Stream != nil || gotOpened[1].Source != "https://www.youtube.com/watch?v=bbbbbbbbbbb") {
+		t.Fatalf("unexpected second opened track: %+v", gotOpened[1])
 	}
 	snap := pb.Snapshot(guildID)
 	if snap.Current == nil || snap.Current.Spec.Metadata.Title != "Track One" || len(snap.Queue) != 1 || snap.Queue[0].Spec.Metadata.Title != "Track Two" {

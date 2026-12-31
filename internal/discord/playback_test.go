@@ -2674,3 +2674,663 @@ func TestPlaybackManagerSkipSetSourceFailurePreservesAndDetachesProgress(t *test
 		t.Fatalf("expected cleared state and 0 elapsed after ErrSessionNotFound Skip failure, got %+v", snapAfter)
 	}
 }
+
+func TestPlaybackManagerPreparationLifecycleAndOneSlotBound(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	yt2Started := make(chan struct{})
+	yt2Release := make(chan struct{})
+	var openCalls atomic.Int32
+	yt2Src := &fakePlaybackTrack{name: "yt-2"}
+
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			openCalls.Add(1)
+			switch spec.Source {
+			case "https://www.youtube.com/watch?v=yt2":
+				close(yt2Started)
+				select {
+				case <-yt2Release:
+					return yt2Src, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			default:
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	const g1 = snowflake.ID(8801)
+
+	// 1. Local queued track should not trigger background preparation.
+	if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+		{Source: "local-1.mp3", Metadata: audio.TrackMetadata{Provider: "local"}},
+		{Source: "local-2.mp3", Metadata: audio.TrackMetadata{Provider: "local"}},
+	}); err != nil {
+		t.Fatalf("PlayBatch(local) error: %v", err)
+	}
+	if got := openCalls.Load(); got != 1 {
+		t.Fatalf("local PlayBatch openCalls = %d, want 1", got)
+	}
+	if _, err := mgr.Clear(ctx, g1); err != nil {
+		t.Fatalf("Clear(local) error: %v", err)
+	}
+	if err := mgr.Stop(ctx, g1); err != nil {
+		t.Fatalf("Stop(local) error: %v", err)
+	}
+
+	// 2. YouTube PlayBatch prepares only queue[0] (yt-2), not yt-3, without holding gp.mu or gp.opSem.
+	openCalls.Store(0)
+	res, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+		{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		{Source: "https://www.youtube.com/watch?v=yt3", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+	})
+	if err != nil {
+		t.Fatalf("PlayBatch(youtube) error: %v", err)
+	}
+
+	select {
+	case <-yt2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background preparation of yt-2")
+	}
+
+	// Snapshot and Pause/Resume must not block while yt-2 is mid-open.
+	snap := mgr.Snapshot(g1)
+	if snap.Current == nil || snap.Current.ID != res.Tracks[0].ID {
+		t.Fatalf("unexpected current track while yt-2 preparing: %+v", snap.Current)
+	}
+	if changed, err := mgr.Pause(ctx, g1); err != nil || !changed {
+		t.Fatalf("Pause while yt-2 preparing = (%v, %v), want (true, nil)", changed, err)
+	}
+	if changed, err := mgr.Resume(ctx, g1); err != nil || !changed {
+		t.Fatalf("Resume while yt-2 preparing = (%v, %v), want (true, nil)", changed, err)
+	}
+	if got := openCalls.Load(); got != 2 {
+		t.Fatalf("openCalls while yt-2 preparing = %d, want 2 (yt-1 + yt-2 only)", got)
+	}
+
+	close(yt2Release)
+	gp, ok := mgr.lookupGuild(g1)
+	if !ok {
+		t.Fatal("expected guild playback to exist")
+	}
+	gp.mu.Lock()
+	doneCh := gp.prepDone
+	gp.mu.Unlock()
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for yt-2 preparation completion")
+		}
+	}
+
+	gp.mu.Lock()
+	state := gp.prepState
+	prepTrackID := gp.prepTrackID
+	var hasSrc bool
+	if gp.prepResult != nil {
+		hasSrc = gp.prepResult.src == yt2Src
+	}
+	gp.mu.Unlock()
+	if state != prepReady || prepTrackID != res.Tracks[1].ID || !hasSrc {
+		t.Fatalf("unexpected prep state after completion: state=%v prepTrackID=%d want=%d hasSrc=%v", state, prepTrackID, res.Tracks[1].ID, hasSrc)
+	}
+	if got := openCalls.Load(); got != 2 {
+		t.Fatalf("openCalls after yt-2 ready = %d, want 2 (no yt-3 prep)", got)
+	}
+}
+
+func TestPlaybackManagerPreparationInvalidationCleanupAndStaleRejection(t *testing.T) {
+	t.Run("clear_cancels_inflight_and_closes_stale_and_ready", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		prepStarted := make(chan struct{})
+		prepCanceled := make(chan struct{})
+		allowLateReturn := make(chan struct{})
+		staleSrc := &fakePlaybackTrack{name: "stale-yt"}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=inflight" {
+					close(prepStarted)
+					<-ctx.Done()
+					close(prepCanceled)
+					<-allowLateReturn
+					// Simulate opener returning a source just as cancellation landed.
+					return staleSrc, nil
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8802)
+		if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=cur", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=inflight", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		}); err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+
+		<-prepStarted
+		cleared, err := mgr.Clear(ctx, g1)
+		if err != nil || cleared != 1 {
+			t.Fatalf("Clear = (%d, %v), want (1, nil)", cleared, err)
+		}
+
+		select {
+		case <-prepCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Clear did not cancel in-flight preparation context")
+		}
+		close(allowLateReturn)
+		mgr.prepWG.Wait()
+
+		if got := staleSrc.closeCount.Load(); got != 1 {
+			t.Fatalf("staleSrc closeCount = %d, want 1", got)
+		}
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		state := gp.prepState
+		gp.mu.Unlock()
+		if state != prepNone {
+			t.Fatalf("prepState after Clear = %v, want prepNone", state)
+		}
+	})
+
+	t.Run("force_reset_and_shutdown_close_ready_source_once", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		readySrc1 := &fakePlaybackTrack{name: "ready-1"}
+		readySrc2 := &fakePlaybackTrack{name: "ready-2"}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				switch spec.Source {
+				case "https://www.youtube.com/watch?v=ready1":
+					return readySrc1, nil
+				case "https://www.youtube.com/watch?v=ready2":
+					return readySrc2, nil
+				default:
+					return &fakePlaybackTrack{name: spec.Source}, nil
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8803)
+		if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=cur1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=ready1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		}); err != nil {
+			t.Fatalf("PlayBatch(1) error: %v", err)
+		}
+
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		done1 := gp.prepDone
+		gp.mu.Unlock()
+		if done1 != nil {
+			<-done1
+		}
+
+		if err := mgr.ForceResetGuild(ctx, g1); err != nil {
+			t.Fatalf("ForceResetGuild error: %v", err)
+		}
+		if got := readySrc1.closeCount.Load(); got != 1 {
+			t.Fatalf("readySrc1 closeCount after ForceResetGuild = %d, want 1", got)
+		}
+
+		if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=cur2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=ready2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		}); err != nil {
+			t.Fatalf("PlayBatch(2) error: %v", err)
+		}
+		gp.mu.Lock()
+		done2 := gp.prepDone
+		gp.mu.Unlock()
+		if done2 != nil {
+			<-done2
+		}
+
+		if err := mgr.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+		if got := readySrc2.closeCount.Load(); got != 1 {
+			t.Fatalf("readySrc2 closeCount after Shutdown = %d, want 1", got)
+		}
+	})
+}
+
+func TestPlaybackManagerPreparationSkipAndEOFConsumption(t *testing.T) {
+	t.Run("skip_uses_prepared_source_without_reopening", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		var yt2Opens atomic.Int32
+		yt2Src := &fakePlaybackTrack{name: "yt-2"}
+		var yt2Startup *audio.StartupTrace
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2" {
+					yt2Opens.Add(1)
+					yt2Startup = spec.Startup
+					return yt2Src, nil
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8901)
+		res, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		})
+		if err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		done := gp.prepDone
+		gp.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+
+		skipped, next, err := mgr.Skip(ctx, g1)
+		if err != nil || skipped == nil || next == nil || next.ID != res.Tracks[1].ID {
+			t.Fatalf("Skip = (%+v, %+v, %v), want next=%d", skipped, next, err, res.Tracks[1].ID)
+		}
+		if got := yt2Opens.Load(); got != 1 {
+			t.Fatalf("yt2Opens = %d, want 1", got)
+		}
+		if yt2Startup == nil {
+			t.Fatal("expected StartupTrace attached to prepared YouTube track")
+		}
+		if got := yt2Src.closeCount.Load(); got != 0 {
+			t.Fatalf("yt2Src closeCount while active = %d, want 0", got)
+		}
+		vt.mu.Lock()
+		installed := vt.current[g1]
+		vt.mu.Unlock()
+		if installed == nil {
+			t.Fatal("expected yt2Src installed in voice target")
+		}
+	})
+
+	t.Run("skip_during_inflight_prep_clears_old_and_waits_without_duplicate_open", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		clearCalled := make(chan struct{})
+		vt.clearSourceFn = func(context.Context, snowflake.ID) error {
+			select {
+			case <-clearCalled:
+			default:
+				close(clearCalled)
+			}
+			return nil
+		}
+
+		prepStarted := make(chan struct{})
+		allowPrepFinish := make(chan struct{})
+		var yt2Opens atomic.Int32
+		yt2Src := &fakePlaybackTrack{name: "yt-2"}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2" {
+					yt2Opens.Add(1)
+					close(prepStarted)
+					select {
+					case <-allowPrepFinish:
+						return yt2Src, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8902)
+		res, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		})
+		if err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+		<-prepStarted
+
+		type skipRes struct {
+			next *QueueTrack
+			err  error
+		}
+		skipCh := make(chan skipRes, 1)
+		go func() {
+			_, next, err := mgr.Skip(ctx, g1)
+			skipCh <- skipRes{next: next, err: err}
+		}()
+
+		select {
+		case <-clearCalled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected ClearSource immediately when Skip occurs during in-flight preparation")
+		}
+
+		close(allowPrepFinish)
+		sr := <-skipCh
+		if sr.err != nil || sr.next == nil || sr.next.ID != res.Tracks[1].ID {
+			t.Fatalf("Skip during in-flight prep = (%+v, %v), want track %d", sr.next, sr.err, res.Tracks[1].ID)
+		}
+		if got := yt2Opens.Load(); got != 1 {
+			t.Fatalf("yt2Opens = %d, want 1 (no duplicate open)", got)
+		}
+	})
+
+	t.Run("eof_consumes_prepared_source", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		var yt2Opens atomic.Int32
+		yt2Src := &fakePlaybackTrack{name: "yt-2"}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2" {
+					yt2Opens.Add(1)
+					return yt2Src, nil
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8903)
+		res, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		})
+		if err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		done := gp.prepDone
+		gp.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+
+		mgr.OnTrackEnded(g1, res.Tracks[0].ID, voice.TrackEndEOF, nil)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := mgr.Snapshot(g1)
+			if snap.Current != nil && snap.Current.ID == res.Tracks[1].ID {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		snap := mgr.Snapshot(g1)
+		if snap.Current == nil || snap.Current.ID != res.Tracks[1].ID {
+			t.Fatalf("expected EOF advancement to yt-2 (%d), got %+v", res.Tracks[1].ID, snap.Current)
+		}
+		if got := yt2Opens.Load(); got != 1 {
+			t.Fatalf("yt2Opens = %d, want 1", got)
+		}
+	})
+
+	t.Run("prep_failed_does_not_retry_on_tail_play_and_falls_back_on_skip", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		var yt2Opens atomic.Int32
+		yt2FallbackSrc := &fakePlaybackTrack{name: "yt-2-fallback"}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2" {
+					if yt2Opens.Add(1) == 1 {
+						return nil, errors.New("transient prep failure")
+					}
+					return yt2FallbackSrc, nil
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8904)
+		res, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		})
+		if err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		done := gp.prepDone
+		gp.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+
+		// Appending to tail must not re-trigger preparation for failed queue[0].
+		if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "https://www.youtube.com/watch?v=yt3", Metadata: audio.TrackMetadata{Provider: "youtube"}}); err != nil {
+			t.Fatalf("Play(tail) error: %v", err)
+		}
+		if got := yt2Opens.Load(); got != 1 {
+			t.Fatalf("yt2Opens after tail Play = %d, want 1", got)
+		}
+
+		// Skip falls back to openTrackBounded for yt-2 and succeeds.
+		_, next, err := mgr.Skip(ctx, g1)
+		if err != nil || next == nil || next.ID != res.Tracks[1].ID {
+			t.Fatalf("Skip fallback = (%+v, %v), want track %d", next, err, res.Tracks[1].ID)
+		}
+		if got := yt2Opens.Load(); got != 2 {
+			t.Fatalf("yt2Opens after Skip fallback = %d, want 2", got)
+		}
+	})
+
+	t.Run("stop_and_shutdown_during_inflight_prep_and_skip_wait", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		prepStarted := make(chan struct{})
+		prepCanceled := make(chan struct{})
+		staleSrc := &fakePlaybackTrack{name: "stale-inflight"}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2" {
+					close(prepStarted)
+					<-ctx.Done()
+					close(prepCanceled)
+					return staleSrc, nil
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8905)
+		if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		}); err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+		<-prepStarted
+
+		skipErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := mgr.Skip(ctx, g1)
+			skipErrCh <- err
+		}()
+
+		// Wait briefly for Skip to enter wait on prepDone, then Stop.
+		time.Sleep(20 * time.Millisecond)
+		if err := mgr.Stop(ctx, g1); err != nil {
+			t.Fatalf("Stop error: %v", err)
+		}
+
+		<-prepCanceled
+		if err := <-skipErrCh; !errors.Is(err, ErrPlaybackResetInProgress) {
+			t.Fatalf("Skip error after Stop = %v, want ErrPlaybackResetInProgress", err)
+		}
+		mgr.prepWG.Wait()
+		if got := staleSrc.closeCount.Load(); got != 1 {
+			t.Fatalf("staleSrc closeCount = %d, want 1", got)
+		}
+
+		// Also verify Shutdown while prepInFlight cancels and drains cleanly.
+		prepStarted2 := make(chan struct{})
+		mgr2, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2b" {
+					close(prepStarted2)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager(2) error: %v", err)
+		}
+		if _, err := mgr2.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1b", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2b", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		}); err != nil {
+			t.Fatalf("PlayBatch(2) error: %v", err)
+		}
+		<-prepStarted2
+		if err := mgr2.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown(inflight) error: %v", err)
+		}
+	})
+
+	t.Run("skip_caller_cancel_after_prep_publishes_closes_prepared_source_once", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		prepStarted := make(chan struct{})
+		allowPrepFinish := make(chan struct{})
+		yt2Src := &fakePlaybackTrack{name: "yt-2-cancel-race"}
+		var setSourceCallsForYT2 atomic.Int32
+
+		vt.setSourceFn = func(_ context.Context, _ snowflake.ID, _ uint64, src audio.TrackSource) error {
+			if src == yt2Src {
+				setSourceCallsForYT2.Add(1)
+			}
+			return nil
+		}
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				if spec.Source == "https://www.youtube.com/watch?v=yt2" {
+					close(prepStarted)
+					select {
+					case <-allowPrepFinish:
+						return yt2Src, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(8906)
+		if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{
+			{Source: "https://www.youtube.com/watch?v=yt1", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+			{Source: "https://www.youtube.com/watch?v=yt2", Metadata: audio.TrackMetadata{Provider: "youtube"}},
+		}); err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+		<-prepStarted
+
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		doneCh := gp.prepDone
+		gp.mu.Unlock()
+
+		skipCtx, skipCancel := context.WithCancel(ctx)
+		var clearOnce sync.Once
+		vt.clearSourceFn = func(context.Context, snowflake.ID) error {
+			// Skip has claimed the in-flight prep. Finish preparation and cancel skipCtx
+			// before Skip enters select, so prepDone and ctx.Done are both ready.
+			clearOnce.Do(func() {
+				close(allowPrepFinish)
+				<-doneCh
+				skipCancel()
+			})
+			return nil
+		}
+
+		_, next, err := mgr.Skip(skipCtx, g1)
+		if !errors.Is(err, context.Canceled) || next != nil {
+			t.Fatalf("Skip = (%+v, %v), want (nil, context.Canceled)", next, err)
+		}
+		if got := yt2Src.closeCount.Load(); got != 1 {
+			t.Fatalf("yt2Src closeCount = %d, want 1", got)
+		}
+		if got := setSourceCallsForYT2.Load(); got != 0 {
+			t.Fatalf("expected yt2Src never installed, got %d SetSourceWithID calls", got)
+		}
+		gp.mu.Lock()
+		state := gp.prepState
+		claimed := gp.prepClaimed
+		res := gp.prepResult
+		gp.mu.Unlock()
+		if state != prepNone || claimed || res != nil {
+			t.Fatalf("expected cleared prep slot, got state=%v claimed=%v res=%+v", state, claimed, res)
+		}
+	})
+}

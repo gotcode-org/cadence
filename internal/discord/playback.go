@@ -375,6 +375,7 @@ type PlaybackManager struct {
 	opWG     sync.WaitGroup
 	workerWG sync.WaitGroup
 	openWG   sync.WaitGroup
+	prepWG   sync.WaitGroup
 }
 
 // NewPlaybackManager constructs an open PlaybackManager.
@@ -607,7 +608,9 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		}
 		gp.queue = append(gp.queue, track)
 		pos := len(gp.queue)
+		prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 		gp.mu.Unlock()
+		closeDetachedPrep(prepCancel, prepSrc)
 		return EnqueueResult{
 			Track:      track,
 			StartedNow: false,
@@ -707,7 +710,9 @@ func (m *PlaybackManager) PlayBatch(ctx context.Context, guildID snowflake.ID, s
 				}
 			}
 			gp.queue = append(gp.queue, tracks...)
+			prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 			gp.mu.Unlock()
+			closeDetachedPrep(prepCancel, prepSrc)
 			return BatchEnqueueResult{
 				Tracks:        tracks,
 				StartedNow:    false,
@@ -837,7 +842,9 @@ func (m *PlaybackManager) startImmediateTrack(ctx context.Context, gp *GuildPlay
 
 	gp.mu.Lock()
 	gp.commitSourceInstallLocked(track, PlaybackPlaying, sourceGen)
+	prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 	gp.mu.Unlock()
+	closeDetachedPrep(prepCancel, prepSrc)
 
 	return EnqueueResult{
 		Track:      track,
@@ -930,7 +937,9 @@ func (m *PlaybackManager) playFromQueueHead(ctx context.Context, gp *GuildPlayba
 		gp.mu.Lock()
 		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
 		pos := len(gp.queue)
+		prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 		gp.mu.Unlock()
+		closeDetachedPrep(prepCancel, prepSrc)
 
 		if cand.ID == submitted.ID {
 			return EnqueueResult{
@@ -992,19 +1001,111 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		if gp.isResetPreempted(myResetGen) {
 			return nil, nil, ErrPlaybackResetInProgress
 		}
-		cand, hasNext := gp.popNextLocked()
-		if !hasNext {
+		popped := gp.popNextForConsumeLocked()
+		if !popped.hasNext {
 			break
 		}
+		cand := popped.track
 		if m.lifecycleCtx.Err() != nil {
+			if popped.prepResult != nil && popped.prepResult.src != nil {
+				_ = popped.prepResult.src.Close()
+			}
+			if popped.prepState == prepInFlight {
+				gp.cancelClaimedPrep(cand.ID)
+			}
 			return nil, nil, ErrPlaybackClosed
 		}
-		src, openErr := m.openTrackBounded(ctx, gp, cand.Spec, myResetGen)
+
+		var (
+			src              audio.TrackSource
+			openErr          error
+			prepHit          bool
+			clearedOldSource bool
+			prepWaitDur      time.Duration
+			openDur          time.Duration
+		)
+
+		switch popped.prepState {
+		case prepReady:
+			if popped.prepResult != nil && popped.prepResult.src != nil {
+				src = popped.prepResult.src
+				prepHit = true
+			}
+		case prepInFlight:
+			// Immediately stop/clear the skipped track before waiting on in-flight preparation.
+			clearErr := m.voice.ClearSource(m.lifecycleCtx, guildID)
+			if clearErr != nil && !isNoSessionErr(clearErr) {
+				gp.cancelClaimedPrep(cand.ID)
+				return nil, nil, clearErr
+			}
+			if isNoSessionErr(clearErr) {
+				gp.cancelClaimedPrep(cand.ID)
+				gp.mu.Lock()
+				gp.clearCurrentLocked(PlaybackIdle)
+				gp.mu.Unlock()
+				return nil, nil, clearErr
+			}
+			clearedOldSource = true
+			prepWaitStart := m.nowFn()
+			select {
+			case <-popped.prepDone:
+				prepWaitDur = m.nowFn().Sub(prepWaitStart)
+			case <-ctx.Done():
+				gp.cancelClaimedPrep(cand.ID)
+				lastOpenErr = ctx.Err()
+			case <-m.lifecycleCtx.Done():
+				gp.cancelClaimedPrep(cand.ID)
+				return nil, nil, ErrPlaybackClosed
+			}
+			if ctx.Err() != nil {
+				gp.cancelClaimedPrep(cand.ID)
+				lastOpenErr = ctx.Err()
+				break
+			}
+			if gp.isResetPreempted(myResetGen) {
+				gp.cancelClaimedPrep(cand.ID)
+				return nil, nil, ErrPlaybackResetInProgress
+			}
+			if res := gp.takeClaimedPrepResult(cand.ID, myResetGen); res != nil {
+				if res.err == nil && res.src != nil {
+					src = res.src
+					prepHit = true
+				} else if res.err != nil {
+					m.logger.Warn("in-flight next-track preparation failed during skip; falling back",
+						slog.Uint64("guild_id", uint64(guildID)),
+						slog.Uint64("track_id", cand.ID),
+						slog.String("track", cand.Spec.DisplayName),
+						slog.Any("err", res.err),
+					)
+				}
+			}
+		case prepFailed:
+			if popped.prepResult != nil && popped.prepResult.err != nil {
+				m.logger.Warn("prepared next track failed earlier; falling back during skip",
+					slog.Uint64("guild_id", uint64(guildID)),
+					slog.Uint64("track_id", cand.ID),
+					slog.String("track", cand.Spec.DisplayName),
+					slog.Any("err", popped.prepResult.err),
+				)
+			}
+		}
+
+		if ctx.Err() != nil {
+			lastOpenErr = ctx.Err()
+			break
+		}
+
+		if src == nil {
+			openStart := m.nowFn()
+			src, openErr = m.openTrackBounded(ctx, gp, cand.Spec, myResetGen)
+			openDur = m.nowFn().Sub(openStart)
+		}
 		if openErr != nil {
 			lastOpenErr = openErr
 			m.logger.Warn("failed to open next queued track during skip",
 				slog.Uint64("guild_id", uint64(guildID)),
 				slog.String("track", cand.Spec.DisplayName),
+				slog.Int64("open_ms", openDur.Milliseconds()),
 				slog.Any("err", openErr),
 			)
 			if errors.Is(openErr, ErrPlaybackClosed) {
@@ -1039,10 +1140,11 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		gp.mu.Unlock()
 
 		installedSrc := wrapSourceWithGen(src, 0, sourceGen)
+		setStart := m.nowFn()
 		if err := m.voice.SetSourceWithID(m.lifecycleCtx, guildID, cand.ID, installedSrc); err != nil {
 			_ = installedSrc.Close()
 			gp.mu.Lock()
-			if isNoSessionErr(err) {
+			if isNoSessionErr(err) || clearedOldSource {
 				gp.clearCurrentLocked(PlaybackIdle)
 			} else if gp.activeSourceGen == sourceGen {
 				if gp.resettingCount == 0 && gp.resetGen == myResetGen &&
@@ -1055,10 +1157,23 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			gp.mu.Unlock()
 			return nil, nil, err
 		}
+		setDur := m.nowFn().Sub(setStart)
 
 		gp.mu.Lock()
 		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
+		prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 		gp.mu.Unlock()
+		closeDetachedPrep(prepCancel, prepSrc)
+
+		m.logger.Info("playback skipped to next track",
+			slog.Uint64("guild_id", uint64(guildID)),
+			slog.Uint64("prev_track_id", skipped.ID),
+			slog.Uint64("track_id", cand.ID),
+			slog.Bool("prep_hit", prepHit),
+			slog.Int64("prep_wait_ms", prepWaitDur.Milliseconds()),
+			slog.Int64("open_ms", openDur.Milliseconds()),
+			slog.Int64("set_source_ms", setDur.Milliseconds()),
+		)
 
 		if wasPaused {
 			if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
@@ -1208,7 +1323,9 @@ func (m *PlaybackManager) Clear(ctx context.Context, guildID snowflake.ID) (int,
 	}
 	cleared := len(gp.queue)
 	gp.queue = nil
+	prepCancel, prepSrc := gp.invalidatePrepLocked()
 	gp.mu.Unlock()
+	closeDetachedPrep(prepCancel, prepSrc)
 	return cleared, nil
 }
 
@@ -1394,6 +1511,15 @@ func (m *PlaybackManager) Shutdown(ctx context.Context) error {
 		m.opWG.Wait()
 		m.workerWG.Wait()
 		m.openWG.Wait()
+		m.prepWG.Wait()
+		m.guilds.Range(func(_, v any) bool {
+			gp := v.(*GuildPlayback)
+			gp.mu.Lock()
+			prepCancel, prepSrc := gp.invalidatePrepLocked()
+			gp.mu.Unlock()
+			closeDetachedPrep(prepCancel, prepSrc)
+			return true
+		})
 		close(drained)
 	}()
 
@@ -1444,6 +1570,161 @@ type GuildPlayback struct {
 	firstFrameSourceGen uint64
 	activeElapsed       time.Duration
 	playingSince        time.Time
+	prepGen             uint64
+	prepState           prepStatus
+	prepTrackID         uint64
+	prepResetGen        uint64
+	prepClaimed         bool
+	prepCancel          context.CancelFunc
+	prepDone            chan struct{}
+	prepResult          *preparedTrack
+}
+
+type prepStatus uint8
+
+const (
+	prepNone prepStatus = iota
+	prepInFlight
+	prepReady
+	prepFailed
+)
+
+type preparedTrack struct {
+	trackID  uint64
+	resetGen uint64
+	src      audio.TrackSource
+	err      error
+}
+
+func closeDetachedPrep(cancel context.CancelFunc, src audio.TrackSource) {
+	if cancel != nil {
+		cancel()
+	}
+	if src != nil {
+		_ = src.Close()
+	}
+}
+
+func (gp *GuildPlayback) invalidatePrepLocked() (context.CancelFunc, audio.TrackSource) {
+	gp.prepGen++
+	cancel := gp.prepCancel
+	gp.prepCancel = nil
+	var src audio.TrackSource
+	if gp.prepResult != nil {
+		src = gp.prepResult.src
+		gp.prepResult.src = nil
+	}
+	gp.prepState = prepNone
+	gp.prepTrackID = 0
+	gp.prepResetGen = 0
+	gp.prepClaimed = false
+	gp.prepDone = nil
+	gp.prepResult = nil
+	return cancel, src
+}
+
+func (gp *GuildPlayback) ensureNextPreparedLocked() (context.CancelFunc, audio.TrackSource) {
+	if gp.mgr.closedAtomic.Load() || gp.mgr.lifecycleCtx.Err() != nil || gp.resettingCount > 0 || gp.current == nil || len(gp.queue) == 0 {
+		if gp.prepState != prepNone {
+			return gp.invalidatePrepLocked()
+		}
+		return nil, nil
+	}
+	next := gp.queue[0]
+	if !isYouTubeTrackSpec(next.Spec) {
+		if gp.prepState != prepNone {
+			return gp.invalidatePrepLocked()
+		}
+		return nil, nil
+	}
+	if gp.prepState != prepNone && gp.prepTrackID == next.ID && gp.prepResetGen == gp.resetGen {
+		return nil, nil
+	}
+	cancelPrev, srcPrev := gp.invalidatePrepLocked()
+	gp.prepGen++
+	myPrepGen := gp.prepGen
+	myResetGen := gp.resetGen
+	myTrackID := next.ID
+	prepCtx, prepCancel := context.WithTimeout(gp.mgr.lifecycleCtx, gp.mgr.openTimeoutForSpec(next.Spec))
+	prepDone := make(chan struct{})
+	gp.prepState = prepInFlight
+	gp.prepTrackID = myTrackID
+	gp.prepResetGen = myResetGen
+	gp.prepClaimed = false
+	gp.prepCancel = prepCancel
+	gp.prepDone = prepDone
+	spec := next.Spec
+	if spec.Startup == nil {
+		spec.Startup = audio.NewStartupTrace("youtube", uint64(gp.guildID), gp.mgr.logger)
+		spec.Startup.SetTrackID(myTrackID)
+	}
+	gp.mgr.prepWG.Add(1)
+	go gp.runPrepare(prepCtx, prepCancel, prepDone, spec, myTrackID, myResetGen, myPrepGen)
+	return cancelPrev, srcPrev
+}
+
+func (gp *GuildPlayback) runPrepare(
+	prepCtx context.Context,
+	prepCancel context.CancelFunc,
+	prepDone chan struct{},
+	spec TrackSpec,
+	trackID uint64,
+	resetGen uint64,
+	prepGen uint64,
+) {
+	defer gp.mgr.prepWG.Done()
+	defer close(prepDone)
+	defer prepCancel()
+
+	src, err := gp.mgr.openTrack(prepCtx, spec)
+
+	gp.mu.Lock()
+	valid := gp.mgr.lifecycleCtx.Err() == nil &&
+		!gp.mgr.closedAtomic.Load() &&
+		gp.resettingCount == 0 &&
+		gp.resetGen == resetGen &&
+		gp.prepGen == prepGen &&
+		gp.prepState == prepInFlight &&
+		gp.prepTrackID == trackID &&
+		(gp.prepClaimed || (len(gp.queue) > 0 && gp.queue[0].ID == trackID))
+
+	if !valid {
+		gp.mu.Unlock()
+		if err == nil && src != nil {
+			_ = src.Close()
+		}
+		return
+	}
+
+	gp.prepCancel = nil
+	if err != nil {
+		gp.prepState = prepFailed
+		gp.prepResult = &preparedTrack{
+			trackID:  trackID,
+			resetGen: resetGen,
+			err:      err,
+		}
+		gp.mu.Unlock()
+		return
+	}
+	if src == nil {
+		gp.prepState = prepFailed
+		gp.prepResult = &preparedTrack{
+			trackID:  trackID,
+			resetGen: resetGen,
+			err:      audio.ErrNilSource,
+		}
+		gp.mu.Unlock()
+		return
+	}
+
+	gp.prepState = prepReady
+	gp.prepResult = &preparedTrack{
+		trackID:  trackID,
+		resetGen: resetGen,
+		src:      src,
+	}
+	gp.mu.Unlock()
 }
 
 func (gp *GuildPlayback) resetProgressLocked() {
@@ -1551,7 +1832,9 @@ func (gp *GuildPlayback) beginReset() context.CancelFunc {
 	gp.resettingCount++
 	cancel := gp.activeOpenCancel
 	gp.activeOpenCancel = nil
+	prepCancel, prepSrc := gp.invalidatePrepLocked()
 	gp.mu.Unlock()
+	closeDetachedPrep(prepCancel, prepSrc)
 	return cancel
 }
 
@@ -1590,16 +1873,121 @@ func (gp *GuildPlayback) unlockOp() {
 	<-gp.opSem
 }
 
-func (gp *GuildPlayback) popNextLocked() (QueueTrack, bool) {
+type poppedTrack struct {
+	track      QueueTrack
+	hasNext    bool
+	prepState  prepStatus
+	prepDone   chan struct{}
+	prepResult *preparedTrack
+}
+
+func (gp *GuildPlayback) popNextForConsumeLocked() poppedTrack {
+	gp.mu.Lock()
+	if len(gp.queue) == 0 {
+		gp.mu.Unlock()
+		return poppedTrack{}
+	}
+	next := gp.queue[0]
+	copy(gp.queue, gp.queue[1:])
+	gp.queue[len(gp.queue)-1] = QueueTrack{}
+	gp.queue = gp.queue[:len(gp.queue)-1]
+
+	if gp.prepState != prepNone && gp.prepTrackID == next.ID && gp.prepResetGen == gp.resetGen {
+		switch gp.prepState {
+		case prepReady, prepFailed:
+			state := gp.prepState
+			res := gp.prepResult
+			gp.prepGen++
+			gp.prepState = prepNone
+			gp.prepTrackID = 0
+			gp.prepResetGen = 0
+			gp.prepClaimed = false
+			gp.prepDone = nil
+			gp.prepResult = nil
+			gp.mu.Unlock()
+			return poppedTrack{
+				track:      next,
+				hasNext:    true,
+				prepState:  state,
+				prepResult: res,
+			}
+		case prepInFlight:
+			gp.prepClaimed = true
+			doneCh := gp.prepDone
+			gp.mu.Unlock()
+			return poppedTrack{
+				track:     next,
+				hasNext:   true,
+				prepState: prepInFlight,
+				prepDone:  doneCh,
+			}
+		}
+	}
+
+	var (
+		prepCancel context.CancelFunc
+		prepSrc    audio.TrackSource
+	)
+	if gp.prepState != prepNone {
+		prepCancel, prepSrc = gp.invalidatePrepLocked()
+	}
+	gp.mu.Unlock()
+	closeDetachedPrep(prepCancel, prepSrc)
+	return poppedTrack{
+		track:   next,
+		hasNext: true,
+	}
+}
+
+func (gp *GuildPlayback) takeClaimedPrepResult(trackID, resetGen uint64) *preparedTrack {
 	gp.mu.Lock()
 	defer gp.mu.Unlock()
+	if gp.prepTrackID != trackID || gp.prepResetGen != resetGen || gp.prepState == prepNone {
+		return nil
+	}
+	res := gp.prepResult
+	gp.prepGen++
+	gp.prepState = prepNone
+	gp.prepTrackID = 0
+	gp.prepResetGen = 0
+	gp.prepClaimed = false
+	gp.prepDone = nil
+	gp.prepResult = nil
+	return res
+}
+
+func (gp *GuildPlayback) cancelClaimedPrep(trackID uint64) {
+	gp.mu.Lock()
+	var (
+		prepCancel context.CancelFunc
+		prepSrc    audio.TrackSource
+	)
+	if gp.prepState != prepNone && gp.prepTrackID == trackID {
+		prepCancel, prepSrc = gp.invalidatePrepLocked()
+	}
+	gp.mu.Unlock()
+	closeDetachedPrep(prepCancel, prepSrc)
+}
+
+func (gp *GuildPlayback) popNextLocked() (QueueTrack, bool) {
+	gp.mu.Lock()
 	if len(gp.queue) == 0 {
+		gp.mu.Unlock()
 		return QueueTrack{}, false
 	}
 	next := gp.queue[0]
 	copy(gp.queue, gp.queue[1:])
 	gp.queue[len(gp.queue)-1] = QueueTrack{}
 	gp.queue = gp.queue[:len(gp.queue)-1]
+	var (
+		prepCancel context.CancelFunc
+		prepSrc    audio.TrackSource
+	)
+	if gp.prepState != prepNone {
+		prepCancel, prepSrc = gp.invalidatePrepLocked()
+	}
+	gp.mu.Unlock()
+	closeDetachedPrep(prepCancel, prepSrc)
 	return next, true
 }
 
@@ -1652,20 +2040,82 @@ func (gp *GuildPlayback) handleTrackEnded() {
 		if gp.isResetPreempted(myResetGen) {
 			return
 		}
-		cand, hasNext := gp.popNextLocked()
-		if !hasNext {
+		popped := gp.popNextForConsumeLocked()
+		if !popped.hasNext {
 			gp.mu.Lock()
 			gp.state = PlaybackIdle
 			gp.mu.Unlock()
 			return
 		}
+		cand := popped.track
 		if gp.mgr.lifecycleCtx.Err() != nil {
+			if popped.prepResult != nil && popped.prepResult.src != nil {
+				_ = popped.prepResult.src.Close()
+			}
+			if popped.prepState == prepInFlight {
+				gp.cancelClaimedPrep(cand.ID)
+			}
 			return
 		}
 		attempts++
-		openStart := gp.mgr.nowFn()
-		src, err := gp.mgr.openTrackBounded(gp.mgr.lifecycleCtx, gp, cand.Spec, myResetGen)
-		openDur := gp.mgr.nowFn().Sub(openStart)
+		var (
+			src         audio.TrackSource
+			err         error
+			prepHit     bool
+			prepWaitDur time.Duration
+			openDur     time.Duration
+		)
+
+		switch popped.prepState {
+		case prepReady:
+			if popped.prepResult != nil && popped.prepResult.src != nil {
+				src = popped.prepResult.src
+				prepHit = true
+			}
+		case prepInFlight:
+			prepWaitStart := gp.mgr.nowFn()
+			select {
+			case <-popped.prepDone:
+				prepWaitDur = gp.mgr.nowFn().Sub(prepWaitStart)
+			case <-gp.mgr.lifecycleCtx.Done():
+				gp.cancelClaimedPrep(cand.ID)
+				return
+			}
+			if gp.isResetPreempted(myResetGen) {
+				gp.cancelClaimedPrep(cand.ID)
+				return
+			}
+			if res := gp.takeClaimedPrepResult(cand.ID, myResetGen); res != nil {
+				if res.err == nil && res.src != nil {
+					src = res.src
+					prepHit = true
+				} else if res.err != nil {
+					gp.mgr.logger.Warn("in-flight next-track preparation failed during advancement; falling back",
+						slog.Uint64("guild_id", uint64(gp.guildID)),
+						slog.Uint64("prev_track_id", ev.trackID),
+						slog.Uint64("track_id", cand.ID),
+						slog.String("track", cand.Spec.DisplayName),
+						slog.Any("err", res.err),
+					)
+				}
+			}
+		case prepFailed:
+			if popped.prepResult != nil && popped.prepResult.err != nil {
+				gp.mgr.logger.Warn("prepared next track failed earlier; falling back during advancement",
+					slog.Uint64("guild_id", uint64(gp.guildID)),
+					slog.Uint64("prev_track_id", ev.trackID),
+					slog.Uint64("track_id", cand.ID),
+					slog.String("track", cand.Spec.DisplayName),
+					slog.Any("err", popped.prepResult.err),
+				)
+			}
+		}
+
+		if src == nil {
+			openStart := gp.mgr.nowFn()
+			src, err = gp.mgr.openTrackBounded(gp.mgr.lifecycleCtx, gp, cand.Spec, myResetGen)
+			openDur = gp.mgr.nowFn().Sub(openStart)
+		}
 		if err != nil {
 			gp.mgr.logger.Warn("failed to open next queued track during advancement",
 				slog.Uint64("guild_id", uint64(gp.guildID)),
@@ -1739,11 +2189,15 @@ func (gp *GuildPlayback) handleTrackEnded() {
 
 		gp.mu.Lock()
 		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
+		prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 		gp.mu.Unlock()
+		closeDetachedPrep(prepCancel, prepSrc)
 		gp.mgr.logger.Info("playback advanced to next track",
 			slog.Uint64("guild_id", uint64(gp.guildID)),
 			slog.Uint64("prev_track_id", ev.trackID),
 			slog.Uint64("track_id", cand.ID),
+			slog.Bool("prep_hit", prepHit),
+			slog.Int64("prep_wait_ms", prepWaitDur.Milliseconds()),
 			slog.Int64("advance_queue_wait_ms", queueWaitDur.Milliseconds()),
 			slog.Int64("advance_open_ms", openDur.Milliseconds()),
 			slog.Int64("set_source_ms", setDur.Milliseconds()),
@@ -1770,6 +2224,9 @@ func (m *PlaybackManager) openTimeoutForSpec(spec TrackSpec) time.Duration {
 }
 
 func (m *PlaybackManager) openTrackBounded(callerCtx context.Context, gp *GuildPlayback, spec TrackSpec, expectedResetGen uint64) (audio.TrackSource, error) {
+	if spec.Startup == nil && isYouTubeTrackSpec(spec) {
+		spec.Startup = audio.NewStartupTrace("youtube", uint64(gp.guildID), m.logger)
+	}
 	if m.lifecycleCtx.Err() != nil {
 		return nil, ErrPlaybackClosed
 	}

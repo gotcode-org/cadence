@@ -600,3 +600,107 @@ func TestStage3CommandPresentations(t *testing.T) {
 		}
 	})
 }
+
+func TestPresentTrackDetailsTitleURLValidation(t *testing.T) {
+	validTrack := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			Source: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			Metadata: audio.TrackMetadata{
+				Title:     "Test Track",
+				Provider:  "youtube",
+				SourceURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			},
+		},
+	}
+	pValid := presentNowPlaying("primary", PlaybackSnapshot{
+		State:   PlaybackPlaying,
+		Current: &validTrack,
+	}, PlaybackContext{})
+	if pValid.TitleURL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("TitleURL = %q, want validated YouTube URL", pValid.TitleURL)
+	}
+	msg := RenderDiscordMessage(pValid, false)
+	if len(msg.Embeds) != 1 || msg.Embeds[0].URL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("expected clickable embed URL, got %+v", msg.Embeds)
+	}
+
+	// Invalid / unsafe SourceURL must not populate TitleURL on ResponsePresentation or plain-text fallback.
+	for _, badURL := range []string{"javascript:alert(1)", "https://user:pass@example.com/a", "file:///etc/passwd", "not a url"} {
+		badTrack := validTrack
+		badTrack.Spec.Metadata.SourceURL = badURL
+		pBad := presentTrackDetails("primary", "Now Playing", ToneSuccess, badTrack, PlaybackContext{}, "", "")
+		if pBad.TitleURL != "" {
+			t.Fatalf("expected empty TitleURL for %q, got %q", badURL, pBad.TitleURL)
+		}
+		if plain := RenderPlainText(pBad); strings.Contains(plain, badURL) {
+			t.Fatalf("plain-text fallback leaked invalid URL %q:\n%s", badURL, plain)
+		}
+	}
+}
+
+func TestFormatProgressBar(t *testing.T) {
+	cases := []struct {
+		name    string
+		elapsed time.Duration
+		total   time.Duration
+		want    string
+	}{
+		{
+			name:    "zero_percent",
+			elapsed: 0,
+			total:   210 * time.Second,
+			want:    "[░░░░░░░░░░] 00:00 / 03:30 (0%) • -03:30",
+		},
+		{
+			name:    "intermediate_50_percent",
+			elapsed: 105 * time.Second,
+			total:   210 * time.Second,
+			want:    "[▓▓▓▓▓░░░░░] 01:45 / 03:30 (50%) • -01:45",
+		},
+		{
+			name:    "complete_100_percent",
+			elapsed: 210 * time.Second,
+			total:   210 * time.Second,
+			want:    "[▓▓▓▓▓▓▓▓▓▓] 03:30 / 03:30 (100%) • -00:00",
+		},
+		{
+			name:    "negative_elapsed_clamped",
+			elapsed: -15 * time.Second,
+			total:   210 * time.Second,
+			want:    "[░░░░░░░░░░] 00:00 / 03:30 (0%) • -03:30",
+		},
+		{
+			name:    "elapsed_beyond_total_clamped",
+			elapsed: 300 * time.Second,
+			total:   210 * time.Second,
+			want:    "[▓▓▓▓▓▓▓▓▓▓] 03:30 / 03:30 (100%) • -00:00",
+		},
+		{
+			name:    "unknown_duration_zero_elapsed",
+			elapsed: 0,
+			total:   0,
+			want:    "00:00 elapsed",
+		},
+		{
+			name:    "unknown_duration_nonzero_elapsed",
+			elapsed: 75 * time.Second,
+			total:   0,
+			want:    "01:15 elapsed",
+		},
+		{
+			name:    "unknown_duration_negative_elapsed_clamped",
+			elapsed: -5 * time.Second,
+			total:   -10 * time.Second,
+			want:    "00:00 elapsed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatProgressBar(tc.elapsed, tc.total); got != tc.want {
+				t.Fatalf("formatProgressBar(%s, %s) = %q, want %q", tc.elapsed, tc.total, got, tc.want)
+			}
+		})
+	}
+}

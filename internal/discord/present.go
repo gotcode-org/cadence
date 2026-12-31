@@ -640,16 +640,60 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 	addField("Status", status, true)
 	addField("Up next", upNext, true)
 
+	titleURL, _ := ValidateMediaURL(t.Spec.Metadata.SourceURL)
+
 	return ResponsePresentation{
 		Tone:        tone,
 		IdentityID:  id,
 		Title:       trackDisplayTitle(t),
-		TitleURL:    t.Spec.Metadata.SourceURL,
+		TitleURL:    titleURL,
 		Description: strings.Join(descParts, "\n\n"),
 		Thumbnail:   t.Spec.Metadata.ArtworkURL,
 		Fields:      fields,
 		Footer:      heading,
 	}
+}
+
+func formatElapsedDuration(d time.Duration) string {
+	if d <= 0 {
+		return "00:00"
+	}
+	return formatTrackDuration(d)
+}
+
+// formatProgressBar renders a compact, mobile-friendly playback progress bar
+// for elapsed/total durations. Negative elapsed values clamp to 0; when total
+// is > 0, elapsed values beyond total clamp to total; when total <= 0, an
+// elapsed-only label is returned.
+func formatProgressBar(elapsed, total time.Duration) string {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if total <= 0 {
+		return fmt.Sprintf("%s elapsed", formatElapsedDuration(elapsed))
+	}
+	if elapsed > total {
+		elapsed = total
+	}
+
+	const barWidth = 10
+	pct := int(elapsed * 100 / total)
+	if pct > 100 {
+		pct = 100
+	}
+	filled := int(elapsed * barWidth / total)
+	if filled > barWidth {
+		filled = barWidth
+	}
+	bar := strings.Repeat("▓", filled) + strings.Repeat("░", barWidth-filled)
+	remaining := total - elapsed
+	return fmt.Sprintf("[%s] %s / %s (%d%%) • -%s",
+		bar,
+		formatElapsedDuration(elapsed),
+		formatElapsedDuration(total),
+		pct,
+		formatElapsedDuration(remaining),
+	)
 }
 
 func presentProviderLabel(provider string) string {

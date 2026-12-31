@@ -288,6 +288,35 @@ type PlaybackVoiceTarget interface {
 	SetPlaybackPaused(ctx context.Context, guildID snowflake.ID, paused bool) error
 }
 
+// PlaybackEventKind identifies the playback transition that triggered OnStateChanged.
+type PlaybackEventKind string
+
+const (
+	PlaybackEventPlay         PlaybackEventKind = "play"
+	PlaybackEventPlayBatch    PlaybackEventKind = "play_batch"
+	PlaybackEventTrackStarted PlaybackEventKind = "track_started"
+	PlaybackEventSkip         PlaybackEventKind = "skip"
+	PlaybackEventPause        PlaybackEventKind = "pause"
+	PlaybackEventResume       PlaybackEventKind = "resume"
+	PlaybackEventClear        PlaybackEventKind = "clear"
+	PlaybackEventStop         PlaybackEventKind = "stop"
+	PlaybackEventForceReset   PlaybackEventKind = "force_reset"
+	PlaybackEventTrackEnded   PlaybackEventKind = "track_ended"
+)
+
+// PlaybackStateEvent describes a playback state transition for a guild.
+type PlaybackStateEvent struct {
+	GuildID snowflake.ID
+	Kind    PlaybackEventKind
+	State   PlaybackState
+	TrackID uint64
+}
+
+// PlaybackStateChangedFunc is invoked outside PlaybackManager and AudioSender locks
+// after a meaningful guild playback state transition. Implementations must be
+// non-blocking and lightweight (for example, signaling a buffered coalescing channel).
+type PlaybackStateChangedFunc func(ev PlaybackStateEvent)
+
 // PlaybackOptions configures a PlaybackManager.
 type PlaybackOptions struct {
 	Voice              PlaybackVoiceTarget
@@ -296,6 +325,7 @@ type PlaybackOptions struct {
 	YouTubeOpenTimeout time.Duration
 	MaxQueueLen        int
 	Logger             *slog.Logger
+	OnStateChanged     PlaybackStateChangedFunc
 
 	nowFn func() time.Time
 }
@@ -358,8 +388,13 @@ type PlaybackManager struct {
 	openTimeout        time.Duration
 	youtubeOpenTimeout time.Duration
 	maxQueueLen        int
-	logger      *slog.Logger
-	nowFn       func() time.Time
+	logger             *slog.Logger
+	onStateChanged     PlaybackStateChangedFunc
+	eventMu            sync.Mutex
+	latestEvents       map[snowflake.ID]PlaybackStateEvent
+	eventWakeCh        chan struct{}
+	eventStopCh        chan struct{}
+	nowFn              func() time.Time
 
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
@@ -376,6 +411,7 @@ type PlaybackManager struct {
 	workerWG sync.WaitGroup
 	openWG   sync.WaitGroup
 	prepWG   sync.WaitGroup
+	eventWG  sync.WaitGroup
 }
 
 // NewPlaybackManager constructs an open PlaybackManager.
@@ -415,17 +451,26 @@ func NewPlaybackManager(opts PlaybackOptions) (*PlaybackManager, error) {
 	}
 
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
-	return &PlaybackManager{
+	mgr := &PlaybackManager{
 		voice:              opts.Voice,
 		openTrack:          openTrack,
 		openTimeout:        openTimeout,
 		youtubeOpenTimeout: ytOpenTimeout,
 		maxQueueLen:        maxLen,
-		logger:          logger,
-		nowFn:           nowFn,
-		lifecycleCtx:    lifecycleCtx,
-		lifecycleCancel: lifecycleCancel,
-	}, nil
+		logger:             logger,
+		onStateChanged:     opts.OnStateChanged,
+		nowFn:              nowFn,
+		lifecycleCtx:       lifecycleCtx,
+		lifecycleCancel:    lifecycleCancel,
+	}
+	if opts.OnStateChanged != nil {
+		mgr.latestEvents = make(map[snowflake.ID]PlaybackStateEvent)
+		mgr.eventWakeCh = make(chan struct{}, 1)
+		mgr.eventStopCh = make(chan struct{})
+		mgr.eventWG.Add(1)
+		go mgr.runObserver()
+	}
+	return mgr, nil
 }
 
 func (m *PlaybackManager) admitOp() (func(), error) {
@@ -478,6 +523,68 @@ func (m *PlaybackManager) lookupGuild(guildID snowflake.ID) (*GuildPlayback, boo
 	return v.(*GuildPlayback), true
 }
 
+func (m *PlaybackManager) runObserver() {
+	defer m.eventWG.Done()
+	for {
+		select {
+		case <-m.eventStopCh:
+			return
+		case <-m.eventWakeCh:
+		}
+		for {
+			if m.closedAtomic.Load() {
+				return
+			}
+			m.eventMu.Lock()
+			if len(m.latestEvents) == 0 {
+				m.eventMu.Unlock()
+				break
+			}
+			batch := m.latestEvents
+			m.latestEvents = make(map[snowflake.ID]PlaybackStateEvent, len(batch))
+			m.eventMu.Unlock()
+
+			for _, ev := range batch {
+				if m.closedAtomic.Load() {
+					return
+				}
+				m.invokeObserver(ev)
+			}
+		}
+	}
+}
+
+func (m *PlaybackManager) invokeObserver(ev PlaybackStateEvent) {
+	defer func() {
+		if r := recover(); r != nil {
+			if m.logger != nil {
+				m.logger.Error("playback state observer panicked",
+					slog.Uint64("guild_id", uint64(ev.GuildID)),
+					slog.String("event", string(ev.Kind)),
+					slog.Any("panic", r),
+				)
+			}
+		}
+	}()
+	m.onStateChanged(ev)
+}
+
+func (m *PlaybackManager) notifyStateChanged(ev PlaybackStateEvent) {
+	if m == nil || m.onStateChanged == nil || m.eventWakeCh == nil || ev.GuildID == 0 {
+		return
+	}
+	if m.closedAtomic.Load() {
+		return
+	}
+	m.eventMu.Lock()
+	m.latestEvents[ev.GuildID] = ev
+	m.eventMu.Unlock()
+	select {
+	case m.eventWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // OnTrackEnded is invoked by AudioSender outside sender locks when an active track ends
 // naturally. It is lock-free and never blocks AudioSender.
 func (m *PlaybackManager) OnTrackEnded(guildID snowflake.ID, trackID uint64, reason voice.TrackEndReason, err error) {
@@ -514,17 +621,18 @@ func (m *PlaybackManager) OnTrackStarted(guildID snowflake.ID, trackID, sourceGe
 	gp := v.(*GuildPlayback)
 	now := m.nowFn()
 	gp.mu.Lock()
-	defer gp.mu.Unlock()
-
 	if sourceGen != gp.activeSourceGen {
+		gp.mu.Unlock()
 		return
 	}
 	matchesCurrent := gp.current != nil && gp.current.ID == trackID
 	matchesPending := gp.pendingTrackID == trackID
 	if !matchesCurrent && !matchesPending {
+		gp.mu.Unlock()
 		return
 	}
 	if gp.firstFrameTrackID == trackID && gp.firstFrameSourceGen == sourceGen {
+		gp.mu.Unlock()
 		return
 	}
 	gp.firstFrameTrackID = trackID
@@ -532,6 +640,14 @@ func (m *PlaybackManager) OnTrackStarted(guildID snowflake.ID, trackID, sourceGe
 	if gp.state == PlaybackPlaying && gp.playingSince.IsZero() {
 		gp.playingSince = now
 	}
+	notifyState := gp.state
+	gp.mu.Unlock()
+	m.notifyStateChanged(PlaybackStateEvent{
+		GuildID: guildID,
+		Kind:    PlaybackEventTrackStarted,
+		State:   notifyState,
+		TrackID: trackID,
+	})
 }
 
 func normalizeTrackSpec(spec TrackSpec) (TrackSpec, error) {
@@ -608,9 +724,17 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		}
 		gp.queue = append(gp.queue, track)
 		pos := len(gp.queue)
+		curID := gp.current.ID
+		curState := gp.state
 		prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 		gp.mu.Unlock()
 		closeDetachedPrep(prepCancel, prepSrc)
+		m.notifyStateChanged(PlaybackStateEvent{
+			GuildID: guildID,
+			Kind:    PlaybackEventPlay,
+			State:   curState,
+			TrackID: curID,
+		})
 		return EnqueueResult{
 			Track:      track,
 			StartedNow: false,
@@ -640,10 +764,28 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 	}
 
 	if hasQueued {
-		return m.playFromQueueHead(ctx, gp, guildID, track, myResetGen)
+		res, err := m.playFromQueueHead(ctx, gp, guildID, track, myResetGen)
+		if err == nil {
+			m.notifyStateChanged(PlaybackStateEvent{
+				GuildID: guildID,
+				Kind:    PlaybackEventPlay,
+				State:   PlaybackPlaying,
+				TrackID: res.Track.ID,
+			})
+		}
+		return res, err
 	}
 
-	return m.startImmediateTrack(ctx, gp, guildID, track, myResetGen)
+	res, err := m.startImmediateTrack(ctx, gp, guildID, track, myResetGen)
+	if err == nil {
+		m.notifyStateChanged(PlaybackStateEvent{
+			GuildID: guildID,
+			Kind:    PlaybackEventPlay,
+			State:   PlaybackPlaying,
+			TrackID: res.Track.ID,
+		})
+	}
+	return res, err
 }
 
 // PlayBatch atomically validates and admits specs in order for guildID.
@@ -710,9 +852,17 @@ func (m *PlaybackManager) PlayBatch(ctx context.Context, guildID snowflake.ID, s
 				}
 			}
 			gp.queue = append(gp.queue, tracks...)
+			curID := gp.current.ID
+			curState := gp.state
 			prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 			gp.mu.Unlock()
 			closeDetachedPrep(prepCancel, prepSrc)
+			m.notifyStateChanged(PlaybackStateEvent{
+				GuildID: guildID,
+				Kind:    PlaybackEventPlayBatch,
+				State:   curState,
+				TrackID: curID,
+			})
 			return BatchEnqueueResult{
 				Tracks:        tracks,
 				StartedNow:    false,
@@ -763,6 +913,12 @@ func (m *PlaybackManager) PlayBatch(ctx context.Context, guildID snowflake.ID, s
 			if err != nil {
 				return BatchEnqueueResult{}, err
 			}
+			m.notifyStateChanged(PlaybackStateEvent{
+				GuildID: guildID,
+				Kind:    PlaybackEventPlayBatch,
+				State:   PlaybackPlaying,
+				TrackID: res.Track.ID,
+			})
 			return BatchEnqueueResult{
 				Tracks:        tracks,
 				StartedNow:    res.StartedNow && res.Track.ID == tracks[0].ID,
@@ -782,6 +938,11 @@ func (m *PlaybackManager) PlayBatch(ctx context.Context, guildID snowflake.ID, s
 				gp.mu.Lock()
 				gp.state = PlaybackIdle
 				gp.mu.Unlock()
+				m.notifyStateChanged(PlaybackStateEvent{
+					GuildID: guildID,
+					Kind:    PlaybackEventPlayBatch,
+					State:   PlaybackIdle,
+				})
 				return BatchEnqueueResult{
 					Tracks:        tracks,
 					StartedNow:    false,
@@ -790,6 +951,12 @@ func (m *PlaybackManager) PlayBatch(ctx context.Context, guildID snowflake.ID, s
 			}
 			return BatchEnqueueResult{}, err
 		}
+		m.notifyStateChanged(PlaybackStateEvent{
+			GuildID: guildID,
+			Kind:    PlaybackEventPlayBatch,
+			State:   PlaybackPlaying,
+			TrackID: res.Track.ID,
+		})
 		return BatchEnqueueResult{
 			Tracks:        tracks,
 			StartedNow:    res.StartedNow,
@@ -1043,6 +1210,11 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 				gp.mu.Lock()
 				gp.clearCurrentLocked(PlaybackIdle)
 				gp.mu.Unlock()
+				m.notifyStateChanged(PlaybackStateEvent{
+					GuildID: guildID,
+					Kind:    PlaybackEventSkip,
+					State:   PlaybackIdle,
+				})
 				return nil, nil, clearErr
 			}
 			clearedOldSource = true
@@ -1146,6 +1318,13 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			gp.mu.Lock()
 			if isNoSessionErr(err) || clearedOldSource {
 				gp.clearCurrentLocked(PlaybackIdle)
+				gp.mu.Unlock()
+				m.notifyStateChanged(PlaybackStateEvent{
+					GuildID: guildID,
+					Kind:    PlaybackEventSkip,
+					State:   PlaybackIdle,
+				})
+				return nil, nil, err
 			} else if gp.activeSourceGen == sourceGen {
 				if gp.resettingCount == 0 && gp.resetGen == myResetGen &&
 					prevProgress.trackID != 0 && gp.current != nil && gp.current.ID == prevProgress.trackID {
@@ -1181,11 +1360,23 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 				gp.state = PlaybackPaused
 				gp.freezeProgressLocked(m.nowFn())
 				gp.mu.Unlock()
+				m.notifyStateChanged(PlaybackStateEvent{
+					GuildID: guildID,
+					Kind:    PlaybackEventSkip,
+					State:   PlaybackPaused,
+					TrackID: cand.ID,
+				})
 				nextCopy := copyTrack(&cand)
 				return skipped, nextCopy, err
 			}
 		}
 
+		m.notifyStateChanged(PlaybackStateEvent{
+			GuildID: guildID,
+			Kind:    PlaybackEventSkip,
+			State:   PlaybackPlaying,
+			TrackID: cand.ID,
+		})
 		return skipped, copyTrack(&cand), nil
 	}
 
@@ -1199,6 +1390,11 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			gp.mu.Lock()
 			gp.clearCurrentLocked(PlaybackPaused)
 			gp.mu.Unlock()
+			m.notifyStateChanged(PlaybackStateEvent{
+				GuildID: guildID,
+				Kind:    PlaybackEventSkip,
+				State:   PlaybackPaused,
+			})
 			return skipped, nil, errors.Join(unpauseErr, lastOpenErr)
 		}
 	}
@@ -1206,6 +1402,11 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 	gp.mu.Lock()
 	gp.clearCurrentLocked(PlaybackIdle)
 	gp.mu.Unlock()
+	m.notifyStateChanged(PlaybackStateEvent{
+		GuildID: guildID,
+		Kind:    PlaybackEventSkip,
+		State:   PlaybackIdle,
+	})
 	return skipped, nil, lastOpenErr
 }
 
@@ -1248,7 +1449,17 @@ func (m *PlaybackManager) Pause(ctx context.Context, guildID snowflake.ID) (bool
 	gp.mu.Lock()
 	gp.state = PlaybackPaused
 	gp.freezeProgressLocked(m.nowFn())
+	var curID uint64
+	if gp.current != nil {
+		curID = gp.current.ID
+	}
 	gp.mu.Unlock()
+	m.notifyStateChanged(PlaybackStateEvent{
+		GuildID: guildID,
+		Kind:    PlaybackEventPause,
+		State:   PlaybackPaused,
+		TrackID: curID,
+	})
 	return true, nil
 }
 
@@ -1291,7 +1502,17 @@ func (m *PlaybackManager) Resume(ctx context.Context, guildID snowflake.ID) (boo
 	gp.mu.Lock()
 	gp.state = PlaybackPlaying
 	gp.resumeProgressLocked(m.nowFn())
+	var curID uint64
+	if gp.current != nil {
+		curID = gp.current.ID
+	}
 	gp.mu.Unlock()
+	m.notifyStateChanged(PlaybackStateEvent{
+		GuildID: guildID,
+		Kind:    PlaybackEventResume,
+		State:   PlaybackPlaying,
+		TrackID: curID,
+	})
 	return true, nil
 }
 
@@ -1323,9 +1544,22 @@ func (m *PlaybackManager) Clear(ctx context.Context, guildID snowflake.ID) (int,
 	}
 	cleared := len(gp.queue)
 	gp.queue = nil
+	curState := gp.state
+	var curID uint64
+	if gp.current != nil {
+		curID = gp.current.ID
+	}
 	prepCancel, prepSrc := gp.invalidatePrepLocked()
 	gp.mu.Unlock()
 	closeDetachedPrep(prepCancel, prepSrc)
+	if cleared > 0 {
+		m.notifyStateChanged(PlaybackStateEvent{
+			GuildID: guildID,
+			Kind:    PlaybackEventClear,
+			State:   curState,
+			TrackID: curID,
+		})
+	}
 	return cleared, nil
 }
 
@@ -1371,6 +1605,7 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 	defer gp.unlockOp()
 
 	gp.mu.Lock()
+	hadQueue := len(gp.queue) > 0
 	gp.queue = nil
 	wasPaused := gp.state == PlaybackPaused
 	hasCurrent := gp.current != nil
@@ -1384,6 +1619,13 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 			gp.mu.Lock()
 			gp.state = PlaybackIdle
 			gp.mu.Unlock()
+		}
+		if hadQueue || wasPaused {
+			m.notifyStateChanged(PlaybackStateEvent{
+				GuildID: guildID,
+				Kind:    PlaybackEventStop,
+				State:   PlaybackIdle,
+			})
 		}
 		return nil
 	}
@@ -1405,6 +1647,11 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 	gp.mu.Lock()
 	gp.clearCurrentLocked(PlaybackIdle)
 	gp.mu.Unlock()
+	m.notifyStateChanged(PlaybackStateEvent{
+		GuildID: guildID,
+		Kind:    PlaybackEventStop,
+		State:   PlaybackIdle,
+	})
 	return nil
 }
 
@@ -1439,6 +1686,11 @@ func (m *PlaybackManager) ForceResetGuild(ctx context.Context, guildID snowflake
 	gp.queue = nil
 	gp.clearCurrentLocked(PlaybackIdle)
 	gp.mu.Unlock()
+	m.notifyStateChanged(PlaybackStateEvent{
+		GuildID: guildID,
+		Kind:    PlaybackEventForceReset,
+		State:   PlaybackIdle,
+	})
 	return nil
 }
 
@@ -1504,6 +1756,9 @@ func (m *PlaybackManager) Shutdown(ctx context.Context) error {
 	m.closedAtomic.Store(true)
 	m.shutdownDone = done
 	m.lifecycleCancel()
+	if m.eventStopCh != nil {
+		close(m.eventStopCh)
+	}
 	m.mu.Unlock()
 
 	drained := make(chan struct{})
@@ -1520,6 +1775,7 @@ func (m *PlaybackManager) Shutdown(ctx context.Context) error {
 			closeDetachedPrep(prepCancel, prepSrc)
 			return true
 		})
+		m.eventWG.Wait()
 		close(drained)
 	}()
 
@@ -2045,6 +2301,11 @@ func (gp *GuildPlayback) handleTrackEnded() {
 			gp.mu.Lock()
 			gp.state = PlaybackIdle
 			gp.mu.Unlock()
+			gp.mgr.notifyStateChanged(PlaybackStateEvent{
+				GuildID: gp.guildID,
+				Kind:    PlaybackEventTrackEnded,
+				State:   PlaybackIdle,
+			})
 			return
 		}
 		cand := popped.track
@@ -2135,6 +2396,11 @@ func (gp *GuildPlayback) handleTrackEnded() {
 				gp.mu.Lock()
 				gp.state = PlaybackIdle
 				gp.mu.Unlock()
+				gp.mgr.notifyStateChanged(PlaybackStateEvent{
+					GuildID: gp.guildID,
+					Kind:    PlaybackEventTrackEnded,
+					State:   PlaybackIdle,
+				})
 				return
 			}
 			continue
@@ -2182,6 +2448,11 @@ func (gp *GuildPlayback) handleTrackEnded() {
 				gp.mu.Lock()
 				gp.state = PlaybackIdle
 				gp.mu.Unlock()
+				gp.mgr.notifyStateChanged(PlaybackStateEvent{
+					GuildID: gp.guildID,
+					Kind:    PlaybackEventTrackEnded,
+					State:   PlaybackIdle,
+				})
 				return
 			}
 			continue
@@ -2203,6 +2474,12 @@ func (gp *GuildPlayback) handleTrackEnded() {
 			slog.Int64("set_source_ms", setDur.Milliseconds()),
 			slog.Int("attempts", attempts),
 		)
+		gp.mgr.notifyStateChanged(PlaybackStateEvent{
+			GuildID: gp.guildID,
+			Kind:    PlaybackEventTrackEnded,
+			State:   PlaybackPlaying,
+			TrackID: cand.ID,
+		})
 		return
 	}
 }

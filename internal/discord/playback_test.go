@@ -3334,3 +3334,550 @@ func TestPlaybackManagerPreparationSkipAndEOFConsumption(t *testing.T) {
 		}
 	})
 }
+
+func TestPlaybackManagerOnStateChangedObserver(t *testing.T) {
+	t.Run("all_transitions_and_outside_locks_and_coalescing", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		var (
+			mu     sync.Mutex
+			events []PlaybackStateEvent
+		)
+		coalesceCh := make(chan struct{}, 1)
+		var mgr *PlaybackManager
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(ev PlaybackStateEvent) {
+				// Must be safe to acquire gp.mu via Snapshot inside the callback (proves no lock held).
+				_ = mgr.Snapshot(ev.GuildID)
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+				// Coalescing buffered signal pattern.
+				select {
+				case coalesceCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(9101)
+
+		// 1. Play
+		r1, err := mgr.Play(ctx, g1, TrackSpec{Source: "t1.mp3"})
+		if err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		<-coalesceCh
+		// 2. OnTrackStarted (first frame) - repeated call with same sourceGen must not duplicate.
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		sg1 := gp.activeSourceGen
+		gp.mu.Unlock()
+		mgr.OnTrackStarted(g1, r1.Track.ID, sg1)
+		mgr.OnTrackStarted(g1, r1.Track.ID, sg1)
+		<-coalesceCh
+
+		// 3. PlayBatch
+		rBatch, err := mgr.PlayBatch(ctx, g1, []TrackSpec{{Source: "t2.mp3"}, {Source: "t3.mp3"}, {Source: "t4.mp3"}})
+		if err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+		<-coalesceCh
+		// 4. Pause & Resume
+		if changed, err := mgr.Pause(ctx, g1); err != nil || !changed {
+			t.Fatalf("Pause = (%v, %v)", changed, err)
+		}
+		<-coalesceCh
+		if changed, err := mgr.Resume(ctx, g1); err != nil || !changed {
+			t.Fatalf("Resume = (%v, %v)", changed, err)
+		}
+		<-coalesceCh
+		// 5. Skip
+		if _, _, err := mgr.Skip(ctx, g1); err != nil {
+			t.Fatalf("Skip error: %v", err)
+		}
+		<-coalesceCh
+		// 6. OnTrackEnded -> handleTrackEnded advances to t3.mp3
+		mgr.OnTrackEnded(g1, rBatch.Tracks[0].ID, voice.TrackEndEOF, nil)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := mgr.Snapshot(g1)
+			if snap.Current != nil && snap.Current.ID == rBatch.Tracks[1].ID {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		<-coalesceCh
+		// 7. Clear remaining t4.mp3
+		if cleared, err := mgr.Clear(ctx, g1); err != nil || cleared != 1 {
+			t.Fatalf("Clear = (%d, %v), want (1, nil)", cleared, err)
+		}
+		<-coalesceCh
+		// 8. Stop
+		if err := mgr.Stop(ctx, g1); err != nil {
+			t.Fatalf("Stop error: %v", err)
+		}
+		<-coalesceCh
+		// 9. ForceResetGuild
+		if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "t5.mp3"}); err != nil {
+			t.Fatalf("Play(t5) error: %v", err)
+		}
+		<-coalesceCh
+		if err := mgr.ForceResetGuild(ctx, g1); err != nil {
+			t.Fatalf("ForceResetGuild error: %v", err)
+		}
+		<-coalesceCh
+		if err := mgr.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+
+		mu.Lock()
+		got := append([]PlaybackStateEvent(nil), events...)
+		mu.Unlock()
+
+		wantKinds := []PlaybackEventKind{
+			PlaybackEventPlay,
+			PlaybackEventTrackStarted,
+			PlaybackEventPlayBatch,
+			PlaybackEventPause,
+			PlaybackEventResume,
+			PlaybackEventSkip,
+			PlaybackEventTrackEnded,
+			PlaybackEventClear,
+			PlaybackEventStop,
+			PlaybackEventPlay,
+			PlaybackEventForceReset,
+		}
+		if len(got) != len(wantKinds) {
+			t.Fatalf("event count = %d, want %d; got=%+v", len(got), len(wantKinds), got)
+		}
+		for i, want := range wantKinds {
+			if got[i].Kind != want {
+				t.Fatalf("event[%d].Kind = %q, want %q (all=%+v)", i, got[i].Kind, want, got)
+			}
+		}
+	})
+
+	t.Run("panic_in_callback_is_recovered_and_does_not_destabilize", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		var calls atomic.Int32
+		done2 := make(chan struct{})
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(PlaybackStateEvent) {
+				if calls.Add(1) == 2 {
+					close(done2)
+				}
+				panic("observer boom")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(9102)
+		if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "p1.mp3"}); err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		// Wait briefly for Play callback so Play and Stop don't coalesce into 1 call.
+		deadline := time.Now().Add(2 * time.Second)
+		for calls.Load() < 1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if err := mgr.Stop(ctx, g1); err != nil {
+			t.Fatalf("Stop error: %v", err)
+		}
+		select {
+		case <-done2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second panic-recovered callback")
+		}
+		if err := mgr.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("callback calls = %d, want 2", got)
+		}
+		if snap := mgr.Snapshot(g1); snap.State != PlaybackIdle {
+			t.Fatalf("expected PlaybackIdle after Stop despite callback panic, got %+v", snap)
+		}
+	})
+
+	t.Run("blocked_observer_coalesces_over_64_events_and_delivers_final_event", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		observerEntered := make(chan struct{})
+		releaseObserver := make(chan struct{})
+		finalPauseSeen := make(chan struct{})
+		var (
+			observed atomic.Int32
+			mu       sync.Mutex
+			seen     []PlaybackStateEvent
+		)
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(ev PlaybackStateEvent) {
+				n := observed.Add(1)
+				mu.Lock()
+				seen = append(seen, ev)
+				mu.Unlock()
+				if n == 1 {
+					close(observerEntered)
+					<-releaseObserver
+					return
+				}
+				if ev.Kind == PlaybackEventPause && ev.State == PlaybackPaused {
+					select {
+					case <-finalPauseSeen:
+					default:
+						close(finalPauseSeen)
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(9103)
+		r1, err := mgr.Play(ctx, g1, TrackSpec{Source: "b1.mp3"})
+		if err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		<-observerEntered
+
+		// Observer is blocked. Send >64 events (OnTrackStarted + 80 Pause/Resume + final Pause)
+		// followed by no further events. Must not block AudioSender or playback ops.
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		sg1 := gp.activeSourceGen
+		gp.mu.Unlock()
+
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			mgr.OnTrackStarted(g1, r1.Track.ID, sg1)
+			for i := 0; i < 80; i++ {
+				if _, err := mgr.Pause(ctx, g1); err != nil {
+					t.Errorf("Pause(%d) error: %v", i, err)
+					return
+				}
+				if _, err := mgr.Resume(ctx, g1); err != nil {
+					t.Errorf("Resume(%d) error: %v", i, err)
+					return
+				}
+			}
+			if _, err := mgr.Pause(ctx, g1); err != nil {
+				t.Errorf("final Pause error: %v", err)
+			}
+		}()
+
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			close(releaseObserver)
+			t.Fatal("blocked observer stalled AudioSender/OnTrackStarted or playback operations")
+		}
+
+		close(releaseObserver)
+		select {
+		case <-finalPauseSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("final Pause event was lost after >64 coalesced events")
+		}
+		if err := mgr.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+		if got := observed.Load(); got != 2 {
+			t.Fatalf("expected 2 coalesced callbacks (initial Play + final Pause), got %d (seen=%+v)", got, seen)
+		}
+	})
+
+	t.Run("observer_reentrancy_does_not_deadlock", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		pausedDone := make(chan struct{})
+		var mgr *PlaybackManager
+		var pauseOnce sync.Once
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(ev PlaybackStateEvent) {
+				if ev.Kind == PlaybackEventPlay {
+					pauseOnce.Do(func() {
+						if _, err := mgr.Pause(context.Background(), ev.GuildID); err != nil {
+							t.Errorf("reentrant Pause error: %v", err)
+						}
+						close(pausedDone)
+					})
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		const g1 = snowflake.ID(9104)
+		if _, err := mgr.Play(context.Background(), g1, TrackSpec{Source: "re1.mp3"}); err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		select {
+		case <-pausedDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reentrant Pause from observer timed out")
+		}
+		if snap := mgr.Snapshot(g1); snap.State != PlaybackPaused {
+			t.Fatalf("expected PlaybackPaused after reentrant Pause, got %+v", snap)
+		}
+	})
+
+	t.Run("skip_error_paths_emit_state_notifications", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		var (
+			mu     sync.Mutex
+			events []PlaybackStateEvent
+		)
+		skipCh := make(chan PlaybackStateEvent, 4)
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(ev PlaybackStateEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+				if ev.Kind == PlaybackEventSkip {
+					skipCh <- ev
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+
+		ctx := context.Background()
+		const g1 = snowflake.ID(9105)
+		// 1. SetSourceWithID ErrSessionNotFound clears current -> PlaybackEventSkip(PlaybackIdle).
+		if _, err := mgr.PlayBatch(ctx, g1, []TrackSpec{{Source: "s1.mp3"}, {Source: "s2.mp3"}}); err != nil {
+			t.Fatalf("PlayBatch error: %v", err)
+		}
+		vt.mu.Lock()
+		vt.setSourceErr = voice.ErrSessionNotFound
+		vt.mu.Unlock()
+		if _, _, err := mgr.Skip(ctx, g1); !errors.Is(err, voice.ErrSessionNotFound) {
+			t.Fatalf("Skip(ErrSessionNotFound) = %v, want voice.ErrSessionNotFound", err)
+		}
+		skip1 := <-skipCh
+		vt.mu.Lock()
+		vt.setSourceErr = nil
+		vt.mu.Unlock()
+
+		// 2. Paused empty-queue Skip with SetPlaybackPaused error -> PlaybackEventSkip(PlaybackPaused).
+		if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "s3.mp3"}); err != nil {
+			t.Fatalf("Play(s3) error: %v", err)
+		}
+		if _, err := mgr.Pause(ctx, g1); err != nil {
+			t.Fatalf("Pause error: %v", err)
+		}
+		vt.mu.Lock()
+		vt.setPausedErr = errors.New("unpause failed")
+		vt.mu.Unlock()
+		if _, _, err := mgr.Skip(ctx, g1); err == nil {
+			t.Fatal("expected Skip error when unpause fails")
+		}
+		skip2 := <-skipCh
+
+		if err := mgr.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+
+		if skip1.State != PlaybackIdle || skip2.State != PlaybackPaused {
+			t.Fatalf("unexpected skip error-path events: skip1=%+v skip2=%+v", skip1, skip2)
+		}
+	})
+
+	t.Run("multiple_guilds_retain_independent_latest_events", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		blockFirst := make(chan struct{})
+		enteredFirst := make(chan struct{})
+		bothDone := make(chan struct{})
+		var (
+			mu     sync.Mutex
+			latest = make(map[snowflake.ID]PlaybackStateEvent)
+			calls  atomic.Int32
+		)
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(ev PlaybackStateEvent) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(enteredFirst)
+					<-blockFirst
+				}
+				mu.Lock()
+				latest[ev.GuildID] = ev
+				_, ok1 := latest[snowflake.ID(9106)]
+				_, ok2 := latest[snowflake.ID(9107)]
+				_, ok3 := latest[snowflake.ID(9108)]
+				mu.Unlock()
+				if ok1 && ok2 && ok3 {
+					select {
+					case <-bothDone:
+					default:
+						close(bothDone)
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		const g1, g2, g3 = snowflake.ID(9106), snowflake.ID(9107), snowflake.ID(9108)
+		if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "g1.mp3"}); err != nil {
+			t.Fatalf("Play(g1) error: %v", err)
+		}
+		<-enteredFirst
+
+		if _, err := mgr.Play(ctx, g2, TrackSpec{Source: "g2.mp3"}); err != nil {
+			t.Fatalf("Play(g2) error: %v", err)
+		}
+		if _, err := mgr.Pause(ctx, g2); err != nil {
+			t.Fatalf("Pause(g2) error: %v", err)
+		}
+		if _, err := mgr.Play(ctx, g3, TrackSpec{Source: "g3.mp3"}); err != nil {
+			t.Fatalf("Play(g3) error: %v", err)
+		}
+		if err := mgr.Stop(ctx, g3); err != nil {
+			t.Fatalf("Stop(g3) error: %v", err)
+		}
+
+		close(blockFirst)
+		select {
+		case <-bothDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for multi-guild coalesced events")
+		}
+
+		mu.Lock()
+		ev2 := latest[g2]
+		ev3 := latest[g3]
+		mu.Unlock()
+		if ev2.Kind != PlaybackEventPause || ev2.State != PlaybackPaused {
+			t.Fatalf("g2 latest = %+v, want Pause/Paused", ev2)
+		}
+		if ev3.Kind != PlaybackEventStop || ev3.State != PlaybackIdle {
+			t.Fatalf("g3 latest = %+v, want Stop/Idle", ev3)
+		}
+	})
+
+	t.Run("shutdown_with_blocked_observer_times_out_then_exits_cleanly", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(PlaybackStateEvent) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+
+		const g1 = snowflake.ID(9109)
+		if _, err := mgr.Play(context.Background(), g1, TrackSpec{Source: "s1.mp3"}); err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		<-entered
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		if err := mgr.Shutdown(shortCtx); !errors.Is(err, ErrPlaybackTimeout) {
+			close(release)
+			t.Fatalf("Shutdown(shortCtx) = %v, want ErrPlaybackTimeout", err)
+		}
+
+		// After unblocking, runObserver must exit cleanly and not invoke stale callbacks.
+		close(release)
+		mgr.eventWG.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected 1 callback call (no stale callbacks after Shutdown), got %d", got)
+		}
+	})
+
+	t.Run("concurrent_shutdown_and_on_track_started_race_safe", func(t *testing.T) {
+		vt := newFakeVoiceTarget()
+		mgr, err := NewPlaybackManager(PlaybackOptions{
+			Voice: vt,
+			OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+				return &fakePlaybackTrack{name: spec.Source}, nil
+			},
+			OnStateChanged: func(PlaybackStateEvent) {},
+		})
+		if err != nil {
+			t.Fatalf("NewPlaybackManager error: %v", err)
+		}
+
+		const g1 = snowflake.ID(9110)
+		r1, err := mgr.Play(context.Background(), g1, TrackSpec{Source: "r1.mp3"})
+		if err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		gp, _ := mgr.lookupGuild(g1)
+		gp.mu.Lock()
+		sg1 := gp.activeSourceGen
+		gp.mu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				mgr.OnTrackStarted(g1, r1.Track.ID, sg1)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = mgr.Shutdown(context.Background())
+		}()
+		wg.Wait()
+		mgr.eventWG.Wait()
+	})
+}

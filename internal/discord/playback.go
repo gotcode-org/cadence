@@ -35,7 +35,7 @@ import (
 
 const (
 	// DefaultMaxQueueLen is the default maximum number of pending tracks per guild.
-	DefaultMaxQueueLen = 100
+	DefaultMaxQueueLen = 8000
 	// DefaultTrackOpenTimeout bounds how long a single TrackOpener invocation may take.
 	DefaultTrackOpenTimeout = 10 * time.Second
 )
@@ -157,6 +157,13 @@ type EnqueueResult struct {
 	Track      QueueTrack
 	StartedNow bool
 	Position   int
+}
+
+// BatchEnqueueResult describes the outcome of PlaybackManager.PlayBatch.
+type BatchEnqueueResult struct {
+	Tracks        []QueueTrack
+	StartedNow    bool
+	FirstPosition int
 }
 
 // PlaybackVoiceTarget abstracts the per-guild voice operations required by PlaybackManager.
@@ -327,14 +334,9 @@ func (m *PlaybackManager) OnTrackEnded(guildID snowflake.ID, trackID uint64, rea
 	}
 }
 
-// Play starts spec immediately if the guild is idle (clearing any stale pause), or
-// appends spec to the guild's pending FIFO queue up to MaxQueueLen.
-func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec TrackSpec) (EnqueueResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if guildID == 0 || strings.TrimSpace(spec.Source) == "" {
-		return EnqueueResult{}, ErrInvalidTrack
+func normalizeTrackSpec(spec TrackSpec) (TrackSpec, error) {
+	if strings.TrimSpace(spec.Source) == "" {
+		return TrackSpec{}, ErrInvalidTrack
 	}
 	if strings.TrimSpace(spec.DisplayName) == "" {
 		if title := strings.TrimSpace(spec.Metadata.Title); title != "" {
@@ -345,6 +347,24 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 	}
 	if strings.TrimSpace(spec.Metadata.Title) == "" {
 		spec.Metadata.Title = spec.DisplayName
+	}
+	spec.RequestedByName = strings.TrimSpace(spec.RequestedByName)
+	return spec, nil
+}
+
+// Play starts spec immediately if the guild is idle (clearing any stale pause), or
+// appends spec to the guild's pending FIFO queue up to MaxQueueLen.
+func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec TrackSpec) (EnqueueResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if guildID == 0 {
+		return EnqueueResult{}, ErrInvalidTrack
+	}
+	var err error
+	spec, err = normalizeTrackSpec(spec)
+	if err != nil {
+		return EnqueueResult{}, err
 	}
 
 	doneOp, err := m.admitOp()
@@ -418,6 +438,160 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		return m.playFromQueueHead(ctx, gp, guildID, track, myResetGen)
 	}
 
+	return m.startImmediateTrack(ctx, gp, guildID, track, myResetGen)
+}
+
+// PlayBatch atomically validates and admits specs in order for guildID.
+// If the guild is idle with an empty queue, specs[0] starts immediately and specs[1:]
+// are queued; otherwise all specs are appended to the queue. If capacity is insufficient,
+// ErrQueueFull is returned without modifying the current track or queue.
+func (m *PlaybackManager) PlayBatch(ctx context.Context, guildID snowflake.ID, specs []TrackSpec) (BatchEnqueueResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if guildID == 0 || len(specs) == 0 {
+		return BatchEnqueueResult{}, ErrInvalidTrack
+	}
+	normalized := make([]TrackSpec, len(specs))
+	for i := range specs {
+		norm, err := normalizeTrackSpec(specs[i])
+		if err != nil {
+			return BatchEnqueueResult{}, err
+		}
+		normalized[i] = norm
+	}
+
+	doneOp, err := m.admitOp()
+	if err != nil {
+		return BatchEnqueueResult{}, err
+	}
+	defer doneOp()
+
+	gp, err := m.getOrCreateGuild(guildID)
+	if err != nil {
+		return BatchEnqueueResult{}, err
+	}
+	if gp.isResetting() {
+		return BatchEnqueueResult{}, ErrPlaybackResetInProgress
+	}
+	if err := gp.lockOp(ctx); err != nil {
+		return BatchEnqueueResult{}, err
+	}
+	defer gp.unlockOp()
+
+	for {
+		gp.mu.Lock()
+		if gp.resettingCount > 0 {
+			gp.mu.Unlock()
+			return BatchEnqueueResult{}, ErrPlaybackResetInProgress
+		}
+		myResetGen := gp.resetGen
+
+		if gp.current != nil {
+			if len(gp.queue)+len(normalized) > m.maxQueueLen {
+				gp.mu.Unlock()
+				return BatchEnqueueResult{}, ErrQueueFull
+			}
+			now := m.nowFn()
+			tracks := make([]QueueTrack, len(normalized))
+			firstPos := len(gp.queue) + 1
+			for i, s := range normalized {
+				gp.nextTrackID++
+				tracks[i] = QueueTrack{
+					ID:              gp.nextTrackID,
+					Spec:            s,
+					RequestedByName: s.RequestedByName,
+					RequestedAt:     now,
+				}
+			}
+			gp.queue = append(gp.queue, tracks...)
+			gp.mu.Unlock()
+			return BatchEnqueueResult{
+				Tracks:        tracks,
+				StartedNow:    false,
+				FirstPosition: firstPos,
+			}, nil
+		}
+
+		hasQueued := len(gp.queue) > 0
+		neededQueue := len(normalized)
+		if !hasQueued {
+			neededQueue = len(normalized) - 1
+		}
+		if len(gp.queue)+neededQueue > m.maxQueueLen {
+			gp.mu.Unlock()
+			return BatchEnqueueResult{}, ErrQueueFull
+		}
+
+		if gp.state == PlaybackPaused {
+			gp.mu.Unlock()
+			if err := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); err != nil {
+				return BatchEnqueueResult{}, err
+			}
+			gp.mu.Lock()
+			if gp.current == nil && gp.state == PlaybackPaused {
+				gp.state = PlaybackIdle
+			}
+			gp.mu.Unlock()
+			continue
+		}
+
+		now := m.nowFn()
+		tracks := make([]QueueTrack, len(normalized))
+		for i, s := range normalized {
+			gp.nextTrackID++
+			tracks[i] = QueueTrack{
+				ID:              gp.nextTrackID,
+				Spec:            s,
+				RequestedByName: s.RequestedByName,
+				RequestedAt:     now,
+			}
+		}
+
+		if hasQueued {
+			firstPos := len(gp.queue) + 1
+			gp.queue = append(gp.queue, tracks...)
+			gp.mu.Unlock()
+			res, err := m.playFromQueueHead(ctx, gp, guildID, tracks[len(tracks)-1], myResetGen)
+			if err != nil {
+				return BatchEnqueueResult{}, err
+			}
+			return BatchEnqueueResult{
+				Tracks:        tracks,
+				StartedNow:    res.StartedNow && res.Track.ID == tracks[0].ID,
+				FirstPosition: firstPos,
+			}, nil
+		}
+
+		if len(tracks) > 1 {
+			gp.queue = append(gp.queue, tracks[1:]...)
+		}
+		gp.mu.Unlock()
+
+		res, err := m.startImmediateTrack(ctx, gp, guildID, tracks[0], myResetGen)
+		if err != nil {
+			if errors.Is(err, ErrTrackOpenInProgress) {
+				gp.prependLocked(tracks[0])
+				gp.mu.Lock()
+				gp.state = PlaybackIdle
+				gp.mu.Unlock()
+				return BatchEnqueueResult{
+					Tracks:        tracks,
+					StartedNow:    false,
+					FirstPosition: 1,
+				}, nil
+			}
+			return BatchEnqueueResult{}, err
+		}
+		return BatchEnqueueResult{
+			Tracks:        tracks,
+			StartedNow:    res.StartedNow,
+			FirstPosition: res.Position,
+		}, nil
+	}
+}
+
+func (m *PlaybackManager) startImmediateTrack(ctx context.Context, gp *GuildPlayback, guildID snowflake.ID, track QueueTrack, myResetGen uint64) (EnqueueResult, error) {
 	if m.lifecycleCtx.Err() != nil {
 		return EnqueueResult{}, ErrPlaybackClosed
 	}
@@ -425,7 +599,7 @@ func (m *PlaybackManager) Play(ctx context.Context, guildID snowflake.ID, spec T
 		return EnqueueResult{}, ErrPlaybackResetInProgress
 	}
 
-	src, err := m.openTrackBounded(ctx, gp, spec, myResetGen)
+	src, err := m.openTrackBounded(ctx, gp, track.Spec, myResetGen)
 	if err != nil {
 		return EnqueueResult{}, err
 	}
@@ -909,6 +1083,14 @@ func (m *PlaybackManager) ForceResetGuild(ctx context.Context, guildID snowflake
 	gp.state = PlaybackIdle
 	gp.mu.Unlock()
 	return nil
+}
+
+// MaxQueueLen returns the configured maximum number of pending tracks per guild.
+func (m *PlaybackManager) MaxQueueLen() int {
+	if m == nil || m.maxQueueLen <= 0 {
+		return DefaultMaxQueueLen
+	}
+	return m.maxQueueLen
 }
 
 // Snapshot returns a concurrency-safe deep copy of guildID's playback state.

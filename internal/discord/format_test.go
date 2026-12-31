@@ -348,7 +348,7 @@ func TestAllCommandPathsFencedAndParity(t *testing.T) {
 	queueFull := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "play", Arg: "second.mp3", GuildID: 3, AuthorID: 10})
 	assertValidFencedText(t, queueFull.Message)
 	if !queueFull.Ephemeral || queueFull.Target != bot1 ||
-		!strings.Contains(queueFull.Message, "[bot1] Playback queue is full (maximum 100") ||
+		!strings.Contains(queueFull.Message, fmt.Sprintf("[bot1] Playback queue is full (maximum %d", DefaultMaxQueueLen)) ||
 		!strings.Contains(queueFull.Message, "tracks).") {
 		t.Fatalf("unexpected queue-full response: %+v", queueFull)
 	}

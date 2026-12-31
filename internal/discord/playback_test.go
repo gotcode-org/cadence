@@ -1612,3 +1612,387 @@ func TestPlaybackPlayAfterUnpauseFailureTransitionsToIdle(t *testing.T) {
 		t.Fatalf("Snapshot().State after failed SetSourceWithID = %v, want PlaybackIdle", snap.State)
 	}
 }
+
+func TestPlaybackManagerPlayBatchValidationAndAtomicAdmission(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+		MaxQueueLen: 4,
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	const guildID = snowflake.ID(701)
+
+	// 1. Empty batch rejected.
+	if _, err := mgr.PlayBatch(ctx, guildID, nil); !errors.Is(err, ErrInvalidTrack) {
+		t.Fatalf("PlayBatch(nil) = %v, want ErrInvalidTrack", err)
+	}
+	if _, err := mgr.PlayBatch(ctx, guildID, []TrackSpec{}); !errors.Is(err, ErrInvalidTrack) {
+		t.Fatalf("PlayBatch([]) = %v, want ErrInvalidTrack", err)
+	}
+
+	// 2. Invalid TrackSpec in batch rejects entire batch without mutating caller slice.
+	badSpecs := []TrackSpec{
+		{Source: "valid1.mp3"},
+		{Source: "   "},
+		{Source: "valid2.mp3"},
+	}
+	if _, err := mgr.PlayBatch(ctx, guildID, badSpecs); !errors.Is(err, ErrInvalidTrack) {
+		t.Fatalf("PlayBatch(invalid spec) = %v, want ErrInvalidTrack", err)
+	}
+	if badSpecs[0].DisplayName != "" || badSpecs[2].DisplayName != "" {
+		t.Fatalf("PlayBatch mutated caller TrackSpecs: %+v", badSpecs)
+	}
+	if snap := mgr.Snapshot(guildID); snap.Current != nil || len(snap.Queue) != 0 {
+		t.Fatalf("invalid PlayBatch modified state: %+v", snap)
+	}
+
+	// 3 & 4. Idle guild: first track starts immediately, rest queued in exact order.
+	res1, err := mgr.PlayBatch(ctx, guildID, []TrackSpec{
+		{Source: "alb1-01.mp3", DisplayName: "A1"},
+		{Source: "alb1-02.mp3", DisplayName: "A2"},
+		{Source: "alb1-03.mp3", DisplayName: "A3"},
+	})
+	if err != nil {
+		t.Fatalf("PlayBatch(idle) error: %v", err)
+	}
+	if !res1.StartedNow || res1.FirstPosition != 0 || len(res1.Tracks) != 3 {
+		t.Fatalf("PlayBatch(idle) = %+v, want StartedNow=true, FirstPosition=0, 3 tracks", res1)
+	}
+	snap := mgr.Snapshot(guildID)
+	if snap.Current == nil || snap.Current.Spec.Source != "alb1-01.mp3" || len(snap.Queue) != 2 ||
+		snap.Queue[0].Spec.Source != "alb1-02.mp3" || snap.Queue[1].Spec.Source != "alb1-03.mp3" {
+		t.Fatalf("unexpected snapshot after idle PlayBatch: %+v", snap)
+	}
+	if res1.Tracks[0].ID+1 != res1.Tracks[1].ID || res1.Tracks[1].ID+1 != res1.Tracks[2].ID {
+		t.Fatalf("non-sequential track IDs: %d, %d, %d", res1.Tracks[0].ID, res1.Tracks[1].ID, res1.Tracks[2].ID)
+	}
+
+	// 7 & 8. Insufficient capacity rejects entire batch with zero partial changes.
+	// MaxQueueLen=4, currently 2 queued -> 2 slots free; 3-track batch must fail.
+	if _, err := mgr.PlayBatch(ctx, guildID, []TrackSpec{
+		{Source: "too-big-1.mp3"},
+		{Source: "too-big-2.mp3"},
+		{Source: "too-big-3.mp3"},
+	}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("PlayBatch(exceeds capacity) = %v, want ErrQueueFull", err)
+	}
+	snapAfterReject := mgr.Snapshot(guildID)
+	if len(snapAfterReject.Queue) != 2 || snapAfterReject.Queue[0].Spec.Source != "alb1-02.mp3" || snapAfterReject.Queue[1].Spec.Source != "alb1-03.mp3" {
+		t.Fatalf("rejected PlayBatch mutated queue: %+v", snapAfterReject.Queue)
+	}
+
+	// 5. Batch of 2 fits exactly behind current track + existing queue.
+	res2, err := mgr.PlayBatch(ctx, guildID, []TrackSpec{
+		{Source: "alb2-01.mp3"},
+		{Source: "alb2-02.mp3"},
+	})
+	if err != nil {
+		t.Fatalf("PlayBatch(append) error: %v", err)
+	}
+	if res2.StartedNow || res2.FirstPosition != 3 || len(res2.Tracks) != 2 {
+		t.Fatalf("PlayBatch(append) = %+v, want StartedNow=false, FirstPosition=3, 2 tracks", res2)
+	}
+	snapFull := mgr.Snapshot(guildID)
+	if len(snapFull.Queue) != 4 || snapFull.Queue[2].Spec.Source != "alb2-01.mp3" || snapFull.Queue[3].Spec.Source != "alb2-02.mp3" {
+		t.Fatalf("unexpected queue after append PlayBatch: %+v", snapFull.Queue)
+	}
+}
+
+func TestPlaybackManagerPlayBatchBacklogResetClosedAndFirstTrackFailure(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	var blockOpen atomic.Bool
+	openEntered := make(chan struct{}, 2)
+	releaseOpen := make(chan struct{})
+	var failFirst atomic.Bool
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(ctx context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			if failFirst.Load() && spec.Source == "bad-first.mp3" {
+				return nil, errors.New("corrupt first track")
+			}
+			if blockOpen.Load() {
+				select {
+				case openEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseOpen:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+		OpenTimeout: 50 * time.Millisecond,
+		MaxQueueLen: 5,
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// First-track open failure preserves remaining batch tracks in queue rather than losing them.
+	failFirst.Store(true)
+	if _, err := mgr.PlayBatch(ctx, 801, []TrackSpec{
+		{Source: "bad-first.mp3"},
+		{Source: "good-second.mp3"},
+		{Source: "good-third.mp3"},
+	}); err == nil {
+		t.Fatal("expected error when first track fails to open")
+	}
+	snapFail := mgr.Snapshot(801)
+	if snapFail.Current != nil || len(snapFail.Queue) != 2 ||
+		snapFail.Queue[0].Spec.Source != "good-second.mp3" || snapFail.Queue[1].Spec.Source != "good-third.mp3" {
+		t.Fatalf("remaining batch tracks lost after first-track open failure: %+v", snapFail)
+	}
+	failFirst.Store(false)
+
+	// 6. Existing backlog (current == nil, len(queue) > 0) appends batch behind backlog and starts head.
+	resBacklog, err := mgr.PlayBatch(ctx, 801, []TrackSpec{
+		{Source: "tail-1.mp3"},
+		{Source: "tail-2.mp3"},
+	})
+	if err != nil {
+		t.Fatalf("PlayBatch(behind backlog) error: %v", err)
+	}
+	if resBacklog.FirstPosition != 3 {
+		t.Fatalf("PlayBatch(behind backlog) FirstPosition = %d, want 3", resBacklog.FirstPosition)
+	}
+	snapBacklog := mgr.Snapshot(801)
+	if snapBacklog.Current == nil || snapBacklog.Current.Spec.Source != "good-second.mp3" {
+		t.Fatalf("expected good-second.mp3 to start from backlog head, got %+v", snapBacklog.Current)
+	}
+	if len(snapBacklog.Queue) != 3 || snapBacklog.Queue[0].Spec.Source != "good-third.mp3" ||
+		snapBacklog.Queue[1].Spec.Source != "tail-1.mp3" || snapBacklog.Queue[2].Spec.Source != "tail-2.mp3" {
+		t.Fatalf("backlog queue order corrupted: %+v", snapBacklog.Queue)
+	}
+
+	// 9. Reset in progress rejects PlayBatch.
+	gp, err := mgr.getOrCreateGuild(802)
+	if err != nil {
+		t.Fatalf("getOrCreateGuild error: %v", err)
+	}
+	gp.mu.Lock()
+	gp.resettingCount = 1
+	gp.mu.Unlock()
+	if _, err := mgr.PlayBatch(ctx, 802, []TrackSpec{{Source: "r.mp3"}}); !errors.Is(err, ErrPlaybackResetInProgress) {
+		t.Fatalf("PlayBatch during reset = %v, want ErrPlaybackResetInProgress", err)
+	}
+	gp.mu.Lock()
+	gp.resettingCount = 0
+	gp.mu.Unlock()
+
+	// 10. Closed PlaybackManager rejects PlayBatch.
+	if err := mgr.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error: %v", err)
+	}
+	if _, err := mgr.PlayBatch(ctx, 802, []TrackSpec{{Source: "c.mp3"}}); !errors.Is(err, ErrPlaybackClosed) {
+		t.Fatalf("PlayBatch after Shutdown = %v, want ErrPlaybackClosed", err)
+	}
+}
+
+func TestPlaybackManagerConcurrentPlayAndPlayBatchNoInterleaving(t *testing.T) {
+	vt := newFakeVoiceTarget()
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+		MaxQueueLen: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	const guildID = snowflake.ID(901)
+
+	// Seed a current track so all concurrent Play/PlayBatch calls append atomically.
+	if _, err := mgr.Play(ctx, guildID, TrackSpec{Source: "seed.mp3"}); err != nil {
+		t.Fatalf("seed Play() error: %v", err)
+	}
+
+	const numBatches = 8
+	const batchLen = 4
+	const numSingles = 8
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for b := 0; b < numBatches; b++ {
+		wg.Add(1)
+		go func(batchID int) {
+			defer wg.Done()
+			<-startGate
+			specs := make([]TrackSpec, batchLen)
+			for i := 0; i < batchLen; i++ {
+				specs[i] = TrackSpec{Source: fmt.Sprintf("batch-%02d-%02d.mp3", batchID, i)}
+			}
+			res, err := mgr.PlayBatch(ctx, guildID, specs)
+			if err != nil {
+				t.Errorf("PlayBatch(%d) error: %v", batchID, err)
+				return
+			}
+			for i := 1; i < len(res.Tracks); i++ {
+				if res.Tracks[i].ID != res.Tracks[i-1].ID+1 {
+					t.Errorf("batch %d non-contiguous IDs: %+v", batchID, res.Tracks)
+				}
+			}
+		}(b)
+	}
+
+	for s := 0; s < numSingles; s++ {
+		wg.Add(1)
+		go func(singleID int) {
+			defer wg.Done()
+			<-startGate
+			if _, err := mgr.Play(ctx, guildID, TrackSpec{Source: fmt.Sprintf("single-%02d.mp3", singleID)}); err != nil {
+				t.Errorf("Play(%d) error: %v", singleID, err)
+			}
+		}(s)
+	}
+
+	close(startGate)
+	wg.Wait()
+
+	snap := mgr.Snapshot(guildID)
+	wantTotal := numBatches*batchLen + numSingles
+	if len(snap.Queue) != wantTotal {
+		t.Fatalf("len(Queue) = %d, want %d", len(snap.Queue), wantTotal)
+	}
+
+	// Verify unique sequential IDs and that every batch's tracks appear contiguously in order.
+	seenIDs := make(map[uint64]struct{}, wantTotal)
+	posBySource := make(map[string]int, wantTotal)
+	for idx, qt := range snap.Queue {
+		if _, dup := seenIDs[qt.ID]; dup {
+			t.Fatalf("duplicate track ID %d", qt.ID)
+		}
+		seenIDs[qt.ID] = struct{}{}
+		if idx > 0 && qt.ID <= snap.Queue[idx-1].ID {
+			t.Fatalf("non-increasing queue IDs at %d: %d <= %d", idx, qt.ID, snap.Queue[idx-1].ID)
+		}
+		posBySource[qt.Spec.Source] = idx
+	}
+	for b := 0; b < numBatches; b++ {
+		basePos := posBySource[fmt.Sprintf("batch-%02d-00.mp3", b)]
+		for i := 1; i < batchLen; i++ {
+			pos := posBySource[fmt.Sprintf("batch-%02d-%02d.mp3", b, i)]
+			if pos != basePos+i {
+				t.Fatalf("batch %d interleaved: item 0 at %d, item %d at %d", b, basePos, i, pos)
+			}
+		}
+	}
+}
+
+func TestPlaybackManagerDefaultQueueCapacity8000AndAtomicity(t *testing.T) {
+	if DefaultMaxQueueLen != 8000 {
+		t.Fatalf("DefaultMaxQueueLen = %d, want 8000", DefaultMaxQueueLen)
+	}
+
+	vt := newFakeVoiceTarget()
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager() error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	if mgr.MaxQueueLen() != 8000 {
+		t.Fatalf("mgr.MaxQueueLen() = %d, want 8000", mgr.MaxQueueLen())
+	}
+
+	ctx := context.Background()
+	makeBatch := func(prefix string, n int) []TrackSpec {
+		out := make([]TrackSpec, n)
+		for i := 0; i < n; i++ {
+			out[i] = TrackSpec{Source: fmt.Sprintf("%s-%04d.mp3", prefix, i)}
+		}
+		return out
+	}
+
+	// 1. Guild already playing: batch of 8,001 pending tracks is rejected; batch of 8,000 is accepted.
+	const g1 = snowflake.ID(1001)
+	if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "current.mp3"}); err != nil {
+		t.Fatalf("Play(current) error: %v", err)
+	}
+	if _, err := mgr.PlayBatch(ctx, g1, makeBatch("too-many", 8001)); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("PlayBatch(8001 pending) = %v, want ErrQueueFull", err)
+	}
+	if snap := mgr.Snapshot(g1); snap.Current == nil || snap.Current.Spec.Source != "current.mp3" || len(snap.Queue) != 0 {
+		t.Fatalf("rejected 8001 batch mutated state: %+v", snap)
+	}
+	resExact, err := mgr.PlayBatch(ctx, g1, makeBatch("exact", 8000))
+	if err != nil {
+		t.Fatalf("PlayBatch(8000 pending) error: %v", err)
+	}
+	if resExact.StartedNow || resExact.FirstPosition != 1 || len(resExact.Tracks) != 8000 {
+		t.Fatalf("PlayBatch(8000 pending) = (StartedNow=%v, FirstPos=%d, len=%d)", resExact.StartedNow, resExact.FirstPosition, len(resExact.Tracks))
+	}
+	if snap := mgr.Snapshot(g1); len(snap.Queue) != 8000 {
+		t.Fatalf("len(Queue) = %d, want 8000", len(snap.Queue))
+	}
+	// One more track is rejected.
+	if _, err := mgr.Play(ctx, g1, TrackSpec{Source: "overflow.mp3"}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("Play(8001st pending) = %v, want ErrQueueFull", err)
+	}
+
+	// 2. Existing queued tracks accounted for; large (>100 track) artist/album batch accepted,
+	//    and batch exceeding remaining capacity rejected atomically without altering existing queue.
+	const g2 = snowflake.ID(1002)
+	if _, err := mgr.PlayBatch(ctx, g2, makeBatch("artist150", 151)); err != nil { // 1 current + 150 pending
+		t.Fatalf("PlayBatch(151 artist tracks) error: %v", err)
+	}
+	snap2 := mgr.Snapshot(g2)
+	if snap2.Current == nil || len(snap2.Queue) != 150 {
+		t.Fatalf("artist >100 tracks snapshot = (current=%v, queue=%d), want (non-nil, 150)", snap2.Current != nil, len(snap2.Queue))
+	}
+	// 7,850 slots remain; 7,851 must fail atomically without modifying the 150 queued tracks.
+	if _, err := mgr.PlayBatch(ctx, g2, makeBatch("over", 7851)); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("PlayBatch(7851 into 7850 free) = %v, want ErrQueueFull", err)
+	}
+	snap2After := mgr.Snapshot(g2)
+	if snap2After.Current == nil || snap2After.Current.Spec.Source != "artist150-0000.mp3" || len(snap2After.Queue) != 150 {
+		t.Fatalf("rejected batch mutated existing 150-track queue: current=%v queue=%d", snap2After.Current, len(snap2After.Queue))
+	}
+
+	// 3. Concurrent PlayBatch calls cannot exceed DefaultMaxQueueLen.
+	const g3 = snowflake.ID(1003)
+	if _, err := mgr.Play(ctx, g3, TrackSpec{Source: "seed.mp3"}); err != nil {
+		t.Fatalf("Play(seed) error: %v", err)
+	}
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	var admitted atomic.Int32
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-startGate
+			if _, err := mgr.PlayBatch(ctx, g3, makeBatch(fmt.Sprintf("conc%d", id), 1000)); err == nil {
+				admitted.Add(1)
+			}
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+	if admitted.Load() != 8 {
+		t.Fatalf("admitted = %d batches of 1000, want 8 (8000)", admitted.Load())
+	}
+	if got := len(mgr.Snapshot(g3).Queue); got != 8000 {
+		t.Fatalf("concurrent queue len = %d, want 8000", got)
+	}
+}

@@ -176,7 +176,7 @@ Cadence provides a multi-stage `Dockerfile` (`linux/amd64` and `linux/arm64`), `
 
 2. Provision the external read-only media volume (`cadence_media` by default) before starting Compose, or use the local development override (`compose.override.example.yaml`) if mounting `./media` directly. See [External NFS Media Volume](#external-nfs-media-volume) and [Local Development Override](#local-development-override).
 
-3. If you changed `CADENCE_UID` or `CADENCE_GID` from `10001:10001`, initialize `/data` volume ownership before starting Cadence (see [UID/GID Ownership Management](#uidgid-ownership-management)). With default `10001:10001`, Docker initializes a fresh `cadence_data` volume with matching ownership automatically.
+3. Persistent `/data` volume ownership is initialized automatically on startup by the one-shot `cadence-init` service to match `CADENCE_UID:CADENCE_GID` before `cadence` starts as that non-root identity.
 
 ### Build, Run, Logs, and Shutdown
 
@@ -247,19 +247,13 @@ Operational requirements:
 
 ### UID/GID Ownership Management
 
-The image creates `/data` owned by `10001:10001`, so a newly created `cadence_data` volume receives `10001:10001` ownership automatically on first use. Changing `CADENCE_UID` or `CADENCE_GID` does **not** automatically re-own an existing (or already-initialized) volume. If `/data` is not writable by the configured `UID:GID`, Cadence fails fast at startup rather than silently disabling storage.
+`compose.yaml` runs a dedicated one-shot `cadence-init` service before `cadence` starts (`depends_on: cadence-init: condition: service_completed_successfully`). On startup, `cadence-init`:
 
-When using a custom `CADENCE_UID`/`CADENCE_GID`, run this one-time initialization/re-ownership procedure while Cadence is stopped:
+- Validates that `CADENCE_UID` and `CADENCE_GID` are positive non-zero integers (failing clearly if invalid or `0`).
+- Ensures `/data` exists and recursively sets ownership of `cadence_data` (`/data`) to `${CADENCE_UID}:${CADENCE_GID}` while preserving all existing database, WAL, lock, and backup files.
+- Never mounts or modifies `/media` (which remains read-only on `cadence`).
 
-```sh
-docker compose stop cadence
-docker compose run --rm --no-deps --user 0:0 --entrypoint chown cadence -R "${CADENCE_UID}:${CADENCE_GID}" /data
-docker compose up -d
-```
-
-Note that `${CADENCE_UID}` and `${CADENCE_GID}` in the `chown` arguments are expanded by your host shell, and values defined only in Compose's `.env` file are not automatically exported into the shell—either export both variables first or substitute the numeric UID/GID directly (for example, `1000:1000`).
-
-Then verify readiness via `/readyz`. Note that `chown -R` recursively updates ownership of everything under `/data`, including `/data/backups`; always stop Cadence before running it.
+Because `cadence` itself starts with `user: "${CADENCE_UID:-10001}:${CADENCE_GID:-10001}"`, the Cadence application always runs as the configured non-root identity on both fresh named volumes and existing volumes after a `CADENCE_UID`/`CADENCE_GID` change—no manual `chown` is required during normal setup. Note that `cadence-init` applies to Compose deployments; standalone `docker run` without Compose still uses the image's default `10001:10001` ownership on `/data`.
 
 ### Backup Integration
 

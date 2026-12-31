@@ -1,10 +1,50 @@
 services:
+  cadence-init:
+    image: debian:bookworm-slim
+    environment:
+      CADENCE_UID: ${CADENCE_UID:-10001}
+      CADENCE_GID: ${CADENCE_GID:-10001}
+    volumes:
+      - cadence_data:/data
+    user: "0:0"
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        case "$$CADENCE_UID" in
+          ''|*[!0-9]*)
+            echo "cadence-init error: CADENCE_UID must be a positive integer (got '$$CADENCE_UID')" >&2
+            exit 1
+            ;;
+        esac
+        if [ "$$CADENCE_UID" -le 0 ]; then
+          echo "cadence-init error: CADENCE_UID must be non-zero (got '$$CADENCE_UID')" >&2
+          exit 1
+        fi
+        case "$$CADENCE_GID" in
+          ''|*[!0-9]*)
+            echo "cadence-init error: CADENCE_GID must be a positive integer (got '$$CADENCE_GID')" >&2
+            exit 1
+            ;;
+        esac
+        if [ "$$CADENCE_GID" -le 0 ]; then
+          echo "cadence-init error: CADENCE_GID must be non-zero (got '$$CADENCE_GID')" >&2
+          exit 1
+        fi
+        mkdir -p /data
+        chown -R "$$CADENCE_UID:$$CADENCE_GID" /data
+
   cadence:
     build:
       context: .
       dockerfile: Dockerfile
       args:
         VERSION: ${VERSION:-dev}
+    depends_on:
+      cadence-init:
+        condition: service_completed_successfully
     env_file:
       - .env
     environment:

@@ -1101,6 +1101,65 @@ func presentNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackContext) R
 	return pres
 }
 
+func formatUpNextSummary(queue []QueueTrack) string {
+	if len(queue) == 0 {
+		return "Queue empty"
+	}
+	limit := len(queue)
+	if limit > 3 {
+		limit = 3
+	}
+	lines := make([]string, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		lines = append(lines, fmt.Sprintf("%d. %s", i+1, trackDisplayTitle(queue[i])))
+	}
+	if len(queue) > 3 {
+		lines = append(lines, fmt.Sprintf("+ %s more", pluralTracks(len(queue)-3)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func presentSessionNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackContext, stopped bool) ResponsePresentation {
+	if snap.Current == nil {
+		if stopped {
+			pres := presentStatus(ToneInfo, id, "Playback stopped. Queue tracks with `!play` or `/play` to resume.")
+			pres.Title = "Playback Stopped"
+			if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
+				pres.Fields = append(pres.Fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
+			}
+			pres.Fields = append(pres.Fields, PresentationField{Name: "Status", Value: "Stopped", Inline: true})
+			return pres
+		}
+		pres := presentStatus(ToneInfo, id, "Nothing is currently playing.")
+		pres.Title = "Playback Idle"
+		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
+			pres.Fields = append(pres.Fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
+		}
+		pres.Fields = append(pres.Fields, PresentationField{Name: "Status", Value: "Idle", Inline: true})
+		return pres
+	}
+
+	status := playbackStatusLabel(snap.State)
+	if stopped {
+		status = "Stopped"
+	}
+	pres := presentTrackDetails(
+		id,
+		"Session Now Playing",
+		ToneInfo,
+		*snap.Current,
+		pctx,
+		status,
+		formatUpNextSummary(snap.Queue),
+	)
+	pres.Fields = append(pres.Fields, PresentationField{
+		Name:   "Progress",
+		Value:  formatProgressBar(snap.Elapsed, snap.Current.Spec.Metadata.Duration),
+		Inline: false,
+	})
+	return pres
+}
+
 func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
 	if snap.Current == nil && len(snap.Queue) == 0 {
 		return presentStatus(ToneInfo, id, "Playback queue is empty.")

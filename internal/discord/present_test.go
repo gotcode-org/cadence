@@ -742,3 +742,73 @@ func TestPresentNowPlayingProgressIntegration(t *testing.T) {
 		t.Fatalf("expected elapsed-only progress in unknown-duration Now Playing, got:\n%s", RenderPlainText(pUnknown))
 	}
 }
+
+func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
+	baseTrack := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName:     "Current Song",
+			RequestedByName: "Alice",
+			Metadata: audio.TrackMetadata{
+				Title:      "Current Song",
+				Artist:     "Artist X",
+				Duration:   100 * time.Second,
+				Provider:   "youtube",
+				SourceURL:  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+				ArtworkURL: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+			},
+		},
+	}
+	pctx := PlaybackContext{ChannelName: "music-vc"}
+
+	// 1. Playing with 1, 2, 3, and 4 queued tracks.
+	for _, n := range []int{1, 2, 3, 4} {
+		q := make([]QueueTrack, n)
+		for i := 0; i < n; i++ {
+			q[i] = QueueTrack{ID: uint64(i + 2), Spec: TrackSpec{DisplayName: fmt.Sprintf("Next %d", i+1)}}
+		}
+		p := presentSessionNowPlaying("primary", PlaybackSnapshot{
+			State:   PlaybackPlaying,
+			Current: &baseTrack,
+			Queue:   q,
+			Elapsed: 25 * time.Second,
+		}, pctx, false)
+		plain := RenderPlainText(p)
+		if !strings.Contains(plain, "Playing") || !strings.Contains(plain, "25%") || !strings.Contains(plain, "music-vc") {
+			t.Fatalf("n=%d missing playing/progress/channel:\n%s", n, plain)
+		}
+		if n > 3 && (!strings.Contains(plain, "+ 1") || !strings.Contains(plain, "more")) {
+			t.Fatalf("n=4 expected '+ 1 ... more' in Up Next:\n%s", plain)
+		}
+		if n <= 3 && strings.Contains(plain, "more") {
+			t.Fatalf("n=%d unexpected 'more' in Up Next:\n%s", n, plain)
+		}
+	}
+
+	// 2. Paused, Idle, and Stopped states.
+	pPaused := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackPaused, Current: &baseTrack, Elapsed: 50 * time.Second}, pctx, false)
+	if !strings.Contains(RenderPlainText(pPaused), "Paused") || !strings.Contains(RenderPlainText(pPaused), "50%") {
+		t.Fatalf("expected Paused 50%%:\n%s", RenderPlainText(pPaused))
+	}
+	pIdle := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackIdle}, pctx, false)
+	if !strings.Contains(RenderPlainText(pIdle), "Playback Idle") {
+		t.Fatalf("expected Idle message:\n%s", RenderPlainText(pIdle))
+	}
+	pStopped := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackIdle}, pctx, true)
+	if !strings.Contains(RenderPlainText(pStopped), "Playback Stopped") {
+		t.Fatalf("expected Playback Stopped:\n%s", RenderPlainText(pStopped))
+	}
+
+	// 3. Invalid source URL, missing artwork, unknown duration.
+	badTrack := baseTrack
+	badTrack.Spec.Metadata.SourceURL = "javascript:alert(1)"
+	badTrack.Spec.Metadata.ArtworkURL = ""
+	badTrack.Spec.Metadata.Duration = 0
+	pBad := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackPlaying, Current: &badTrack, Elapsed: 10 * time.Second}, pctx, false)
+	if pBad.TitleURL != "" || pBad.Thumbnail != "" {
+		t.Fatalf("expected empty TitleURL and Thumbnail, got url=%q thumb=%q", pBad.TitleURL, pBad.Thumbnail)
+	}
+	if !strings.Contains(RenderPlainText(pBad), "00:10 elapsed") {
+		t.Fatalf("expected unknown-duration elapsed:\n%s", RenderPlainText(pBad))
+	}
+}

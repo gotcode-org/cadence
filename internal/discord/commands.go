@@ -2294,10 +2294,8 @@ func (r *CommandRouter) runSettingsEmptyChannelGrace(ctx context.Context, source
 	var valueText string
 	if updated.EmptyChannelGraceMs == nil {
 		valueText = fmt.Sprintf("%s (global default)", formatGraceDuration(r.defaultEmptyChannelGrace))
-	} else if *updated.EmptyChannelGraceMs <= 0 {
-		valueText = "disabled (0s)"
 	} else {
-		valueText = (time.Duration(*updated.EmptyChannelGraceMs) * time.Millisecond).String()
+		valueText = formatGraceDuration(time.Duration(*updated.EmptyChannelGraceMs) * time.Millisecond)
 	}
 
 	pres := ResponsePresentation{

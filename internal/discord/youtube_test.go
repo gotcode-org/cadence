@@ -797,7 +797,7 @@ func TestYouTubePlaylistPrefixSlashParityOrderingLazyOpenAndErrors(t *testing.T)
 		Command: "play", Arg: "--track https://www.youtube.com/playlist?list=PL12345", GuildID: guildID, AuthorID: 99,
 	})
 	if trackReject.Presentation == nil || trackReject.Presentation.Tone != ToneError ||
-		!strings.Contains(RenderPlainText(*trackReject.Presentation), "--track (-t)") {
+		!strings.Contains(strings.Join(strings.Fields(RenderPlainText(*trackReject.Presentation)), " "), "--track (-t)") {
 		t.Fatalf("expected --track rejection for playlist URL, got %+v", trackReject.Presentation)
 	}
 	if playlistCalls != 0 || joinCalls != 0 {
@@ -924,7 +924,7 @@ func TestYouTubePlaylistPrefixSlashParityOrderingLazyOpenAndErrors(t *testing.T)
 		Command: "play", Arg: "https://www.youtube.com/playlist?list=PLempty", GuildID: guildID, AuthorID: 99,
 	})
 	if emptyOut.Presentation == nil || emptyOut.Presentation.Tone != ToneError ||
-		!strings.Contains(RenderPlainText(*emptyOut.Presentation), "no playable videos") {
+		!strings.Contains(strings.Join(strings.Fields(RenderPlainText(*emptyOut.Presentation)), " "), "no playable videos") {
 		t.Fatalf("expected empty playlist error, got %+v", emptyOut.Presentation)
 	}
 	if joinCalls != joinBefore {
@@ -1074,7 +1074,7 @@ func TestCommandRouterYouTubeRadioMix(t *testing.T) {
 			Command: "play", Arg: flag + " " + mixURL, GuildID: guildID, AuthorID: 99,
 		})
 		if trackMixReject.Presentation == nil || trackMixReject.Presentation.Tone != ToneError ||
-			!strings.Contains(RenderPlainText(*trackMixReject.Presentation), "--track (-t)") {
+			!strings.Contains(strings.Join(strings.Fields(RenderPlainText(*trackMixReject.Presentation)), " "), "--track (-t)") {
 			t.Fatalf("expected %s rejection for seeded RD mix URL, got %+v", flag, trackMixReject.Presentation)
 		}
 	}

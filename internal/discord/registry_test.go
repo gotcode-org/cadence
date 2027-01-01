@@ -748,7 +748,7 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 
 	// Slash /nowplaying on Channel A invoked on bot2 -> rejected ephemerally via bot2 with neutral ownership wording.
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
-	if s := <-slashCh; s.source != bot2.Client || !s.ephemeral || s.deferred || !strings.Contains(s.text, "This voice channel is currently handled by another Cadence bot") || strings.Contains(s.text, "[bot1]") {
+	if s := <-slashCh; s.source != bot2.Client || !s.ephemeral || s.deferred || !strings.Contains(strings.Join(strings.Fields(s.text), " "), "This voice channel is currently handled by another Cadence bot") || strings.Contains(s.text, "[bot1]") {
 		t.Fatalf("/nowplaying wrong-identity = %+v", s)
 	}
 
@@ -985,6 +985,9 @@ func TestSettingsCommandShowUpdatePermissionsAndValidation(t *testing.T) {
 	if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
 		t.Fatalf("authorized update outcome = %+v", out.Presentation)
 	}
+	if len(out.Presentation.Fields) == 0 || out.Presentation.Fields[0].Value != "45s" {
+		t.Fatalf("expected 45s formatted grace duration, got %+v", out.Presentation.Fields)
+	}
 	gs, found, err := store.GetGuildSettings(context.Background(), "10")
 	if err != nil || !found || gs.EmptyChannelGraceMs == nil || *gs.EmptyChannelGraceMs != 45000 {
 		t.Fatalf("persisted guild settings = (%+v, %v, %v), want 45000ms", gs, found, err)
@@ -1017,6 +1020,9 @@ func TestSettingsCommandShowUpdatePermissionsAndValidation(t *testing.T) {
 	})
 	if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
 		t.Fatalf("0s update outcome = %+v", out.Presentation)
+	}
+	if len(out.Presentation.Fields) == 0 || out.Presentation.Fields[0].Value != "disabled (0s)" {
+		t.Fatalf("expected disabled (0s) formatted grace duration, got %+v", out.Presentation.Fields)
 	}
 	gs, _, _ = store.GetGuildSettings(context.Background(), "10")
 	if gs.EmptyChannelGraceMs == nil || *gs.EmptyChannelGraceMs != 0 {
@@ -1552,7 +1558,8 @@ func TestSlashCommandOwnershipEnforcement(t *testing.T) {
 				t.Fatalf("/%s rejection expected immediate ephemeral response, got %+v", tc.cmd, got)
 			}
 			text := RenderPlainText(got.pres)
-			if !strings.Contains(text, "This voice channel is currently handled by another Cadence bot") || strings.Contains(text, "[primary]") || strings.Contains(text, "[tertiary]") {
+			norm := strings.Join(strings.Fields(text), " ")
+			if !strings.Contains(norm, "This voice channel is currently handled by another Cadence bot") || strings.Contains(text, "[primary]") || strings.Contains(text, "[tertiary]") {
 				t.Fatalf("/%s rejection should use neutral ownership wording without identity prefix, got:\n%s", tc.cmd, text)
 			}
 		case <-time.After(2 * time.Second):
@@ -1608,7 +1615,7 @@ func TestSlashCommandOwnershipEnforcement(t *testing.T) {
 		AuthorID: user1,
 		IsSlash:  true,
 	})
-	if raceOut.Presentation == nil || raceOut.Presentation.Tone != ToneError || !strings.Contains(RenderPlainText(*raceOut.Presentation), "This voice channel is currently handled by another Cadence bot") || strings.Contains(RenderPlainText(*raceOut.Presentation), "[primary]") {
+	if raceOut.Presentation == nil || raceOut.Presentation.Tone != ToneError || !strings.Contains(strings.Join(strings.Fields(RenderPlainText(*raceOut.Presentation)), " "), "This voice channel is currently handled by another Cadence bot") || strings.Contains(RenderPlainText(*raceOut.Presentation), "[primary]") {
 		t.Fatalf("executeCommand wrong-identity slash = %+v", raceOut.Presentation)
 	}
 }

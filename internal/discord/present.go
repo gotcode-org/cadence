@@ -554,10 +554,9 @@ func RenderPlainText(p ResponsePresentation) string {
 
 func presentStatus(tone ResponseTone, id, msg string) ResponsePresentation {
 	return ResponsePresentation{
-		Tone:       tone,
-		Style:      StyleTextOnly,
-		IdentityID: id,
-		Title:      strings.TrimSpace(msg),
+		Tone:        tone,
+		IdentityID:  id,
+		Description: strings.TrimSpace(msg),
 	}
 }
 

@@ -1075,3 +1075,40 @@ func TestPresentSessionStopped(t *testing.T) {
 		t.Fatalf("unknown duration stopped missing Stopped or 00:42 elapsed:\n%s", plainUnknown)
 	}
 }
+
+func TestPresentStatusCompactEmbedsAndFallback(t *testing.T) {
+	tones := []ResponseTone{ToneInfo, ToneSuccess, ToneWarning, ToneError}
+	for _, tone := range tones {
+		pres := presentStatus(tone, "primary", "  Playback *paused* @everyone.  ")
+		if pres.Style != StyleAuto {
+			t.Fatalf("tone %v: Style = %v, want StyleAuto", tone, pres.Style)
+		}
+		if pres.Title != "" || len(pres.Fields) != 0 || pres.Footer != "" {
+			t.Fatalf("tone %v: expected compact status without extra title/fields/footer, got %+v", tone, pres)
+		}
+		msg := RenderDiscordMessage(pres, false)
+		if len(msg.Embeds) != 1 || msg.Content != "" {
+			t.Fatalf("tone %v: expected 1 embed and empty content, got embeds=%d content=%q", tone, len(msg.Embeds), msg.Content)
+		}
+		emb := msg.Embeds[0]
+		if emb.Color != toneColor(tone) {
+			t.Fatalf("tone %v: embed color = %d, want %d", tone, emb.Color, toneColor(tone))
+		}
+		if emb.Author != nil || emb.Title != "" || len(emb.Fields) != 0 || emb.Footer != nil {
+			t.Fatalf("tone %v: unexpected extra embed elements: %+v", tone, emb)
+		}
+		if emb.Description != `Playback \*paused\* @everyone.` {
+			t.Fatalf("tone %v: escaped Description = %q", tone, emb.Description)
+		}
+		if strings.Contains(emb.Description, "[primary]") || strings.Contains(emb.Description, "[Cadence]") {
+			t.Fatalf("tone %v: status leaked identity: %q", tone, emb.Description)
+		}
+		if msg.AllowedMentions == nil || len(msg.AllowedMentions.Parse) != 0 {
+			t.Fatalf("tone %v: AllowedMentions not disabled: %+v", tone, msg.AllowedMentions)
+		}
+		plain := RenderPlainText(pres)
+		if !strings.HasPrefix(plain, "```text\n") || !strings.Contains(plain, "Playback *paused* @everyone.") {
+			t.Fatalf("tone %v: plain-text fallback parity failed:\n%s", tone, plain)
+		}
+	}
+}

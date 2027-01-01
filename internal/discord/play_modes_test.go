@@ -370,7 +370,8 @@ func TestPlayModesAlbumQueueingArtistListingAndMultiIdentity(t *testing.T) {
 	}
 	reg.router.HandleInteraction(bot2.Client, ev)
 	wrongPlain := RenderPlainText(wrongPres)
-	if wrongPres.Tone != ToneError || !strings.Contains(wrongPlain, "This voice channel is currently handled by another Cadence bot") || strings.Contains(wrongPlain, "[primary]") || strings.Contains(wrongPlain, "[secondary]") || strings.Contains(wrongPlain, "[Cadence]") {
+	wrongNorm := strings.Join(strings.Fields(wrongPlain), " ")
+	if wrongPres.Tone != ToneError || !strings.Contains(wrongNorm, "This voice channel is currently handled by another Cadence bot") || strings.Contains(wrongPlain, "[primary]") || strings.Contains(wrongPlain, "[secondary]") || strings.Contains(wrongPlain, "[Cadence]") {
 		t.Fatalf("expected ownership rejection without identity prefix for bot2, got %+v / %q", wrongPres, wrongPlain)
 	}
 

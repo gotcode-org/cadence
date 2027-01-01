@@ -1728,3 +1728,301 @@ func (f *fakeThreadIntegrationVoiceTarget) ClearSource(context.Context, snowflak
 func (f *fakeThreadIntegrationVoiceTarget) SetPlaybackPaused(context.Context, snowflake.ID, bool) error {
 	return nil
 }
+
+func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
+	const (
+		guildID  = snowflake.ID(9401)
+		voice1   = snowflake.ID(9402)
+		voice2   = snowflake.ID(9403)
+		parentCh = snowflake.ID(9404)
+	)
+
+	// 1. ArchiveSession (manual !leave / disconnect) updates active message to Session ended before archiving,
+	// preserves track title and elapsed progress, avoids Completed/100%, and repeated calls are idempotent.
+	t.Run("ArchiveSessionAndIdempotency", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+		var (
+			mu   sync.Mutex
+			snap = PlaybackSnapshot{
+				GuildID: guildID,
+				State:   PlaybackPlaying,
+				Elapsed: 45 * time.Second,
+				Current: &QueueTrack{
+					ID: 1,
+					Spec: TrackSpec{
+						DisplayName: "Active Track",
+						Metadata: audio.TrackMetadata{
+							Title:      "Active Track",
+							Duration:   180 * time.Second,
+							ArtworkURL: "https://cdn.example.com/a.png",
+						},
+					},
+				},
+			}
+		)
+
+		mgr := NewSessionThreadManager(SessionThreadOptions{
+			REST:           r,
+			UpdateInterval: time.Hour,
+			SnapshotFn: func(snowflake.ID) PlaybackSnapshot {
+				mu.Lock()
+				defer mu.Unlock()
+				return snap
+			},
+		})
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+		mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 1})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.msgCreates) == 2
+		}, "expected initial Now Playing message")
+
+		updatesBefore := 0
+		r.mu.Lock()
+		updatesBefore = len(r.msgUpdates)
+		r.mu.Unlock()
+
+		if err := mgr.ArchiveSession(context.Background(), guildID); err != nil {
+			t.Fatalf("ArchiveSession error: %v", err)
+		}
+		if err := mgr.ArchiveSession(context.Background(), guildID); err != nil {
+			t.Fatalf("repeated ArchiveSession error: %v", err)
+		}
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.archivedThreads) != 1 {
+			t.Fatalf("archivedThreads = %d, want 1", len(r.archivedThreads))
+		}
+		if len(r.msgUpdates) != updatesBefore+1 {
+			t.Fatalf("msgUpdates = %d, want %d", len(r.msgUpdates), updatesBefore+1)
+		}
+		body, _ := json.Marshal(r.msgUpdates[updatesBefore].msg)
+		s := string(body)
+		if !strings.Contains(s, "Active Track") || !strings.Contains(s, "Session ended") || !strings.Contains(s, "00:45 / 03:00") {
+			t.Fatalf("expected Session ended with preserved title/elapsed, got %s", s)
+		}
+		if strings.Contains(s, "Completed") || strings.Contains(s, "100%") {
+			t.Fatalf("Session ended must not show Completed or 100%%, got %s", s)
+		}
+	})
+
+	// 2. Voice-channel move (teardownDetachedSession) finalizes old session message before archiving old thread.
+	t.Run("VoiceChannelMove", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+		snap := PlaybackSnapshot{
+			GuildID: guildID,
+			State:   PlaybackPlaying,
+			Elapsed: 20 * time.Second,
+			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Move Track", Metadata: audio.TrackMetadata{Title: "Move Track", Duration: 100 * time.Second}}},
+		}
+		mgr := NewSessionThreadManager(SessionThreadOptions{
+			REST:           r,
+			UpdateInterval: time.Hour,
+			SnapshotFn:     func(snowflake.ID) PlaybackSnapshot { return snap },
+		})
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+		mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 1})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.msgCreates) == 2
+		}, "expected Move Track message created")
+		th1 := mgr.ThreadID(guildID)
+
+		mgr.EnsureSession(context.Background(), guildID, voice2, parentCh)
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.archivedThreads) == 1 && len(r.msgUpdates) == 1
+		}, "expected old thread finalized and archived on channel move")
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.archivedThreads[0] != th1 {
+			t.Fatalf("archived thread = %d, want %d", r.archivedThreads[0], th1)
+		}
+		body, _ := json.Marshal(r.msgUpdates[0].msg)
+		if !strings.Contains(string(body), "Move Track") || !strings.Contains(string(body), "Session ended") {
+			t.Fatalf("expected Move Track finalized as Session ended, got %s", string(body))
+		}
+	})
+
+	// 3. Shutdown with expired caller context still finalizes and archives active threads.
+	t.Run("ShutdownExpiredCallerContext", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+		snap := PlaybackSnapshot{
+			GuildID: guildID,
+			State:   PlaybackPlaying,
+			Elapsed: 30 * time.Second,
+			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Shutdown Track", Metadata: audio.TrackMetadata{Title: "Shutdown Track", Duration: 120 * time.Second}}},
+		}
+		mgr := NewSessionThreadManager(SessionThreadOptions{
+			REST:           r,
+			UpdateInterval: time.Hour,
+			ArchiveTimeout: time.Second,
+			SnapshotFn:     func(snowflake.ID) PlaybackSnapshot { return snap },
+		})
+
+		mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+		mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 1})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.msgCreates) == 2
+		}, "expected Shutdown Track message created")
+
+		expiredCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := mgr.Shutdown(expiredCtx); err != nil {
+			t.Fatalf("Shutdown(expired) error: %v", err)
+		}
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.archivedThreads) != 1 || len(r.msgUpdates) != 1 {
+			t.Fatalf("expected 1 finalized update and 1 archive on expired Shutdown, got updates=%d archives=%d", len(r.msgUpdates), len(r.archivedThreads))
+		}
+		body, _ := json.Marshal(r.msgUpdates[0].msg)
+		if !strings.Contains(string(body), "Shutdown Track") || !strings.Contains(string(body), "Session ended") {
+			t.Fatalf("expected Shutdown Track finalized as Session ended, got %s", string(body))
+		}
+	})
+
+	// 4. Discord 404, 403, and transient 500 during final UpdateMessage must still archive the thread.
+	t.Run("FinalUpdateRESTFailuresStillArchive", func(t *testing.T) {
+		errs := []error{
+			&rest.Error{Response: &http.Response{StatusCode: http.StatusNotFound}, Code: rest.JSONErrorCodeUnknownMessage},
+			&rest.Error{Response: &http.Response{StatusCode: http.StatusForbidden}, Code: rest.JSONErrorCodeMissingAccess},
+			errors.New("transient 500"),
+		}
+		for i, simErr := range errs {
+			r := newFakeSessionThreadREST()
+			r.channels[parentCh] = mustTextChannel(t, parentCh)
+			r.updateMsgErrFn = func(_, _ snowflake.ID, _ disgodiscord.MessageUpdate, _ int) error {
+				return simErr
+			}
+			snap := PlaybackSnapshot{
+				GuildID: guildID,
+				State:   PlaybackPlaying,
+				Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Err Track"}},
+			}
+			mgr := NewSessionThreadManager(SessionThreadOptions{
+				REST:           r,
+				UpdateInterval: time.Hour,
+				SnapshotFn:     func(snowflake.ID) PlaybackSnapshot { return snap },
+			})
+			mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+			mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 1})
+			waitThreadUntil(t, 2*time.Second, func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return len(r.msgCreates) == 2
+			}, "expected message created")
+
+			if err := mgr.ArchiveSession(context.Background(), guildID); err != nil {
+				t.Fatalf("case %d: ArchiveSession returned unexpected error: %v", i, err)
+			}
+			r.mu.Lock()
+			archived := len(r.archivedThreads)
+			r.mu.Unlock()
+			if archived != 1 {
+				t.Fatalf("case %d: expected ArchiveThread even when UpdateMessage failed, got %d", i, archived)
+			}
+			_ = mgr.Shutdown(context.Background())
+		}
+	})
+
+	// 5. Concurrent termination & track transition must not edit a newer session's message.
+	t.Run("ConcurrentTerminationAndNewSessionIsolation", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+		var (
+			gateUpdate atomic.Bool
+			inUpdateCh = make(chan struct{}, 2)
+			relUpdate  = make(chan struct{})
+			mu         sync.Mutex
+			snap       = PlaybackSnapshot{
+				GuildID: guildID,
+				State:   PlaybackPlaying,
+				Elapsed: 10 * time.Second,
+				Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Old Track", Metadata: audio.TrackMetadata{Title: "Old Track", Duration: 100 * time.Second}}},
+			}
+		)
+		r.onUpdateMsg = func(_, _ snowflake.ID, _ disgodiscord.MessageUpdate) {
+			if gateUpdate.CompareAndSwap(true, false) {
+				inUpdateCh <- struct{}{}
+				<-relUpdate
+			}
+		}
+
+		mgr := NewSessionThreadManager(SessionThreadOptions{
+			REST:           r,
+			UpdateInterval: time.Hour,
+			SnapshotFn: func(snowflake.ID) PlaybackSnapshot {
+				mu.Lock()
+				defer mu.Unlock()
+				return snap
+			},
+		})
+		defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+		mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+		mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 1})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.msgCreates) == 2
+		}, "expected Old Track created")
+
+		// Block worker inside UpdateMessage, then start ArchiveSession concurrently.
+		gateUpdate.Store(true)
+		mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPause})
+		<-inUpdateCh
+
+		archDone := make(chan error, 1)
+		go func() {
+			archDone <- mgr.ArchiveSession(context.Background(), guildID)
+		}()
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return mgr.ThreadID(guildID) == 0
+		}, "expected ArchiveSession to detach old session")
+
+		// Start a newer session concurrently while ArchiveSession is waiting on the old worker.
+		mu.Lock()
+		snap.Current = &QueueTrack{ID: 2, Spec: TrackSpec{DisplayName: "New Track", Metadata: audio.TrackMetadata{Title: "New Track", Duration: 100 * time.Second}}}
+		mu.Unlock()
+		mgr.EnsureSession(context.Background(), guildID, voice2, parentCh)
+		mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 2})
+
+		close(relUpdate)
+		if err := <-archDone; err != nil {
+			t.Fatalf("ArchiveSession error: %v", err)
+		}
+
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.msgCreates) == 4 // 2 sessions * (parent notice + Now Playing)
+		}, "expected New Track created in new session")
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, u := range r.msgUpdates {
+			b, _ := json.Marshal(u.msg)
+			if strings.Contains(string(b), "New Track") && strings.Contains(string(b), "Session ended") {
+				t.Fatalf("ArchiveSession must never finalize New Track's message: %s", string(b))
+			}
+		}
+	})
+}

@@ -143,6 +143,7 @@ type guildThreadSession struct {
 	nowPlayingMsgID   snowflake.ID
 	nowPlayingTrackID uint64
 	nowPlayingTrack   *QueueTrack
+	lastElapsed       time.Duration
 	parentNoticed     bool
 	threadDisabled  bool
 	stopped         bool
@@ -378,7 +379,6 @@ func (m *SessionThreadManager) ArchiveSession(ctx context.Context, guildID snowf
 	sess.sessionGen++
 	cancel := sess.workerCancel
 	doneCh := sess.doneCh
-	threadID := sess.threadID
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -390,20 +390,7 @@ func (m *SessionThreadManager) ArchiveSession(ctx context.Context, guildID snowf
 		return ctx.Err()
 	}
 
-	if threadID != 0 && m.rest != nil {
-		archCtx, archCancel := context.WithTimeout(ctx, m.archiveTimeout)
-		err := m.rest.ArchiveThread(archCtx, threadID)
-		archCancel()
-		if err != nil && !isThreadUnavailableErr(err) {
-			m.logger.Warn("failed to archive session thread",
-				slog.Uint64("guild_id", uint64(guildID)),
-				slog.Uint64("thread_id", uint64(threadID)),
-				slog.Any("err", err),
-			)
-			return err
-		}
-	}
-	return nil
+	return m.finalizeAndArchiveSession(ctx, sess, "archived")
 }
 
 // Shutdown stops all session workers and archives active session threads within ctx.
@@ -452,8 +439,8 @@ func (m *SessionThreadManager) Shutdown(ctx context.Context) error {
 		return drainCtx.Err()
 	}
 
-	// Phase B: Best-effort archive active session threads using a separate cleanup
-	// context (falling back to archiveTimeout if caller ctx already expired).
+	// Phase B: Best-effort finalize and archive active session threads using a separate
+	// cleanup context (falling back to archiveTimeout if caller ctx already expired).
 	var errs []error
 	if m.rest != nil {
 		for _, sess := range detached {
@@ -464,10 +451,7 @@ func (m *SessionThreadManager) Shutdown(ctx context.Context) error {
 			if archParent.Err() != nil {
 				archParent = context.Background()
 			}
-			archCtx, archCancel := context.WithTimeout(archParent, m.archiveTimeout)
-			err := m.rest.ArchiveThread(archCtx, sess.threadID)
-			archCancel()
-			if err != nil && !isThreadUnavailableErr(err) {
+			if err := m.finalizeAndArchiveSession(archParent, sess, "shutdown"); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -486,15 +470,56 @@ func (m *SessionThreadManager) teardownDetachedSession(sess *guildThreadSession)
 	if m.lifecycleCtx.Err() != nil || sess.threadID == 0 || m.rest == nil {
 		return
 	}
-	archCtx, archCancel := context.WithTimeout(m.lifecycleCtx, m.archiveTimeout)
-	defer archCancel()
-	if err := m.rest.ArchiveThread(archCtx, sess.threadID); err != nil && !isThreadUnavailableErr(err) {
-		m.logger.Warn("failed to archive replaced session thread",
+	_ = m.finalizeAndArchiveSession(m.lifecycleCtx, sess, "replaced")
+}
+
+// finalizeAndArchiveSession updates any active Now Playing message to Session ended
+// before archiving the thread. Must only be called after the session worker has exited.
+func (m *SessionThreadManager) finalizeAndArchiveSession(ctx context.Context, sess *guildThreadSession, reason string) error {
+	if m == nil || sess == nil || sess.threadID == 0 || m.rest == nil {
+		return nil
+	}
+	if ctx == nil || ctx.Err() != nil {
+		ctx = context.Background()
+	}
+
+	if sess.nowPlayingMsgID != 0 {
+		msgID := sess.nowPlayingMsgID
+		sess.nowPlayingMsgID = 0
+		var pres ResponsePresentation
+		if sess.nowPlayingTrack != nil {
+			pres = presentSessionEnded(*sess.nowPlayingTrack, m.contextFn(sess.guildID), sess.lastElapsed)
+		} else {
+			pres = presentStatus(ToneInfo, "Playback session ended.")
+			pres.Title = "Session Ended"
+		}
+		if err := m.updatePresentationMessage(ctx, sess.threadID, msgID, pres); err != nil &&
+			!errors.Is(err, context.Canceled) &&
+			!isUnknownMessageErr(err) &&
+			!isThreadUnavailableErr(err) {
+			m.logger.Warn("failed to finalize session thread message before archive",
+				slog.String("reason", reason),
+				slog.Uint64("guild_id", uint64(sess.guildID)),
+				slog.Uint64("thread_id", uint64(sess.threadID)),
+				slog.Uint64("message_id", uint64(msgID)),
+				slog.Any("err", err),
+			)
+		}
+	}
+
+	archCtx, archCancel := context.WithTimeout(ctx, m.archiveTimeout)
+	err := m.rest.ArchiveThread(archCtx, sess.threadID)
+	archCancel()
+	if err != nil && !isThreadUnavailableErr(err) {
+		m.logger.Warn("failed to archive session thread",
+			slog.String("reason", reason),
 			slog.Uint64("guild_id", uint64(sess.guildID)),
 			slog.Uint64("thread_id", uint64(sess.threadID)),
 			slog.Any("err", err),
 		)
+		return err
 	}
+	return nil
 }
 
 func (m *SessionThreadManager) resolveParentChannel(ctx context.Context, originChannelID snowflake.ID) (snowflake.ID, bool) {
@@ -777,6 +802,7 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 			sess.nowPlayingMsgID = createdMsgID
 			sess.nowPlayingTrackID = snap.Current.ID
 			sess.nowPlayingTrack = activeTrack
+			sess.lastElapsed = snap.Elapsed
 		}
 		m.mu.Unlock()
 		return snap.State == PlaybackPlaying
@@ -794,6 +820,7 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 		m.mu.Lock()
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
 			sess.nowPlayingTrack = activeTrack
+			sess.lastElapsed = snap.Elapsed
 		}
 		m.mu.Unlock()
 		return snap.State == PlaybackPlaying
@@ -803,6 +830,7 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
 			sess.nowPlayingMsgID = 0
 			sess.nowPlayingTrack = nil
+			sess.lastElapsed = 0
 		}
 		m.mu.Unlock()
 		createdMsgID, recErr := m.sendPresentationMessage(workerCtx, targetCh, pres)
@@ -815,6 +843,7 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 			sess.nowPlayingMsgID = createdMsgID
 			sess.nowPlayingTrackID = snap.Current.ID
 			sess.nowPlayingTrack = activeTrack
+			sess.lastElapsed = snap.Elapsed
 		}
 		m.mu.Unlock()
 		return snap.State == PlaybackPlaying

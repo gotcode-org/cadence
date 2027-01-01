@@ -1276,3 +1276,39 @@ func TestPresentSkipURLNormalization(t *testing.T) {
 		t.Fatalf("presentSkipWarning valid TitleURL = %q", skWarnGood.TitleURL)
 	}
 }
+
+func TestPresentSessionEnded(t *testing.T) {
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc"}
+	known := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName: "Ended Song",
+			Metadata: audio.TrackMetadata{
+				Title:      "Ended Song",
+				Artist:     "Artist",
+				Duration:   200 * time.Second,
+				ArtworkURL: "https://cdn.example.com/art.png",
+			},
+		},
+	}
+
+	pMid := presentSessionEnded(known, pctx, 50*time.Second)
+	if pMid.Thumbnail != "https://cdn.example.com/art.png" {
+		t.Fatalf("Thumbnail = %q, want preserved artwork", pMid.Thumbnail)
+	}
+	plainMid := RenderPlainText(pMid)
+	for _, want := range []string{"Session Ended", "Ended Song", "Artist", "Status: Session ended", "00:50 / 03:20 (25%)", "-02:30"} {
+		if !strings.Contains(plainMid, want) {
+			t.Fatalf("mid ended missing %q in:\n%s", want, plainMid)
+		}
+	}
+	if strings.Contains(plainMid, "Completed") || strings.Contains(plainMid, "100%") || strings.Contains(plainMid, "-00:00") || strings.Contains(plainMid, "Up Next") {
+		t.Fatalf("mid ended must not show Completed, 100%%, -00:00, or Up Next:\n%s", plainMid)
+	}
+
+	pEdge := presentSessionEnded(known, pctx, 200*time.Second)
+	plainEdge := RenderPlainText(pEdge)
+	if !strings.Contains(plainEdge, "Session ended") || strings.Contains(plainEdge, "Completed") || strings.Contains(plainEdge, "100%") || strings.Contains(plainEdge, "-00:00") {
+		t.Fatalf("boundary ended must show Session ended without Completed, 100%%, or -00:00:\n%s", plainEdge)
+	}
+}

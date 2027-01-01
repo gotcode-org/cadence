@@ -1152,6 +1152,10 @@ func presentSessionStopped(track QueueTrack, pctx PlaybackContext, elapsed time.
 	return presentSessionEndedWithProgress("Playback Stopped", track, pctx, "Stopped", elapsed)
 }
 
+func presentSessionEnded(track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
+	return presentSessionEndedWithProgress("Session Ended", track, pctx, "Session ended", elapsed)
+}
+
 func presentSessionEndedWithProgress(title string, track QueueTrack, pctx PlaybackContext, status string, elapsed time.Duration) ResponsePresentation {
 	pres := presentTrackDetails(
 		title,

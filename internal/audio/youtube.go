@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +41,7 @@ const (
 	// DefaultYouTubeResolveTimeout bounds YouTube metadata resolution.
 	DefaultYouTubeResolveTimeout = 10 * time.Second
 	// DefaultYouTubePlaylistResolveTimeout bounds YouTube flat playlist extraction.
-	DefaultYouTubePlaylistResolveTimeout = 30 * time.Second
+	DefaultYouTubePlaylistResolveTimeout = 2 * time.Minute
 	// DefaultYouTubeTrackOpenTimeout is the authoritative default overall budget
 	// for opening a YouTube track (direct FFmpeg attempt plus yt-dlp fallback).
 	DefaultYouTubeTrackOpenTimeout = 25 * time.Second
@@ -49,9 +50,10 @@ const (
 	// DefaultYouTubeStreamMaxAge bounds how long extracted direct-stream URLs remain eligible.
 	DefaultYouTubeStreamMaxAge = 5 * time.Minute
 
-	maxYouTubeMetadataBytes  = 8 << 20 // 8 MiB
-	maxYTDLPDiagnosticBytes  = 512
-	youtubeReadinessBufBytes = 4096
+	maxYouTubeMetadataBytes       = 8 << 20 // 8 MiB
+	maxYTDLPDiagnosticBytes       = 512
+	youtubeReadinessBufBytes      = 4096
+	defaultYouTubeRadioMaxEntries = 1000
 )
 
 var (
@@ -145,6 +147,9 @@ func ParseYouTubeVideoURL(raw string) (string, error) {
 		switch {
 		case cleanPath == "watch" || cleanPath == "":
 			if v := strings.TrimSpace(q.Get("v")); v != "" {
+				if listID := strings.TrimSpace(q.Get("list")); isRadioPlaylistID(listID) && youtubeVideoIDPattern.MatchString(v) && youtubePlaylistIDPattern.MatchString(listID) {
+					return "", ErrYouTubePlaylistUnsupported
+				}
 				videoID = v
 			} else if strings.TrimSpace(q.Get("list")) != "" {
 				return "", ErrYouTubePlaylistUnsupported
@@ -177,9 +182,10 @@ func ParseYouTubeVideoURL(raw string) (string, error) {
 }
 
 // ParseYouTubePlaylistURL validates raw as an ordinary YouTube playlist URL
-// (/playlist?list=<id> or /watch?list=<id> without v=) and returns its canonical
-// https://www.youtube.com/playlist?list=<id> form. Radio/mix playlists (RD...)
-// and URLs specifying v= are rejected.
+// (/playlist?list=<id> or /watch?list=<id> without v=) or a seeded YouTube
+// Radio/Mix URL (/watch?v=<videoID>&list=RD...) and returns its canonical URL.
+// Seedless RD... URLs are rejected with ErrYouTubeRadioUnsupported, and ordinary
+// playlist URLs with v= are rejected as single videos.
 func ParseYouTubePlaylistURL(raw string) (string, error) {
 	u, host, cleanPath, err := parseYouTubeBaseURL(raw)
 	if err != nil {
@@ -192,17 +198,28 @@ func ParseYouTubePlaylistURL(raw string) (string, error) {
 		return "", fmt.Errorf("%w: unsupported YouTube playlist path", ErrInvalidYouTubeURL)
 	}
 	q := u.Query()
-	if strings.TrimSpace(q.Get("v")) != "" {
-		return "", fmt.Errorf("%w: video URLs with v= are handled as single videos", ErrInvalidYouTubeURL)
-	}
 	listID := strings.TrimSpace(q.Get("list"))
 	if listID == "" || !youtubePlaylistIDPattern.MatchString(listID) {
 		return "", fmt.Errorf("%w: missing or invalid playlist id", ErrInvalidYouTubeURL)
 	}
-	if strings.HasPrefix(strings.ToUpper(listID), "RD") {
-		return "", ErrYouTubeRadioUnsupported
+	v := strings.TrimSpace(q.Get("v"))
+	if isRadioPlaylistID(listID) {
+		if v == "" {
+			return "", ErrYouTubeRadioUnsupported
+		}
+		if !youtubeVideoIDPattern.MatchString(v) {
+			return "", fmt.Errorf("%w: invalid video id", ErrInvalidYouTubeURL)
+		}
+		return "https://www.youtube.com/watch?v=" + v + "&list=" + listID, nil
+	}
+	if v != "" {
+		return "", fmt.Errorf("%w: video URLs with v= are handled as single videos", ErrInvalidYouTubeURL)
 	}
 	return "https://www.youtube.com/playlist?list=" + listID, nil
+}
+
+func isRadioPlaylistID(listID string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(listID)), "RD")
 }
 
 // YouTubeOptions configures yt-dlp metadata resolution and audio stream extraction.
@@ -381,14 +398,38 @@ type YouTubePlaylistEntry struct {
 	Metadata TrackMetadata
 }
 
-// YouTubePlaylist represents an extracted ordinary YouTube playlist.
+// PlaylistKind identifies whether an extracted YouTube playlist is a finite
+// ordinary playlist or a dynamically generated Radio/Mix feed.
+type PlaylistKind string
+
+const (
+	PlaylistKindOrdinary PlaylistKind = "ordinary"
+	PlaylistKindRadioMix PlaylistKind = "radio_mix"
+)
+
+// YouTubePlaylistCompleteness describes whether a playlist extraction reached
+// verified completion, hit a safety limit, or has uncertain completeness.
+type YouTubePlaylistCompleteness string
+
+const (
+	PlaylistComplete  YouTubePlaylistCompleteness = "complete"
+	PlaylistTruncated YouTubePlaylistCompleteness = "truncated"
+	PlaylistUncertain YouTubePlaylistCompleteness = "uncertain"
+)
+
+// YouTubePlaylist represents an extracted YouTube playlist or Radio/Mix snapshot.
 type YouTubePlaylist struct {
-	ID           string
-	Title        string
-	Uploader     string
-	SourceURL    string
-	Entries      []YouTubePlaylistEntry
-	SkippedCount int
+	ID             string
+	Title          string
+	Uploader       string
+	SourceURL      string
+	Kind           PlaylistKind
+	Completeness   YouTubePlaylistCompleteness
+	LimitApplied   int
+	RawEntryCount  int
+	DuplicateCount int
+	Entries        []YouTubePlaylistEntry
+	SkippedCount   int
 }
 
 type ytdlpPlaylistEntryJSON struct {
@@ -434,6 +475,11 @@ func (r *YouTubeResolver) ResolveVideo(ctx context.Context, rawURL string) (Trac
 }
 
 func (r *YouTubeResolver) runYTDLPJSON(ctx context.Context, timeout time.Duration, ytdlpArgs []string) ([]byte, error) {
+	raw, _, err := r.runYTDLPJSONWithStderr(ctx, timeout, ytdlpArgs)
+	return raw, err
+}
+
+func (r *YouTubeResolver) runYTDLPJSONWithStderr(ctx context.Context, timeout time.Duration, ytdlpArgs []string) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -458,13 +504,13 @@ func (r *YouTubeResolver) runYTDLPJSON(ctx context.Context, timeout time.Duratio
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrYouTubeExtractorUnavailable, err)
+		return nil, "", fmt.Errorf("%w: %w", ErrYouTubeExtractorUnavailable, err)
 	}
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return nil, ErrYouTubeExtractorUnavailable
+			return nil, "", ErrYouTubeExtractorUnavailable
 		}
-		return nil, fmt.Errorf("%w: %w", ErrYouTubeExtractorUnavailable, err)
+		return nil, "", fmt.Errorf("%w: %w", ErrYouTubeExtractorUnavailable, err)
 	}
 
 	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxYouTubeMetadataBytes+1))
@@ -477,20 +523,23 @@ func (r *YouTubeResolver) runYTDLPJSON(ctx context.Context, timeout time.Duratio
 
 	if oversized {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, "", ctx.Err()
 		}
-		return nil, ErrYouTubeMetadataTooLarge
+		return nil, "", ErrYouTubeMetadataTooLarge
 	}
 	if runCtx.Err() != nil {
-		return nil, runCtx.Err()
+		if diag := sanitizeYTDLPDiagnostic(stderr.String(), maxYTDLPDiagnosticBytes); diag != "" {
+			return nil, "", fmt.Errorf("yt-dlp failed (%s): %w", diag, runCtx.Err())
+		}
+		return nil, "", runCtx.Err()
 	}
 	if readErr != nil {
-		return nil, fmt.Errorf("read yt-dlp metadata: %w", readErr)
+		return nil, "", fmt.Errorf("read yt-dlp metadata: %w", readErr)
 	}
 	if waitErr != nil {
-		return nil, classifyYTDLPError(waitErr, stderr.String())
+		return nil, "", classifyYTDLPError(waitErr, stderr.String())
 	}
-	return raw, nil
+	return raw, stderr.String(), nil
 }
 
 // ResolveVideoStream validates rawURL and extracts bounded TrackMetadata along with
@@ -559,25 +608,37 @@ func (r *YouTubeResolver) ResolveVideoStream(ctx context.Context, rawURL string)
 	}, nil
 }
 
-// ResolvePlaylist validates rawURL as an ordinary YouTube playlist and extracts
-// ordered, playable video entries via yt-dlp --flat-playlist without downloading
-// media or resolving per-video streaming formats.
+// ResolvePlaylist validates rawURL as an ordinary YouTube playlist or seeded
+// Radio/Mix URL and extracts ordered, playable video entries via yt-dlp --flat-playlist
+// without downloading media or resolving per-video streaming formats.
 func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string) (YouTubePlaylist, error) {
 	canonicalURL, err := ParseYouTubePlaylistURL(rawURL)
 	if err != nil {
 		return YouTubePlaylist{}, err
 	}
+	kind := PlaylistKindOrdinary
+	limitApplied := 0
+	if u, parseErr := url.Parse(canonicalURL); parseErr == nil && isRadioPlaylistID(u.Query().Get("list")) {
+		kind = PlaylistKindRadioMix
+		limitApplied = defaultYouTubeRadioMaxEntries
+	}
+
 	timeout := r.opts.PlaylistResolveTimeout
 	if timeout <= 0 {
 		timeout = DefaultYouTubePlaylistResolveTimeout
 	}
-	raw, err := r.runYTDLPJSON(ctx, timeout, []string{
+	ytdlpArgs := []string{
 		"--flat-playlist",
 		"--skip-download",
 		"--dump-single-json",
-		"--no-warnings",
-		"--", canonicalURL,
-	})
+		"--extractor-args", "youtube:raise_incomplete_data",
+	}
+	if kind == PlaylistKindRadioMix {
+		ytdlpArgs = append(ytdlpArgs, "--playlist-end", strconv.Itoa(limitApplied+1))
+	}
+	ytdlpArgs = append(ytdlpArgs, "--", canonicalURL)
+
+	raw, stderrOut, err := r.runYTDLPJSONWithStderr(ctx, timeout, ytdlpArgs)
 	if err != nil {
 		return YouTubePlaylist{}, err
 	}
@@ -587,14 +648,29 @@ func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string) (Y
 		return YouTubePlaylist{}, fmt.Errorf("parse yt-dlp playlist metadata: %w", err)
 	}
 
-	entries := make([]YouTubePlaylistEntry, 0, len(parsed.Entries))
+	rawEntries := parsed.Entries
+	hitLimit := false
+	if kind == PlaylistKindRadioMix && len(rawEntries) > limitApplied {
+		hitLimit = true
+		rawEntries = rawEntries[:limitApplied]
+	}
+	rawCount := len(rawEntries)
+
+	entries := make([]YouTubePlaylistEntry, 0, len(rawEntries))
+	seenIDs := make(map[string]struct{}, len(rawEntries))
 	skipped := 0
-	for _, rawEntry := range parsed.Entries {
+	duplicates := 0
+	for _, rawEntry := range rawEntries {
 		if !isPlayableFlatPlaylistEntry(rawEntry) {
 			skipped++
 			continue
 		}
 		id := strings.TrimSpace(rawEntry.ID)
+		if _, dup := seenIDs[id]; dup {
+			duplicates++
+		} else {
+			seenIDs[id] = struct{}{}
+		}
 		videoURL := "https://www.youtube.com/watch?v=" + id
 		title := strings.TrimSpace(rawEntry.Title)
 		if title == "" {
@@ -634,22 +710,46 @@ func (r *YouTubeResolver) ResolvePlaylist(ctx context.Context, rawURL string) (Y
 		return YouTubePlaylist{}, fmt.Errorf("%w: playlist has %d playable entries (maximum %d)", ErrYouTubePlaylistTooLarge, len(entries), r.opts.PlaylistMaxEntries)
 	}
 
+	completeness := PlaylistComplete
+	if kind == PlaylistKindRadioMix {
+		if hitLimit {
+			completeness = PlaylistTruncated
+		} else {
+			completeness = PlaylistUncertain
+		}
+	} else if hasYTDLPWarning(stderrOut) {
+		completeness = PlaylistUncertain
+	}
+
 	plTitle := strings.TrimSpace(parsed.Title)
 	if plTitle == "" {
-		plTitle = "YouTube Playlist"
+		if kind == PlaylistKindRadioMix {
+			plTitle = "YouTube Mix"
+		} else {
+			plTitle = "YouTube Playlist"
+		}
 	}
 	uploader := strings.TrimSpace(parsed.Channel)
 	if uploader == "" {
 		uploader = strings.TrimSpace(parsed.Uploader)
 	}
 	return YouTubePlaylist{
-		ID:           strings.TrimSpace(parsed.ID),
-		Title:        plTitle,
-		Uploader:     uploader,
-		SourceURL:    canonicalURL,
-		Entries:      entries,
-		SkippedCount: skipped,
+		ID:             strings.TrimSpace(parsed.ID),
+		Title:          plTitle,
+		Uploader:       uploader,
+		SourceURL:      canonicalURL,
+		Kind:           kind,
+		Completeness:   completeness,
+		LimitApplied:   limitApplied,
+		RawEntryCount:  rawCount,
+		DuplicateCount: duplicates,
+		Entries:        entries,
+		SkippedCount:   skipped,
 	}, nil
+}
+
+func hasYTDLPWarning(stderr string) bool {
+	return strings.Contains(stderr, "WARNING:")
 }
 
 func isUnavailableAvailability(avail string) bool {

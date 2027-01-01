@@ -146,6 +146,33 @@ func TestYTDLPHelperProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString(`{"id":"PLfour","title":"Four Tracks","entries":[` +
 			`{"id":"11111111111","title":"T1"},{"id":"22222222222","title":"T2"},{"id":"33333333333","title":"T3"},{"id":"44444444444","title":"T4"}]}`)
 		os.Exit(0)
+	case "playlist_warn_ok":
+		_, _ = os.Stderr.WriteString("WARNING: [youtube:tab] Incomplete data received\n")
+		_, _ = os.Stdout.WriteString(`{"id":"PLwarn","title":"Warn Playlist","entries":[{"id":"11111111111","title":"T1"}]}`)
+		os.Exit(0)
+	case "playlist_incomplete_fatal":
+		_, _ = os.Stderr.WriteString("ERROR: [youtube:tab] Incomplete data received\n")
+		os.Exit(1)
+	case "playlist_dups":
+		_, _ = os.Stdout.WriteString(`{"id":"RD91w6Q2tytLc","title":"Mix With Dups","entries":[` +
+			`{"id":"11111111111","title":"T1"},` +
+			`{"id":"22222222222","title":"T2"},` +
+			`{"id":"11111111111","title":"T1"},` +
+			`{"id":"33333333333","title":"T3"},` +
+			`{"id":"11111111111","title":"T1"}]}`)
+		os.Exit(0)
+	case "radio_sentinel_hit":
+		var b strings.Builder
+		b.WriteString(`{"id":"RD91w6Q2tytLc","title":"Mix Sentinel","entries":[`)
+		for i := 0; i < defaultYouTubeRadioMaxEntries+1; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"id":"%011d","title":"Track %d"}`, i+1, i+1)
+		}
+		b.WriteString(`]}`)
+		_, _ = os.Stdout.WriteString(b.String())
+		os.Exit(0)
 	default:
 		os.Exit(1)
 	}
@@ -826,7 +853,23 @@ func TestParseYouTubePlaylistURL(t *testing.T) {
 		}
 	}
 
-	// Radio/mix playlists (RD...) must be rejected with ErrYouTubeRadioUnsupported.
+	// Seeded Radio/mix URLs (watch?v=VIDEO&list=RD...) are accepted with seed preserved;
+	// seedless RD... URLs (/playlist?list=RD..., /watch?list=RD...) remain rejected with ErrYouTubeRadioUnsupported.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"https://www.youtube.com/watch?v=91w6Q2tytLc&list=RD91w6Q2tytLc", "https://www.youtube.com/watch?v=91w6Q2tytLc&list=RD91w6Q2tytLc"},
+		{"https://music.youtube.com/watch?v=91w6Q2tytLc&list=RDMM&index=1", "https://www.youtube.com/watch?v=91w6Q2tytLc&list=RDMM"},
+	} {
+		got, err := ParseYouTubePlaylistURL(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseYouTubePlaylistURL(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+		if _, vErr := ParseYouTubeVideoURL(tc.in); !errors.Is(vErr, ErrYouTubePlaylistUnsupported) {
+			t.Fatalf("ParseYouTubeVideoURL(%q) = %v, want ErrYouTubePlaylistUnsupported", tc.in, vErr)
+		}
+	}
 	for _, raw := range []string{
 		"https://www.youtube.com/playlist?list=RD91w6Q2tytLc",
 		"https://music.youtube.com/playlist?list=rdMM12345",
@@ -882,16 +925,16 @@ func TestYouTubeResolverResolvePlaylist(t *testing.T) {
 		t.Fatalf("ResolvePlaylist(ok) error: %v", err)
 	}
 	argLine := strings.Join(capturedArgs, " ")
-	for _, wantArg := range []string{"--flat-playlist", "--skip-download", "--dump-single-json", "--no-warnings", "-- " + playlistURL} {
+	for _, wantArg := range []string{"--flat-playlist", "--skip-download", "--dump-single-json", "--extractor-args youtube:raise_incomplete_data", "-- " + playlistURL} {
 		if !strings.Contains(argLine, wantArg) {
 			t.Fatalf("expected arg %q in %q", wantArg, argLine)
 		}
 	}
-	if strings.Contains(argLine, "--no-playlist") || strings.Contains(argLine, "bestaudio") {
-		t.Fatalf("unexpected single-video arg in playlist extraction: %q", argLine)
+	if strings.Contains(argLine, "--no-playlist") || strings.Contains(argLine, "bestaudio") || strings.Contains(argLine, "--no-warnings") || strings.Contains(argLine, "--verbose") || strings.Contains(argLine, "--playlist-end") {
+		t.Fatalf("unexpected arg in ordinary playlist extraction: %q", argLine)
 	}
-	if pl.Title != "Test Playlist" || pl.Uploader != "Playlist Owner" || pl.SkippedCount != 4 {
-		t.Fatalf("unexpected playlist header/skip: %+v", pl)
+	if pl.Title != "Test Playlist" || pl.Uploader != "Playlist Owner" || pl.SkippedCount != 4 || pl.Kind != PlaylistKindOrdinary || pl.Completeness != PlaylistComplete || pl.RawEntryCount != 6 || pl.DuplicateCount != 0 {
+		t.Fatalf("unexpected playlist header/metadata: %+v", pl)
 	}
 	if len(pl.Entries) != 2 ||
 		pl.Entries[0].ID != "dQw4w9WgXcQ" || pl.Entries[0].Metadata.SourceURL != "https://www.youtube.com/watch?v=dQw4w9WgXcQ" ||
@@ -949,13 +992,22 @@ func TestYouTubeResolverResolvePlaylist(t *testing.T) {
 	}
 
 	// 5. Timeout and cancellation.
+	if DefaultYouTubePlaylistResolveTimeout != 2*time.Minute {
+		t.Fatalf("DefaultYouTubePlaylistResolveTimeout = %v, want 2m", DefaultYouTubePlaylistResolveTimeout)
+	}
 	rStall := NewYouTubeResolver(YouTubeOptions{
 		CacheDir:               t.TempDir(),
 		PlaylistResolveTimeout: 40 * time.Millisecond,
-		cmdFn:                  ytdlpHelperFactory("stream_stall"),
+		cmdFn:                  ytdlpHelperFactory("stream_adversarial_stall"),
 	})
-	if _, err := rStall.ResolvePlaylist(ctx, playlistURL); !errors.Is(err, context.DeadlineExceeded) {
+	_, err = rStall.ResolvePlaylist(ctx, playlistURL)
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ResolvePlaylist(timeout) = %v, want context.DeadlineExceeded", err)
+	}
+	for _, secret := range []string{"STALLCOOKIE123", "STALLSIG456", "STALLPOT789", "googlevideo.com"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("ResolvePlaylist timeout error leaked %q: %q", secret, err.Error())
+		}
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
@@ -973,5 +1025,60 @@ func TestYouTubeResolverResolvePlaylist(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("ResolvePlaylist error leaked %q: %q", secret, err.Error())
 		}
+	}
+
+	// 7. Incomplete-data warning marks ordinary playlist Uncertain; fatal incomplete-data returns error.
+	rWarn := NewYouTubeResolver(YouTubeOptions{CacheDir: t.TempDir(), cmdFn: ytdlpHelperFactory("playlist_warn_ok")})
+	plWarn, err := rWarn.ResolvePlaylist(ctx, playlistURL)
+	if err != nil || plWarn.Completeness != PlaylistUncertain {
+		t.Fatalf("ResolvePlaylist(warn) = (completeness=%q, %v), want (uncertain, nil)", plWarn.Completeness, err)
+	}
+	rFatalInc := NewYouTubeResolver(YouTubeOptions{CacheDir: t.TempDir(), cmdFn: ytdlpHelperFactory("playlist_incomplete_fatal")})
+	if _, err := rFatalInc.ResolvePlaylist(ctx, playlistURL); err == nil {
+		t.Fatal("expected error on fatal incomplete-data failure")
+	}
+}
+
+func TestYouTubeResolverResolveRadioMix(t *testing.T) {
+	ctx := context.Background()
+	mixURL := "https://www.youtube.com/watch?v=91w6Q2tytLc&list=RD91w6Q2tytLc"
+
+	// 1. Below-limit RD Mix preserves seed URL, sets --playlist-end M+1, preserves duplicates, and classifies as Uncertain.
+	var capturedArgs []string
+	rDup := NewYouTubeResolver(YouTubeOptions{
+		CacheDir: t.TempDir(),
+		cmdFn: func(c context.Context, name string, args ...string) *exec.Cmd {
+			capturedArgs = append([]string(nil), args...)
+			return ytdlpHelperFactory("playlist_dups")(c, name, args...)
+		},
+	})
+	pl, err := rDup.ResolvePlaylist(ctx, mixURL)
+	if err != nil {
+		t.Fatalf("ResolvePlaylist(mix) error: %v", err)
+	}
+	argLine := strings.Join(capturedArgs, " ")
+	for _, wantArg := range []string{"--flat-playlist", "--skip-download", "--dump-single-json", "--extractor-args youtube:raise_incomplete_data", "--playlist-end 1001", "-- " + mixURL} {
+		if !strings.Contains(argLine, wantArg) {
+			t.Fatalf("expected arg %q in %q", wantArg, argLine)
+		}
+	}
+	if strings.Contains(argLine, "--no-warnings") || strings.Contains(argLine, "--verbose") || strings.Contains(argLine, "/playlist?list=") {
+		t.Fatalf("unexpected arg or rewritten URL in mix extraction: %q", argLine)
+	}
+	if pl.Kind != PlaylistKindRadioMix || pl.Completeness != PlaylistUncertain || pl.LimitApplied != defaultYouTubeRadioMaxEntries || pl.RawEntryCount != 5 || pl.DuplicateCount != 2 || len(pl.Entries) != 5 {
+		t.Fatalf("unexpected mix metadata: %+v", pl)
+	}
+	if pl.Entries[0].ID != "11111111111" || pl.Entries[2].ID != "11111111111" || pl.Entries[4].ID != "11111111111" {
+		t.Fatalf("duplicates/order not preserved: %+v", pl.Entries)
+	}
+
+	// 2. M+1 sentinel hit classifies as Truncated and retains exactly M entries.
+	rTrunc := NewYouTubeResolver(YouTubeOptions{CacheDir: t.TempDir(), cmdFn: ytdlpHelperFactory("radio_sentinel_hit")})
+	plTrunc, err := rTrunc.ResolvePlaylist(ctx, mixURL)
+	if err != nil {
+		t.Fatalf("ResolvePlaylist(mix sentinel) error: %v", err)
+	}
+	if plTrunc.Kind != PlaylistKindRadioMix || plTrunc.Completeness != PlaylistTruncated || plTrunc.LimitApplied != defaultYouTubeRadioMaxEntries || plTrunc.RawEntryCount != defaultYouTubeRadioMaxEntries || len(plTrunc.Entries) != defaultYouTubeRadioMaxEntries {
+		t.Fatalf("expected Truncated with %d entries, got kind=%q comp=%q raw=%d len=%d", defaultYouTubeRadioMaxEntries, plTrunc.Kind, plTrunc.Completeness, plTrunc.RawEntryCount, len(plTrunc.Entries))
 	}
 }

@@ -66,99 +66,35 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("NowPlayingIdleAndActive", func(t *testing.T) {
-		idle := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{State: PlaybackIdle}, PlaybackContext{})
-		assertValidFencedText(t, idle)
-		if !strings.Contains(idle, "[Music Bot 1] Nothing is currently playing.") {
-			t.Fatalf("unexpected idle response:\n%s", idle)
-		}
-
-		active := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{
-			State: PlaybackPlaying,
-			Current: &QueueTrack{
-				Spec: TrackSpec{
-					DisplayName: "01_my *special* `track` ```mix```.mp3",
-					Metadata: audio.TrackMetadata{
-						Title:    "01_my *special*\n`track` ```mix```\x00.mp3",
-						Artist:   "Synth\rArtist",
-						Album:    "Night Album",
-						Duration: 185 * time.Second,
-						Provider: "local",
-					},
-				},
-				RequestedByName: "Alice\nAdmin",
-			},
-			Queue: []QueueTrack{{ID: 2}},
-		}, PlaybackContext{
-			GuildID:     1,
-			ChannelID:   50,
-			ChannelName: "#music-1",
-		})
-		assertValidFencedText(t, active)
-		if !strings.Contains(active, "NOW PLAYING") ||
-			!strings.Contains(active, "Title: 01_my *special* `track` ` ` `mix` ` `") ||
-			!strings.Contains(active, "Artist: Synth Artist") ||
-			!strings.Contains(active, "Album: Night Album") ||
-			!strings.Contains(active, "Duration: 03:05") ||
-			!strings.Contains(active, "Source: local") ||
-			!strings.Contains(active, "Requested: Alice Admin") ||
-			!strings.Contains(active, "Channel: #music-1") ||
-			!strings.Contains(active, "Status: Playing") ||
-			!strings.Contains(active, "Up next: 1 track") {
-			t.Fatalf("unexpected active nowplaying response:\n%s", active)
-		}
-
-		partial := formatNowPlayingResponse("Music Bot 1", PlaybackSnapshot{
-			State: PlaybackPlaying,
-			Current: &QueueTrack{
-				Spec: TrackSpec{
-					DisplayName: "demo.wav",
-					Metadata:    audio.TrackMetadata{Title: "demo.wav", Provider: "local"},
+	t.Run("RetainedTrackAndDurationHelpers", func(t *testing.T) {
+		track := QueueTrack{
+			Spec: TrackSpec{
+				DisplayName: "01_my *special* `track` ```mix```.mp3",
+				Metadata: audio.TrackMetadata{
+					Title:    "01_my *special*\n`track` ```mix```\x00.mp3",
+					Artist:   "Synth\rArtist",
+					Duration: 185 * time.Second,
 				},
 			},
-		}, PlaybackContext{})
-		assertValidFencedText(t, partial)
-		if strings.Contains(partial, "Artist:") || strings.Contains(partial, "Album:") ||
-			strings.Contains(partial, "Duration:") || strings.Contains(partial, "Requested:") ||
-			strings.Contains(partial, "Channel:") {
-			t.Fatalf("empty optional fields rendered in partial response:\n%s", partial)
+			RequestedByName: "Alice\nAdmin",
 		}
-	})
-
-	t.Run("QueueEmptyPluralAndTruncation", func(t *testing.T) {
-		empty := formatQueueResponse("Music Bot 1", PlaybackSnapshot{}, PlaybackContext{})
-		assertValidFencedText(t, empty)
-		if !strings.Contains(empty, "[Music Bot 1] Playback queue is empty.") {
-			t.Fatalf("unexpected empty queue response:\n%s", empty)
+		if got := trackDisplayTitle(track); got != "01_my *special* `track` ` ` `mix` ` ` .mp3" {
+			t.Fatalf("trackDisplayTitle() = %q", got)
 		}
-
-		longQueue := make([]QueueTrack, 25)
-		for i := range longQueue {
-			longQueue[i] = QueueTrack{
-				ID: uint64(i + 2),
-				Spec: TrackSpec{
-					DisplayName: fmt.Sprintf("track_%02d_%s.flac", i+1, strings.Repeat("x", 140)),
-					Metadata: audio.TrackMetadata{
-						Title:    fmt.Sprintf("track_%02d_%s.flac", i+1, strings.Repeat("x", 140)),
-						Duration: 90 * time.Second,
-					},
-				},
-				RequestedByName: "Bob",
-			}
+		if got := trackMetaDetailLine(track); got != "Synth Artist • 03:05 • req: Alice Admin" {
+			t.Fatalf("trackMetaDetailLine() = %q", got)
 		}
-		truncated := formatQueueResponse("Music Bot 1", PlaybackSnapshot{
-			State:   PlaybackPaused,
-			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "current_song.mp3"}, RequestedByName: "Alice"},
-			Queue:   longQueue,
-		}, PlaybackContext{ChannelName: "#music-1"})
-		assertValidFencedText(t, truncated)
-		if !strings.Contains(truncated, "NOW PLAYING (Paused, #music-1)") ||
-			!strings.Contains(truncated, "  current_song.mp3") ||
-			!strings.Contains(truncated, "    req: Alice") ||
-			!strings.Contains(truncated, "UP NEXT (25)") ||
-			!strings.Contains(truncated, "... and ") ||
-			!strings.Contains(truncated, "Total: 26 tracks") {
-			t.Fatalf("unexpected truncated queue response:\n%s", truncated)
+		if got := formatTrackDuration(3661 * time.Second); got != "1:01:01" {
+			t.Fatalf("formatTrackDuration(3661s) = %q, want 1:01:01", got)
+		}
+		if got := pluralTracks(1); got != "1 track" {
+			t.Fatalf("pluralTracks(1) = %q", got)
+		}
+		if got := pluralTracks(2); got != "2 tracks" {
+			t.Fatalf("pluralTracks(2) = %q", got)
+		}
+		if got := playbackStatusLabel(PlaybackPlaying); got != "Playing" {
+			t.Fatalf("playbackStatusLabel(Playing) = %q", got)
 		}
 	})
 
@@ -176,9 +112,9 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 			{name: "ordinary message", err: errors.New("file not found"), want: "Reason: file not found"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				out := formatIdentityError("Music Bot 1", "Unable to play track.", tc.err)
+				out := formatLegacyError("Unable to play track.", tc.err)
 				assertValidFencedText(t, out)
-				if !strings.Contains(out, "[Music Bot 1] Unable to play track.") || !strings.Contains(out, tc.want) {
+				if !strings.Contains(out, "Unable to play track.") || !strings.Contains(out, tc.want) {
 					t.Fatalf("got:\n%s\nwant substring %q", out, tc.want)
 				}
 			})

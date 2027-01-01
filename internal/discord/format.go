@@ -192,26 +192,6 @@ func wrapCodeBlock(body string) string {
 	return codeFenceOpen + b.String() + codeFenceClose
 }
 
-// identityPrefix returns "[id] " when id is non-empty, or "" otherwise.
-func identityPrefix(id string) string {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return ""
-	}
-	return fmt.Sprintf("[%s] ", id)
-}
-
-// formatIdentityMessage formats a single-line or multi-line confirmation/status
-// message attributed to id inside a fenced `text` block, wrapping long lines
-// for narrow Discord windows.
-func formatIdentityMessage(id string, msg string) string {
-	lines := wrapTextWithIndent(identityPrefix(id)+msg, narrowLineWidth, "", "  ")
-	if len(lines) == 0 {
-		return wrapCodeBlock(identityPrefix(id) + msg)
-	}
-	return wrapCodeBlock(strings.Join(lines, "\n"))
-}
-
 // cleanUserError strips internal Go package prefixes from error strings so user
 // responses remain readable without discarding diagnostic detail.
 func cleanUserError(err error) string {
@@ -235,27 +215,6 @@ func cleanUserError(err error) string {
 		return "unknown error"
 	}
 	return sanitizeCodeBlockText(s)
-}
-
-// formatIdentityError formats a failure response with an optional identity badge
-// and a sanitized Reason line inside a fenced `text` block.
-func formatIdentityError(id string, summary string, err error) string {
-	if err == nil {
-		return formatIdentityMessage(id, summary)
-	}
-	return formatIdentityErrorReason(id, summary, cleanUserError(err))
-}
-
-// formatIdentityErrorReason formats a failure response using a preformatted reason string.
-func formatIdentityErrorReason(id string, summary string, reason string) string {
-	reason = sanitizeCodeBlockText(strings.TrimSpace(reason))
-	if reason == "" {
-		return formatIdentityMessage(id, summary)
-	}
-	var lines []string
-	lines = append(lines, wrapTextWithIndent(identityPrefix(id)+summary, narrowLineWidth, "", "  ")...)
-	lines = append(lines, wrapTextWithIndent(reason, narrowLineWidth, "Reason: ", "  ")...)
-	return wrapCodeBlock(strings.Join(lines, "\n"))
 }
 
 func pluralTracks(n int) string {
@@ -300,96 +259,4 @@ func appendLabeledField(b *strings.Builder, label, value string) {
 		b.WriteByte('\n')
 		b.WriteString(line)
 	}
-}
-
-func formatTrackDetailsBlock(id, heading string, t QueueTrack, pctx PlaybackContext, status, upNext string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s— %s\n", identityPrefix(id), heading)
-	appendLabeledField(&b, "Title", trackDisplayTitle(t))
-	appendLabeledField(&b, "Artist", safeInlineText(t.Spec.Metadata.Artist))
-	appendLabeledField(&b, "Album", safeInlineText(t.Spec.Metadata.Album))
-	appendLabeledField(&b, "Duration", formatTrackDuration(t.Spec.Metadata.Duration))
-	appendLabeledField(&b, "Source", safeInlineText(t.Spec.Metadata.Provider))
-	appendLabeledField(&b, "URL", safeInlineText(t.Spec.Metadata.SourceURL))
-	appendLabeledField(&b, "Requested", trackRequesterName(t))
-	appendLabeledField(&b, "Channel", safeInlineText(pctx.ChannelName))
-	appendLabeledField(&b, "Status", status)
-	appendLabeledField(&b, "Up next", upNext)
-	return wrapCodeBlock(b.String())
-}
-
-// formatNowPlayingResponse renders the `!np` / `/nowplaying` fenced `text` block.
-func formatNowPlayingResponse(id string, snap PlaybackSnapshot, pctx PlaybackContext) string {
-	if snap.Current == nil {
-		return formatIdentityMessage(id, "Nothing is currently playing.")
-	}
-	return formatTrackDetailsBlock(
-		id,
-		"NOW PLAYING",
-		*snap.Current,
-		pctx,
-		playbackStatusLabel(snap.State),
-		pluralTracks(len(snap.Queue)),
-	)
-}
-
-func formatQueuedEntryBlock(prefixIndent, contIndent string, t QueueTrack) string {
-	var lines []string
-	lines = append(lines, wrapTextWithIndent(trackDisplayTitle(t), narrowLineWidth, prefixIndent, contIndent)...)
-	if metaLine := trackMetaDetailLine(t); metaLine != "" {
-		lines = append(lines, wrapTextWithIndent(metaLine, narrowLineWidth, contIndent, contIndent)...)
-	}
-	return strings.Join(lines, "\n")
-}
-
-// formatQueueResponse renders the `!queue` / `/queue` fenced `text` block,
-// cleanly truncating long queues while preserving omitted counts and total tracks.
-func formatQueueResponse(id string, snap PlaybackSnapshot, pctx PlaybackContext) string {
-	if snap.Current == nil && len(snap.Queue) == 0 {
-		return formatIdentityMessage(id, "Playback queue is empty.")
-	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s— PLAYBACK QUEUE\n", identityPrefix(id))
-	total := len(snap.Queue)
-	if snap.Current != nil {
-		total++
-		header := playbackStatusLabel(snap.State)
-		if ch := safeInlineText(pctx.ChannelName); ch != "" {
-			header = fmt.Sprintf("%s, %s", header, ch)
-		}
-		fmt.Fprintf(&b, "\nNOW PLAYING (%s)\n%s", header, formatQueuedEntryBlock("  ", "    ", *snap.Current))
-	} else {
-		fmt.Fprintf(&b, "\nSTATUS\n  %s", playbackStatusLabel(snap.State))
-	}
-
-	if len(snap.Queue) == 0 {
-		fmt.Fprintf(&b, "\n\nUP NEXT\n  No upcoming tracks.\n\nTotal: %s", pluralTracks(total))
-		return wrapCodeBlock(b.String())
-	}
-
-	footerTotal := fmt.Sprintf("\n\nTotal: %s", pluralTracks(total))
-	const maxDisplay = 15
-	maxBody := discordMessageMaxLen - len(codeFenceOpen) - len(codeFenceClose)
-
-	fmt.Fprintf(&b, "\n\nUP NEXT (%d)", len(snap.Queue))
-	shown := 0
-	for i := 0; i < len(snap.Queue) && i < maxDisplay; i++ {
-		entry := "\n" + formatQueuedEntryBlock(fmt.Sprintf("  %d. ", i+1), "     ", snap.Queue[i])
-		remaining := len(snap.Queue) - (i + 1)
-		omitNotice := ""
-		if remaining > 0 {
-			omitNotice = fmt.Sprintf("\n  ... and %d more", remaining)
-		}
-		if b.Len()+len(entry)+len(omitNotice)+len(footerTotal) > maxBody {
-			break
-		}
-		b.WriteString(entry)
-		shown++
-	}
-	if omitted := len(snap.Queue) - shown; omitted > 0 {
-		fmt.Fprintf(&b, "\n  ... and %d more", omitted)
-	}
-	b.WriteString(footerTotal)
-	return wrapCodeBlock(b.String())
 }

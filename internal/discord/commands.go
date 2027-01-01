@@ -2023,13 +2023,13 @@ func (h *commandHandler) handleGuildMessageCreate(e *events.GuildMessageCreate) 
 				return
 			}
 			if err := h.ensureVoiceChannel(opCtx, guildID, *vs.ChannelID); err != nil {
-				h.replyFn(opCtx, channelID, formatIdentityError("", "Unable to connect to voice channel.", err))
+				h.replyFn(opCtx, channelID, formatLegacyError("Unable to connect to voice channel.", err))
 				return
 			}
 			h.replyFn(opCtx, channelID, wrapCodeBlock("Joined voice channel."))
 		case "leave":
 			if err := h.leaveFn(opCtx, guildID); err != nil {
-				h.replyFn(opCtx, channelID, formatIdentityError("", "Unable to leave voice channel.", err))
+				h.replyFn(opCtx, channelID, formatLegacyError("Unable to leave voice channel.", err))
 				return
 			}
 			h.replyFn(opCtx, channelID, wrapCodeBlock("Left voice channel."))
@@ -2056,7 +2056,7 @@ func (h *commandHandler) executePlay(ctx context.Context, guildID, textChannelID
 
 	absPath, err := audio.ResolveMediaPath(h.mediaRootDir, relPath)
 	if err != nil {
-		h.replyFn(ctx, textChannelID, formatIdentityError("", "Invalid media file.", err))
+		h.replyFn(ctx, textChannelID, formatLegacyError("Invalid media file.", err))
 		return
 	}
 
@@ -2064,26 +2064,26 @@ func (h *commandHandler) executePlay(ctx context.Context, guildID, textChannelID
 		BinaryPath: h.ffmpegPath,
 	})
 	if err != nil {
-		h.replyFn(ctx, textChannelID, formatIdentityError("", "Unable to open media decoder.", err))
+		h.replyFn(ctx, textChannelID, formatLegacyError("Unable to open media decoder.", err))
 		return
 	}
 
 	encSrc, err := audio.NewPCMEncoderSource(pcmSrc, audio.PCMEncoderOptions{})
 	if err != nil {
 		_ = pcmSrc.Close()
-		h.replyFn(ctx, textChannelID, formatIdentityError("", "Unable to initialize Opus encoder.", err))
+		h.replyFn(ctx, textChannelID, formatLegacyError("Unable to initialize Opus encoder.", err))
 		return
 	}
 
 	if err := h.ensureVoiceChannel(ctx, guildID, targetVoiceChannel); err != nil {
 		_ = encSrc.Close()
-		h.replyFn(ctx, textChannelID, formatIdentityError("", "Unable to connect to voice channel.", err))
+		h.replyFn(ctx, textChannelID, formatLegacyError("Unable to connect to voice channel.", err))
 		return
 	}
 
 	if err := h.setSourceFn(ctx, guildID, encSrc); err != nil {
 		_ = encSrc.Close()
-		h.replyFn(ctx, textChannelID, formatIdentityError("", "Unable to start playback.", err))
+		h.replyFn(ctx, textChannelID, formatLegacyError("Unable to start playback.", err))
 		return
 	}
 
@@ -2111,10 +2111,23 @@ func (h *commandHandler) executeStop(ctx context.Context, guildID, textChannelID
 		return
 	}
 	if err != nil {
-		h.replyFn(ctx, textChannelID, formatIdentityError("", "Unable to stop playback.", err))
+		h.replyFn(ctx, textChannelID, formatLegacyError("Unable to stop playback.", err))
 		return
 	}
 	h.replyFn(ctx, textChannelID, wrapCodeBlock("Playback stopped."))
+}
+
+func formatLegacyError(summary string, err error) string {
+	if err == nil {
+		return wrapCodeBlock(summary)
+	}
+	reason := strings.TrimSpace(cleanUserError(err))
+	if reason == "" {
+		return wrapCodeBlock(summary)
+	}
+	lines := wrapTextWithIndent(summary, narrowLineWidth, "", "  ")
+	lines = append(lines, wrapTextWithIndent(reason, narrowLineWidth, "Reason: ", "  ")...)
+	return wrapCodeBlock(strings.Join(lines, "\n"))
 }
 
 const maxEmptyChannelGrace = 24 * time.Hour

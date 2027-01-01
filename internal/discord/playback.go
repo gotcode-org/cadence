@@ -266,13 +266,24 @@ type PlaybackSnapshot struct {
 	LastEndReason voice.TrackEndReason
 	LastEndErr    error
 	PendingSkips  []SkippedTrackRecord
+	PendingStops  []StoppedTrackRecord
 }
 
-const maxPendingSkipsPerGuild = 32
+const (
+	maxPendingSkipsPerGuild = 32
+	maxPendingStopsPerGuild = 32
+)
 
 // SkippedTrackRecord captures the identity and final elapsed playback time of a
 // track removed by an explicit PlaybackManager.Skip call.
 type SkippedTrackRecord struct {
+	TrackID uint64
+	Elapsed time.Duration
+}
+
+// StoppedTrackRecord captures the identity and final elapsed playback time of a
+// track stopped by an explicit PlaybackManager.Stop call.
+type StoppedTrackRecord struct {
 	TrackID uint64
 	Elapsed time.Duration
 }
@@ -1581,21 +1592,21 @@ func (m *PlaybackManager) Clear(ctx context.Context, guildID snowflake.ID) (int,
 
 // Stop clears the pending queue and stops the currently playing track.
 func (m *PlaybackManager) Stop(ctx context.Context, guildID snowflake.ID) error {
-	return m.resetGuild(ctx, guildID)
+	return m.resetGuild(ctx, guildID, true)
 }
 
 // HandleLeave clears the pending queue and active track upon explicit !leave.
 func (m *PlaybackManager) HandleLeave(ctx context.Context, guildID snowflake.ID) error {
-	return m.resetGuild(ctx, guildID)
+	return m.resetGuild(ctx, guildID, false)
 }
 
 // HandleExternalDisconnect clears the pending queue and active track when Discord
 // disconnects the identity externally so state is never stranded after Release.
 func (m *PlaybackManager) HandleExternalDisconnect(ctx context.Context, guildID snowflake.ID) error {
-	return m.resetGuild(ctx, guildID)
+	return m.resetGuild(ctx, guildID, false)
 }
 
-func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) error {
+func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID, recordStop bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1625,6 +1636,12 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 	gp.queue = nil
 	wasPaused := gp.state == PlaybackPaused
 	hasCurrent := gp.current != nil
+	var stoppedTrackID uint64
+	var stoppedElapsed time.Duration
+	if hasCurrent && recordStop {
+		stoppedTrackID = gp.current.ID
+		stoppedElapsed = gp.elapsedLocked(m.nowFn())
+	}
 	gp.mu.Unlock()
 
 	if !hasCurrent {
@@ -1655,6 +1672,9 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 		if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil && !isNoSessionErr(unpauseErr) {
 			gp.mu.Lock()
 			gp.clearCurrentLocked(PlaybackPaused)
+			if recordStop {
+				gp.recordStopLocked(stoppedTrackID, stoppedElapsed)
+			}
 			gp.mu.Unlock()
 			return unpauseErr
 		}
@@ -1662,6 +1682,9 @@ func (m *PlaybackManager) resetGuild(ctx context.Context, guildID snowflake.ID) 
 
 	gp.mu.Lock()
 	gp.clearCurrentLocked(PlaybackIdle)
+	if recordStop {
+		gp.recordStopLocked(stoppedTrackID, stoppedElapsed)
+	}
 	gp.mu.Unlock()
 	m.notifyStateChanged(PlaybackStateEvent{
 		GuildID: guildID,
@@ -1740,6 +1763,11 @@ func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
 		skipsCopy = make([]SkippedTrackRecord, len(gp.pendingSkips))
 		copy(skipsCopy, gp.pendingSkips)
 	}
+	var stopsCopy []StoppedTrackRecord
+	if len(gp.pendingStops) > 0 {
+		stopsCopy = make([]StoppedTrackRecord, len(gp.pendingStops))
+		copy(stopsCopy, gp.pendingStops)
+	}
 	return PlaybackSnapshot{
 		GuildID:       guildID,
 		State:         gp.state,
@@ -1749,6 +1777,7 @@ func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
 		LastEndReason: gp.lastEndReason,
 		LastEndErr:    gp.lastEndErr,
 		PendingSkips:  skipsCopy,
+		PendingStops:  stopsCopy,
 	}
 }
 
@@ -1774,6 +1803,33 @@ func (m *PlaybackManager) AckSkips(guildID snowflake.ID, upToTrackID uint64) {
 			gp.pendingSkips = nil
 		} else {
 			gp.pendingSkips = gp.pendingSkips[:n]
+		}
+	}
+	gp.mu.Unlock()
+}
+
+// AckStops discards pending stop records up to and including upToTrackID for guildID.
+func (m *PlaybackManager) AckStops(guildID snowflake.ID, upToTrackID uint64) {
+	if m == nil || guildID == 0 || upToTrackID == 0 || m.closedAtomic.Load() {
+		return
+	}
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return
+	}
+	gp.mu.Lock()
+	if len(gp.pendingStops) > 0 {
+		n := 0
+		for _, rec := range gp.pendingStops {
+			if rec.TrackID > upToTrackID {
+				gp.pendingStops[n] = rec
+				n++
+			}
+		}
+		if n == 0 {
+			gp.pendingStops = nil
+		} else {
+			gp.pendingStops = gp.pendingStops[:n]
 		}
 	}
 	gp.mu.Unlock()
@@ -1864,6 +1920,7 @@ type GuildPlayback struct {
 	lastEndReason    voice.TrackEndReason
 	lastEndErr       error
 	pendingSkips     []SkippedTrackRecord
+	pendingStops     []StoppedTrackRecord
 	resetGen            uint64
 	resettingCount      int
 	openSeq             uint64
@@ -2104,6 +2161,23 @@ func (gp *GuildPlayback) recordSkipLocked(trackID uint64, elapsed time.Duration)
 		elapsed = 0
 	}
 	gp.pendingSkips = append(gp.pendingSkips, SkippedTrackRecord{
+		TrackID: trackID,
+		Elapsed: elapsed,
+	})
+}
+
+// recordStopLocked retains an explicit Stop transition until SessionThreadManager
+// acknowledges it via AckStops. When maxPendingStopsPerGuild unacknowledged records
+// are already retained, newer records are dropped so older unacknowledged records
+// are never evicted.
+func (gp *GuildPlayback) recordStopLocked(trackID uint64, elapsed time.Duration) {
+	if trackID == 0 || len(gp.pendingStops) >= maxPendingStopsPerGuild {
+		return
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	gp.pendingStops = append(gp.pendingStops, StoppedTrackRecord{
 		TrackID: trackID,
 		Elapsed: elapsed,
 	})

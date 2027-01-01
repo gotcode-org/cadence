@@ -3992,3 +3992,117 @@ func TestPlaybackManagerSkipRetentionAndAck(t *testing.T) {
 		t.Fatalf("failed Skip rollback must not record PendingSkips, got %+v", snapFail.PendingSkips)
 	}
 }
+
+func TestPlaybackPendingStopsRetentionAckAndResetSemantics(t *testing.T) {
+	nowMu := sync.Mutex{}
+	now := time.Unix(1_700_000_000, 0)
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	vt := newFakeVoiceTarget()
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+		nowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	const guildID = snowflake.ID(9202)
+	ctx := context.Background()
+
+	// 1. Explicit Stop records pause-aware elapsed playback time; successive stops retain earlier records.
+	var firstTrackID uint64
+	for i := 0; i < 35; i++ {
+		res, err := mgr.Play(ctx, guildID, TrackSpec{Source: fmt.Sprintf("stop-%d.mp3", i+1), DisplayName: fmt.Sprintf("Stop Track %d", i+1)})
+		if err != nil {
+			t.Fatalf("Play %d error: %v", i, err)
+		}
+		if i == 0 {
+			firstTrackID = res.Track.ID
+			gp, _ := mgr.lookupGuild(guildID)
+			gp.mu.Lock()
+			sg := gp.activeSourceGen
+			gp.mu.Unlock()
+			mgr.OnTrackStarted(guildID, res.Track.ID, sg)
+			advance(14 * time.Second)
+			if _, err := mgr.Pause(ctx, guildID); err != nil {
+				t.Fatalf("Pause error: %v", err)
+			}
+			advance(9 * time.Second) // ignored while paused
+		}
+		if err := mgr.Stop(ctx, guildID); err != nil {
+			t.Fatalf("Stop %d error: %v", i, err)
+		}
+	}
+
+	snap := mgr.Snapshot(guildID)
+	if len(snap.PendingStops) != maxPendingStopsPerGuild {
+		t.Fatalf("len(PendingStops) = %d, want %d", len(snap.PendingStops), maxPendingStopsPerGuild)
+	}
+	if snap.PendingStops[0].TrackID != firstTrackID || snap.PendingStops[0].Elapsed != 14*time.Second {
+		t.Fatalf("PendingStops[0] = %+v, want {TrackID:%d Elapsed:14s}", snap.PendingStops[0], firstTrackID)
+	}
+
+	// 2. Non-Stop resets (ForceResetGuild, HandleLeave, HandleExternalDisconnect) must NOT discard
+	// unacknowledged stop records and must NOT record new explicit stops.
+	rLeave, err := mgr.Play(ctx, guildID, TrackSpec{Source: "leave.mp3"})
+	if err != nil {
+		t.Fatalf("Play leave error: %v", err)
+	}
+	if err := mgr.HandleLeave(ctx, guildID); err != nil {
+		t.Fatalf("HandleLeave error: %v", err)
+	}
+	rExt, err := mgr.Play(ctx, guildID, TrackSpec{Source: "ext.mp3"})
+	if err != nil {
+		t.Fatalf("Play ext error: %v", err)
+	}
+	if err := mgr.HandleExternalDisconnect(ctx, guildID); err != nil {
+		t.Fatalf("HandleExternalDisconnect error: %v", err)
+	}
+	rForce, err := mgr.Play(ctx, guildID, TrackSpec{Source: "force.mp3"})
+	if err != nil {
+		t.Fatalf("Play force error: %v", err)
+	}
+	if err := mgr.ForceResetGuild(ctx, guildID); err != nil {
+		t.Fatalf("ForceResetGuild error: %v", err)
+	}
+
+	snapAfterResets := mgr.Snapshot(guildID)
+	if len(snapAfterResets.PendingStops) != maxPendingStopsPerGuild {
+		t.Fatalf("resets must not discard unacknowledged PendingStops: got %d, want %d", len(snapAfterResets.PendingStops), maxPendingStopsPerGuild)
+	}
+	for _, rec := range snapAfterResets.PendingStops {
+		if rec.TrackID == rLeave.Track.ID || rec.TrackID == rExt.Track.ID || rec.TrackID == rForce.Track.ID {
+			t.Fatalf("non-Stop reset recorded unexpected stop record %+v", rec)
+		}
+	}
+
+	// 3. AckStops prunes <= upToTrackID without affecting PendingSkips.
+	if _, err := mgr.PlayBatch(ctx, guildID, []TrackSpec{{Source: "sk1.mp3"}, {Source: "sk2.mp3"}}); err != nil {
+		t.Fatalf("PlayBatch error: %v", err)
+	}
+	if _, _, err := mgr.Skip(ctx, guildID); err != nil {
+		t.Fatalf("Skip error: %v", err)
+	}
+	ackTarget := snapAfterResets.PendingStops[9].TrackID
+	mgr.AckStops(guildID, ackTarget)
+	snapAfterAck := mgr.Snapshot(guildID)
+	if len(snapAfterAck.PendingStops) != maxPendingStopsPerGuild-10 {
+		t.Fatalf("len(PendingStops) after AckStops = %d, want %d", len(snapAfterAck.PendingStops), maxPendingStopsPerGuild-10)
+	}
+	if len(snapAfterAck.PendingSkips) != 1 {
+		t.Fatalf("AckStops must not prune PendingSkips, got %+v", snapAfterAck.PendingSkips)
+	}
+}

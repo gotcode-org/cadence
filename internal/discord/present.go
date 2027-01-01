@@ -1211,13 +1211,21 @@ func presentSessionCompleted(id string, track QueueTrack, pctx PlaybackContext) 
 }
 
 func presentSessionSkipped(id string, track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
+	return presentSessionEndedWithProgress(id, "Session Now Playing", track, pctx, "Skipped", elapsed)
+}
+
+func presentSessionStopped(id string, track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
+	return presentSessionEndedWithProgress(id, "Playback Stopped", track, pctx, "Stopped", elapsed)
+}
+
+func presentSessionEndedWithProgress(id, title string, track QueueTrack, pctx PlaybackContext, status string, elapsed time.Duration) ResponsePresentation {
 	pres := presentTrackDetails(
 		id,
-		"Session Now Playing",
+		title,
 		ToneInfo,
 		track,
 		pctx,
-		"Skipped",
+		status,
 		"",
 	)
 	if elapsed < 0 {
@@ -1230,7 +1238,7 @@ func presentSessionSkipped(id string, track QueueTrack, pctx PlaybackContext, el
 		if elapsed < dur && pct < 100 && remaining >= time.Second {
 			progress = formatProgressBar(elapsed, dur)
 		} else {
-			progress = fmt.Sprintf("[▓▓▓▓▓▓▓▓▓░] %s / %s (Skipped)", formatElapsedDuration(elapsed), formatElapsedDuration(dur))
+			progress = fmt.Sprintf("[▓▓▓▓▓▓▓▓▓░] %s / %s (%s)", formatElapsedDuration(elapsed), formatElapsedDuration(dur), status)
 		}
 	} else {
 		progress = formatProgressBar(elapsed, 0)

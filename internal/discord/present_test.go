@@ -1021,3 +1021,57 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 		t.Fatalf("ordinary playlist Title = %q, want %q", ordPres.Title, "Now Playing Playlist — Mix - Best of 90s")
 	}
 }
+
+func TestPresentSessionStopped(t *testing.T) {
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+
+	known := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName: "Stopped Song",
+			Metadata: audio.TrackMetadata{
+				Title:    "Stopped Song",
+				Artist:   "Artist",
+				Duration: 200 * time.Second,
+			},
+		},
+	}
+
+	// 1. Intermediate progress preserves title, metadata, and elapsed time.
+	pMid := presentSessionStopped("primary", known, pctx, 50*time.Second)
+	plainMid := RenderPlainText(pMid)
+	for _, want := range []string{"Playback Stopped", "Stopped Song", "Artist", "Status: Stopped", "00:50 / 03:20 (25%)", "-02:30"} {
+		if !strings.Contains(plainMid, want) {
+			t.Fatalf("mid stopped missing %q in:\n%s", want, plainMid)
+		}
+	}
+	if strings.Contains(plainMid, "Completed") || strings.Contains(plainMid, "100%") || strings.Contains(plainMid, "-00:00") || strings.Contains(plainMid, "Up Next") {
+		t.Fatalf("mid stopped must not show Completed, 100%%, -00:00, or Up Next:\n%s", plainMid)
+	}
+
+	// 2. Boundary: elapsed == dur, elapsed > dur, and dur - elapsed < 1s.
+	for _, elapsed := range []time.Duration{200 * time.Second, 205 * time.Second, 199*time.Second + 500*time.Millisecond} {
+		pEdge := presentSessionStopped("primary", known, pctx, elapsed)
+		plainEdge := RenderPlainText(pEdge)
+		if !strings.Contains(plainEdge, "Stopped") || strings.Contains(plainEdge, "Completed") || strings.Contains(plainEdge, "100%") || strings.Contains(plainEdge, "-00:00") {
+			t.Fatalf("boundary stopped (%v) must show Stopped without Completed, 100%%, or -00:00:\n%s", elapsed, plainEdge)
+		}
+		if elapsed >= 200*time.Second && !strings.Contains(plainEdge, formatElapsedDuration(elapsed)) {
+			t.Fatalf("boundary stopped (%v) must preserve actual elapsed:\n%s", elapsed, plainEdge)
+		}
+	}
+
+	// 3. Unknown/zero duration.
+	unknown := QueueTrack{
+		ID: 2,
+		Spec: TrackSpec{
+			DisplayName: "Stream",
+			Metadata:    audio.TrackMetadata{Title: "Stream", Duration: 0},
+		},
+	}
+	pUnknown := presentSessionStopped("primary", unknown, pctx, 42*time.Second)
+	plainUnknown := RenderPlainText(pUnknown)
+	if !strings.Contains(plainUnknown, "Stopped") || !strings.Contains(plainUnknown, "00:42 elapsed") {
+		t.Fatalf("unknown duration stopped missing Stopped or 00:42 elapsed:\n%s", plainUnknown)
+	}
+}

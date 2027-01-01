@@ -1385,3 +1385,358 @@ func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
 		t.Fatal("expected guild1 thread to remain open after final-track skip")
 	}
 }
+
+func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
+	r := newFakeSessionThreadREST()
+	const (
+		guildID  = snowflake.ID(8801)
+		voiceCh  = snowflake.ID(8802)
+		parentCh = snowflake.ID(8803)
+	)
+	r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+	vt := &fakeThreadIntegrationVoiceTarget{}
+	var (
+		pb           *PlaybackManager
+		mgr          *SessionThreadManager
+		blockNextObs atomic.Bool
+		inObserverCh = make(chan struct{}, 4)
+		releaseObsCh = make(chan struct{})
+	)
+
+	pb, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+		OnStateChanged: func(ev PlaybackStateEvent) {
+			if blockNextObs.CompareAndSwap(true, false) {
+				inObserverCh <- struct{}{}
+				<-releaseObsCh
+			}
+			if mgr != nil {
+				mgr.NotifyEvent(ev)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	defer func() { _ = pb.Shutdown(context.Background()) }()
+
+	mgr = NewSessionThreadManager(SessionThreadOptions{
+		IdentityID:     "primary",
+		REST:           r,
+		SnapshotFn:     pb.Snapshot,
+		AckSkipsFn:     pb.AckSkips,
+		AckStopsFn:     pb.AckStops,
+		UpdateInterval: time.Hour,
+		ContextFn: func(gID snowflake.ID) PlaybackContext {
+			return PlaybackContext{GuildID: gID, ChannelID: voiceCh, ChannelName: "music-vc", IdentityID: "primary"}
+		},
+	})
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	mgr.EnsureSession(ctx, guildID, voiceCh, parentCh)
+
+	// 1. Play Track 1 and wait for its Now Playing message (msgCreates[1], after parent notice).
+	res1, err := pb.Play(ctx, guildID, TrackSpec{
+		Source:      "track1.mp3",
+		DisplayName: "Track 1",
+		Metadata:    audio.TrackMetadata{Title: "Track 1", Artist: "Artist 1", Duration: 180 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("Play Track 1 error: %v", err)
+	}
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 2
+	}, "expected Track 1 Now Playing message")
+
+	// Gate PlaybackManager.runObserver deterministically on Pause so Stop -> Play coalesce in latestEvents.
+	blockNextObs.Store(true)
+	if _, err := pb.Pause(ctx, guildID); err != nil {
+		t.Fatalf("Pause error: %v", err)
+	}
+	<-inObserverCh
+
+	if err := pb.Stop(ctx, guildID); err != nil {
+		t.Fatalf("Stop error: %v", err)
+	}
+	if _, err := pb.Play(ctx, guildID, TrackSpec{
+		Source:      "track2.mp3",
+		DisplayName: "Track 2",
+		Metadata:    audio.TrackMetadata{Title: "Track 2", Duration: 200 * time.Second},
+	}); err != nil {
+		t.Fatalf("Play Track 2 error: %v", err)
+	}
+	close(releaseObsCh)
+
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 3 && len(r.msgUpdates) >= 1
+	}, "expected Track 1 finalized and Track 2 created after coalesced Stop -> Play")
+
+	lastUpdateWithTitle := func(title string) string {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for i := len(r.msgUpdates) - 1; i >= 0; i-- {
+			b, _ := json.Marshal(r.msgUpdates[i].msg)
+			s := string(b)
+			if strings.Contains(s, title) {
+				return s
+			}
+		}
+		return ""
+	}
+
+	stopBody := lastUpdateWithTitle("Track 1")
+	if !strings.Contains(stopBody, "Track 1") || !strings.Contains(stopBody, "Stopped") {
+		t.Fatalf("expected Track 1 finalized as Stopped, got %s", stopBody)
+	}
+	if strings.Contains(stopBody, "Completed") || strings.Contains(stopBody, "100%") {
+		t.Fatalf("stopped Track 1 must not show Completed or 100%%, got %s", stopBody)
+	}
+	if snap := pb.Snapshot(guildID); len(snap.PendingStops) != 0 {
+		t.Fatalf("expected PendingStops acknowledged after Track 2 start, got %+v", snap.PendingStops)
+	}
+	_ = res1
+
+	// 2. ForceResetGuild -> Play must NOT classify Track 2 as explicit Stop.
+	if err := pb.ForceResetGuild(ctx, guildID); err != nil {
+		t.Fatalf("ForceResetGuild error: %v", err)
+	}
+	if _, err := pb.Play(ctx, guildID, TrackSpec{
+		Source:      "track3.mp3",
+		DisplayName: "Track 3",
+		Metadata:    audio.TrackMetadata{Title: "Track 3", Duration: 120 * time.Second},
+	}); err != nil {
+		t.Fatalf("Play Track 3 error: %v", err)
+	}
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 4
+	}, "expected Track 3 created after ForceResetGuild -> Play")
+
+	forceBody := lastUpdateWithTitle("Track 2")
+	if strings.Contains(forceBody, "Stopped") || !strings.Contains(forceBody, "Completed") {
+		t.Fatalf("ForceResetGuild -> Play should not classify Track 2 as Stopped, got %s", forceBody)
+	}
+
+	// 3. Natural completion -> Track 4, and Explicit Skip -> Track 5.
+	if _, err := pb.Play(ctx, guildID, TrackSpec{
+		Source:      "track4.mp3",
+		DisplayName: "Track 4",
+		Metadata:    audio.TrackMetadata{Title: "Track 4", Duration: 90 * time.Second},
+	}); err != nil {
+		t.Fatalf("Play Track 4 error: %v", err)
+	}
+	if _, err := pb.Play(ctx, guildID, TrackSpec{
+		Source:      "track5.mp3",
+		DisplayName: "Track 5",
+		Metadata:    audio.TrackMetadata{Title: "Track 5", Duration: 90 * time.Second},
+	}); err != nil {
+		t.Fatalf("Play Track 5 error: %v", err)
+	}
+	snap3 := pb.Snapshot(guildID)
+	pb.OnTrackEnded(guildID, snap3.Current.ID, 0, nil)
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 5
+	}, "expected Track 4 created after natural completion")
+
+	natBody := lastUpdateWithTitle("Track 3")
+	if !strings.Contains(natBody, "Track 3") || !strings.Contains(natBody, "Completed") {
+		t.Fatalf("expected Track 3 finalized as Completed, got %s", natBody)
+	}
+
+	if _, _, err := pb.Skip(ctx, guildID); err != nil {
+		t.Fatalf("Skip error: %v", err)
+	}
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 6
+	}, "expected Track 5 created after Skip")
+
+	skipBody := lastUpdateWithTitle("Track 4")
+	if !strings.Contains(skipBody, "Track 4") || !strings.Contains(skipBody, "Skipped") {
+		t.Fatalf("expected Track 4 finalized as Skipped, got %s", skipBody)
+	}
+}
+
+func TestSessionThreadManagerStopCoalescingAndFailureModes(t *testing.T) {
+	r := newFakeSessionThreadREST()
+	const (
+		guildID  = snowflake.ID(8901)
+		voiceCh  = snowflake.ID(8902)
+		parentCh = snowflake.ID(8903)
+	)
+	r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+	var (
+		mu         sync.Mutex
+		snap       = PlaybackSnapshot{GuildID: guildID, State: PlaybackIdle}
+		failUpdate atomic.Bool
+		gateUpdate atomic.Bool
+		inUpdateCh = make(chan struct{}, 2)
+		relUpdate  = make(chan struct{})
+	)
+	r.onUpdateMsg = func(_, _ snowflake.ID, _ disgodiscord.MessageUpdate) {
+		if gateUpdate.CompareAndSwap(true, false) {
+			inUpdateCh <- struct{}{}
+			<-relUpdate
+		}
+	}
+	r.updateMsgErrFn = func(_, _ snowflake.ID, _ disgodiscord.MessageUpdate, _ int) error {
+		if failUpdate.CompareAndSwap(true, false) {
+			return errors.New("transient 500")
+		}
+		return nil
+	}
+
+	mgr := NewSessionThreadManager(SessionThreadOptions{
+		IdentityID:     "primary",
+		REST:           r,
+		UpdateInterval: time.Hour,
+		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
+			mu.Lock()
+			defer mu.Unlock()
+			cp := snap
+			cp.PendingSkips = append([]SkippedTrackRecord(nil), snap.PendingSkips...)
+			cp.PendingStops = append([]StoppedTrackRecord(nil), snap.PendingStops...)
+			return cp
+		},
+		AckSkipsFn: func(_ snowflake.ID, upTo uint64) {
+			mu.Lock()
+			defer mu.Unlock()
+			n := 0
+			for _, rec := range snap.PendingSkips {
+				if rec.TrackID > upTo {
+					snap.PendingSkips[n] = rec
+					n++
+				}
+			}
+			snap.PendingSkips = snap.PendingSkips[:n]
+		},
+		AckStopsFn: func(_ snowflake.ID, upTo uint64) {
+			mu.Lock()
+			defer mu.Unlock()
+			n := 0
+			for _, rec := range snap.PendingStops {
+				if rec.TrackID > upTo {
+					snap.PendingStops[n] = rec
+					n++
+				}
+			}
+			snap.PendingStops = snap.PendingStops[:n]
+		},
+	})
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	mgr.EnsureSession(context.Background(), guildID, voiceCh, parentCh)
+
+	// 1. Track 1 starts.
+	mu.Lock()
+	snap.State = PlaybackPlaying
+	snap.Current = &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Track 1", Metadata: audio.TrackMetadata{Title: "Track 1", Duration: 180 * time.Second}}}
+	mu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 1})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 2
+	}, "expected Track 1 message created")
+
+	// 2. Coalesced Stop -> Play before session worker wakes (Layer 2).
+	gateUpdate.Store(true)
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPause})
+	<-inUpdateCh
+
+	mu.Lock()
+	snap.Current = &QueueTrack{ID: 2, Spec: TrackSpec{DisplayName: "Track 2", Metadata: audio.TrackMetadata{Title: "Track 2", Duration: 200 * time.Second}}}
+	snap.PendingStops = append(snap.PendingStops, StoppedTrackRecord{TrackID: 1, Elapsed: 45 * time.Second})
+	mu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventStop})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 2})
+	close(relUpdate)
+
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 3 && len(r.msgUpdates) == 2
+	}, "expected Track 1 finalized as Stopped and Track 2 created")
+
+	r.mu.Lock()
+	uBody, _ := json.Marshal(r.msgUpdates[1].msg)
+	r.mu.Unlock()
+	if !strings.Contains(string(uBody), "Track 1") || !strings.Contains(string(uBody), "Stopped") || !strings.Contains(string(uBody), "00:45 / 03:00") {
+		t.Fatalf("expected Track 1 Stopped at 00:45 / 03:00, got %s", string(uBody))
+	}
+	if strings.Contains(string(uBody), "Completed") || strings.Contains(string(uBody), "100%") {
+		t.Fatalf("stopped Track 1 must not show Completed or 100%%, got %s", string(uBody))
+	}
+
+	// 3. Multiple coalesced transitions (Stop -> Play -> Skip -> Play) + message-edit failure on Track 2.
+	failUpdate.Store(true)
+	mu.Lock()
+	snap.PendingStops = append(snap.PendingStops, StoppedTrackRecord{TrackID: 2, Elapsed: 20 * time.Second})
+	snap.PendingSkips = append(snap.PendingSkips, SkippedTrackRecord{TrackID: 3, Elapsed: 5 * time.Second})
+	snap.Current = &QueueTrack{ID: 4, Spec: TrackSpec{DisplayName: "Track 4"}}
+	mu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventStop})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 3})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventSkip, TrackID: 4})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay, TrackID: 4})
+
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 4 && !failUpdate.Load()
+	}, "expected Track 4 created even when Track 2 Stopped update failed")
+
+	mu.Lock()
+	if len(snap.PendingStops) != 0 || len(snap.PendingSkips) != 0 {
+		t.Fatalf("expected PendingStops and PendingSkips acknowledged after Track 4, got stops=%+v skips=%+v", snap.PendingStops, snap.PendingSkips)
+	}
+	mu.Unlock()
+
+	// 4. Stop with no subsequent Play retains Track 4 metadata and acknowledges PendingStops.
+	mu.Lock()
+	snap.PendingStops = append(snap.PendingStops, StoppedTrackRecord{TrackID: 4, Elapsed: 10 * time.Second})
+	snap.Current = nil
+	snap.State = PlaybackIdle
+	mu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventStop})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(snap.PendingStops) == 0
+	}, "expected final-track stop acknowledged")
+
+	r.mu.Lock()
+	idleStopBody, _ := json.Marshal(r.msgUpdates[len(r.msgUpdates)-1].msg)
+	r.mu.Unlock()
+	if !strings.Contains(string(idleStopBody), "Track 4") || !strings.Contains(string(idleStopBody), "Stopped") {
+		t.Fatalf("expected idle stop to retain Track 4 and show Stopped, got %s", string(idleStopBody))
+	}
+}
+
+type fakeThreadIntegrationVoiceTarget struct{}
+
+func (f *fakeThreadIntegrationVoiceTarget) SetSourceWithID(context.Context, snowflake.ID, uint64, audio.TrackSource) error {
+	return nil
+}
+
+func (f *fakeThreadIntegrationVoiceTarget) ClearSource(context.Context, snowflake.ID) error {
+	return nil
+}
+
+func (f *fakeThreadIntegrationVoiceTarget) SetPlaybackPaused(context.Context, snowflake.ID, bool) error {
+	return nil
+}

@@ -93,9 +93,8 @@ func TestValidateMediaURL(t *testing.T) {
 
 func TestRenderDiscordMessageSecurityAndParity(t *testing.T) {
 	pres := ResponsePresentation{
-		Tone:        ToneSuccess,
-		IdentityID:  "primary",
-		Title:       "Track [Fake](https://evil.test) *bold* `code`",
+		Tone:  ToneSuccess,
+		Title: "Track [Fake](https://evil.test) *bold* `code`",
 		TitleURL:    "https://music.example.com/track/1",
 		Description: "@everyone @here <@12345> <@&67890>\nSecond line",
 		Fields: []PresentationField{
@@ -173,10 +172,9 @@ func TestRenderDiscordMessageSecurityAndParity(t *testing.T) {
 
 func TestRenderDiscordMessageTextOnlyAndEmptyMetadata(t *testing.T) {
 	msg := RenderDiscordMessage(ResponsePresentation{
-		Tone:       ToneInfo,
-		Style:      StyleTextOnly,
-		IdentityID: "secondary",
-		Title:      "Paused playback.",
+		Tone:  ToneInfo,
+		Style: StyleTextOnly,
+		Title: "Paused playback.",
 	}, false)
 	if len(msg.Embeds) != 0 {
 		t.Fatalf("expected 0 embeds for StyleTextOnly, got %d", len(msg.Embeds))
@@ -191,7 +189,6 @@ func TestRenderDiscordMessageTextOnlyAndEmptyMetadata(t *testing.T) {
 	}
 
 	blockPlain := RenderPlainText(ResponsePresentation{
-		IdentityID: "primary",
 		Title:      "Help",
 		TextBlocks: []string{"Line one\nLine two", "Footer block"},
 	})
@@ -204,7 +201,6 @@ func TestEmbedLimitsAndUTF8Truncation(t *testing.T) {
 	multiByte := strings.Repeat("音", 1500) // 1500 runes, 4500 bytes
 	pres := ResponsePresentation{
 		Tone:        ToneInfo,
-		IdentityID:  "primary",
 		Title:       strings.Repeat("界", 300),
 		Description: multiByte + multiByte + multiByte,
 		Footer:      strings.Repeat("♪", 2500),
@@ -513,7 +509,7 @@ func TestStage3CommandPresentations(t *testing.T) {
 			},
 			RequestedByName: "Alice",
 		}
-		p := presentNowPlaying("primary", PlaybackSnapshot{
+		p := presentNowPlaying(PlaybackSnapshot{
 			State:   PlaybackPlaying,
 			Current: &track,
 		}, PlaybackContext{ChannelName: "#music"})
@@ -551,7 +547,7 @@ func TestStage3CommandPresentations(t *testing.T) {
 
 		// Valid artwork URL is preserved.
 		track.Spec.Metadata.ArtworkURL = "https://cdn.example.com/art.png"
-		q := presentQueue("primary", PlaybackSnapshot{
+		q := presentQueue(PlaybackSnapshot{
 			State:   PlaybackPlaying,
 			Current: &track,
 			Queue:   []QueueTrack{track},
@@ -561,19 +557,19 @@ func TestStage3CommandPresentations(t *testing.T) {
 			t.Fatalf("expected valid thumbnail on queue embed, got %+v", qMsg.Embeds[0].Thumbnail)
 		}
 
-		sk := presentSkip("primary", track, &track)
+		sk := presentSkip(track, &track)
 		if sk.Tone != ToneInfo || sk.Title != "Skipped Track" {
 			t.Fatalf("unexpected skip presentation: %+v", sk)
 		}
 
-		er := presentError("primary", "Unable to play track.", &os.PathError{Op: "open", Path: "/secret/a.mp3", Err: os.ErrNotExist})
+		er := presentError("Unable to play track.", &os.PathError{Op: "open", Path: "/secret/a.mp3", Err: os.ErrNotExist})
 		if er.Tone != ToneError || strings.Contains(er.Description, "/secret/a.mp3") {
 			t.Fatalf("unexpected error presentation: %+v", er)
 		}
 	})
 
 	t.Run("StopEmbedAndPlainTextFallback", func(t *testing.T) {
-		p := presentStop("primary")
+		p := presentStop()
 		if p.Tone != ToneSuccess || p.Style != StyleAuto {
 			t.Fatalf("presentStop() tone/style = (%v, %v), want (ToneSuccess, StyleAuto)", p.Tone, p.Style)
 		}
@@ -620,7 +616,7 @@ func TestPresentTrackDetailsTitleURLValidation(t *testing.T) {
 			},
 		},
 	}
-	pValid := presentNowPlaying("primary", PlaybackSnapshot{
+	pValid := presentNowPlaying(PlaybackSnapshot{
 		State:   PlaybackPlaying,
 		Current: &validTrack,
 	}, PlaybackContext{})
@@ -636,7 +632,7 @@ func TestPresentTrackDetailsTitleURLValidation(t *testing.T) {
 	for _, badURL := range []string{"javascript:alert(1)", "https://user:pass@example.com/a", "file:///etc/passwd", "not a url"} {
 		badTrack := validTrack
 		badTrack.Spec.Metadata.SourceURL = badURL
-		pBad := presentTrackDetails("primary", "Now Playing", ToneSuccess, badTrack, PlaybackContext{}, "", "")
+		pBad := presentTrackDetails("Now Playing", ToneSuccess, badTrack, PlaybackContext{}, "", "")
 		if pBad.TitleURL != "" {
 			t.Fatalf("expected empty TitleURL for %q, got %q", badURL, pBad.TitleURL)
 		}
@@ -724,7 +720,7 @@ func TestPresentNowPlayingProgressIntegration(t *testing.T) {
 			},
 		},
 	}
-	pKnown := presentNowPlaying("primary", PlaybackSnapshot{
+	pKnown := presentNowPlaying(PlaybackSnapshot{
 		State:   PlaybackPlaying,
 		Current: &known,
 		Elapsed: 105 * time.Second,
@@ -740,7 +736,7 @@ func TestPresentNowPlayingProgressIntegration(t *testing.T) {
 
 	unknown := known
 	unknown.Spec.Metadata.Duration = 0
-	pUnknown := presentNowPlaying("primary", PlaybackSnapshot{
+	pUnknown := presentNowPlaying(PlaybackSnapshot{
 		State:   PlaybackPlaying,
 		Current: &unknown,
 		Elapsed: 75 * time.Second,
@@ -774,7 +770,7 @@ func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
 		for i := 0; i < n; i++ {
 			q[i] = QueueTrack{ID: uint64(i + 2), Spec: TrackSpec{DisplayName: fmt.Sprintf("Next %d", i+1)}}
 		}
-		p := presentSessionNowPlaying("primary", PlaybackSnapshot{
+		p := presentSessionNowPlaying(PlaybackSnapshot{
 			State:   PlaybackPlaying,
 			Current: &baseTrack,
 			Queue:   q,
@@ -793,15 +789,15 @@ func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
 	}
 
 	// 2. Paused, Idle, and Stopped states.
-	pPaused := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackPaused, Current: &baseTrack, Elapsed: 50 * time.Second}, pctx, false)
+	pPaused := presentSessionNowPlaying(PlaybackSnapshot{State: PlaybackPaused, Current: &baseTrack, Elapsed: 50 * time.Second}, pctx, false)
 	if !strings.Contains(RenderPlainText(pPaused), "Paused") || !strings.Contains(RenderPlainText(pPaused), "50%") {
 		t.Fatalf("expected Paused 50%%:\n%s", RenderPlainText(pPaused))
 	}
-	pIdle := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackIdle}, pctx, false)
+	pIdle := presentSessionNowPlaying(PlaybackSnapshot{State: PlaybackIdle}, pctx, false)
 	if !strings.Contains(RenderPlainText(pIdle), "Playback Idle") {
 		t.Fatalf("expected Idle message:\n%s", RenderPlainText(pIdle))
 	}
-	pStopped := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackIdle}, pctx, true)
+	pStopped := presentSessionNowPlaying(PlaybackSnapshot{State: PlaybackIdle}, pctx, true)
 	if !strings.Contains(RenderPlainText(pStopped), "Playback Stopped") {
 		t.Fatalf("expected Playback Stopped:\n%s", RenderPlainText(pStopped))
 	}
@@ -811,7 +807,7 @@ func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
 	badTrack.Spec.Metadata.SourceURL = "javascript:alert(1)"
 	badTrack.Spec.Metadata.ArtworkURL = ""
 	badTrack.Spec.Metadata.Duration = 0
-	pBad := presentSessionNowPlaying("primary", PlaybackSnapshot{State: PlaybackPlaying, Current: &badTrack, Elapsed: 10 * time.Second}, pctx, false)
+	pBad := presentSessionNowPlaying(PlaybackSnapshot{State: PlaybackPlaying, Current: &badTrack, Elapsed: 10 * time.Second}, pctx, false)
 	if pBad.TitleURL != "" || pBad.Thumbnail != "" {
 		t.Fatalf("expected empty TitleURL and Thumbnail, got url=%q thumb=%q", pBad.TitleURL, pBad.Thumbnail)
 	}
@@ -821,7 +817,7 @@ func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
 }
 
 func TestPresentSessionCompleted(t *testing.T) {
-	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc"}
 
 	known := QueueTrack{
 		ID: 1,
@@ -834,7 +830,7 @@ func TestPresentSessionCompleted(t *testing.T) {
 			},
 		},
 	}
-	pKnown := presentSessionCompleted("primary", known, pctx)
+	pKnown := presentSessionCompleted(known, pctx)
 	plainKnown := RenderPlainText(pKnown)
 	for _, want := range []string{"Completed", "03:50 / 03:50 (100%)", "-00:00"} {
 		if !strings.Contains(plainKnown, want) {
@@ -852,7 +848,7 @@ func TestPresentSessionCompleted(t *testing.T) {
 			Metadata:    audio.TrackMetadata{Title: "Live Stream", Duration: 0},
 		},
 	}
-	pUnknown := presentSessionCompleted("primary", unknown, pctx)
+	pUnknown := presentSessionCompleted(unknown, pctx)
 	plainUnknown := RenderPlainText(pUnknown)
 	if !strings.Contains(plainUnknown, "Completed") || !strings.Contains(plainUnknown, "100%") {
 		t.Fatalf("unknown duration missing Completed or 100%%:\n%s", plainUnknown)
@@ -863,7 +859,7 @@ func TestPresentSessionCompleted(t *testing.T) {
 }
 
 func TestNoInternalIdentityPrefixInDiscordMessages(t *testing.T) {
-	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc"}
 	track := QueueTrack{
 		ID: 1,
 		Spec: TrackSpec{
@@ -873,18 +869,17 @@ func TestNoInternalIdentityPrefixInDiscordMessages(t *testing.T) {
 	}
 
 	for _, id := range []string{"primary", "secondary", "tertiary"} {
-		pctx.IdentityID = id
 		cases := []struct {
 			name string
 			pres ResponsePresentation
 		}{
-			{"NowPlaying", presentNowPlaying(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
-			{"SessionNowPlaying", presentSessionNowPlaying(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track, Elapsed: 30 * time.Second}, pctx, false)},
-			{"SessionCompleted", presentSessionCompleted(id, track, pctx)},
-			{"PlaybackQueue", presentQueue(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
-			{"Help", ResponsePresentation{Tone: ToneInfo, IdentityID: id, Title: "Help", TextBlocks: []string{"Cadence help text"}}},
-			{"Status", presentStatus(ToneInfo, id, "Joined voice channel.")},
-			{"Error", presentError(id, "Unable to play track.", errors.New("boom"))},
+			{"NowPlaying", presentNowPlaying(PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
+			{"SessionNowPlaying", presentSessionNowPlaying(PlaybackSnapshot{State: PlaybackPlaying, Current: &track, Elapsed: 30 * time.Second}, pctx, false)},
+			{"SessionCompleted", presentSessionCompleted(track, pctx)},
+			{"PlaybackQueue", presentQueue(PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
+			{"Help", ResponsePresentation{Tone: ToneInfo, Title: "Help", TextBlocks: []string{"Cadence help text"}}},
+			{"Status", presentStatus(ToneInfo, "Joined voice channel.")},
+			{"Error", presentError("Unable to play track.", errors.New("boom"))},
 		}
 
 		for _, tc := range cases {
@@ -914,7 +909,7 @@ func TestNoInternalIdentityPrefixInDiscordMessages(t *testing.T) {
 }
 
 func TestPresentSessionSkipped(t *testing.T) {
-	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc"}
 
 	known := QueueTrack{
 		ID: 1,
@@ -929,7 +924,7 @@ func TestPresentSessionSkipped(t *testing.T) {
 	}
 
 	// 1. Intermediate progress.
-	pMid := presentSessionSkipped("primary", known, pctx, 50*time.Second)
+	pMid := presentSessionSkipped(known, pctx, 50*time.Second)
 	plainMid := RenderPlainText(pMid)
 	for _, want := range []string{"Skipped", "00:50 / 03:20 (25%)", "-02:30"} {
 		if !strings.Contains(plainMid, want) {
@@ -942,7 +937,7 @@ func TestPresentSessionSkipped(t *testing.T) {
 
 	// 2. Boundary: elapsed == dur, elapsed > dur, and dur - elapsed < 1s.
 	for _, elapsed := range []time.Duration{200 * time.Second, 205 * time.Second, 199*time.Second + 500*time.Millisecond} {
-		pEdge := presentSessionSkipped("primary", known, pctx, elapsed)
+		pEdge := presentSessionSkipped(known, pctx, elapsed)
 		plainEdge := RenderPlainText(pEdge)
 		if !strings.Contains(plainEdge, "Skipped") || strings.Contains(plainEdge, "100%") || strings.Contains(plainEdge, "-00:00") {
 			t.Fatalf("boundary skipped (%v) must show Skipped without 100%% or -00:00:\n%s", elapsed, plainEdge)
@@ -960,7 +955,7 @@ func TestPresentSessionSkipped(t *testing.T) {
 			Metadata:    audio.TrackMetadata{Title: "Stream", Duration: 0},
 		},
 	}
-	pUnknown := presentSessionSkipped("primary", unknown, pctx, 42*time.Second)
+	pUnknown := presentSessionSkipped(unknown, pctx, 42*time.Second)
 	plainUnknown := RenderPlainText(pUnknown)
 	if !strings.Contains(plainUnknown, "Skipped") || !strings.Contains(plainUnknown, "00:42 elapsed") {
 		t.Fatalf("unknown duration skipped missing Skipped or 00:42 elapsed:\n%s", plainUnknown)
@@ -975,7 +970,7 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 
 	// Immediate playback strips leading "Mix - " / "Mix — " from YouTube's mix title.
 	for _, rawTitle := range []string{"Mix - KMFDM - Megalomaniac", "Mix — KMFDM - Megalomaniac", "mix: KMFDM - Megalomaniac", "KMFDM - Megalomaniac"} {
-		pres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		pres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 			Title:        rawTitle,
 			Kind:         audio.PlaylistKindRadioMix,
 			Completeness: audio.PlaylistUncertain,
@@ -989,7 +984,7 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 	}
 
 	// Queued mix playback also strips duplicate "Mix" prefix.
-	qPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+	qPres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 		Title:        "Mix - KMFDM - Megalomaniac",
 		Kind:         audio.PlaylistKindRadioMix,
 		Completeness: audio.PlaylistTruncated,
@@ -1003,7 +998,7 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 	}
 
 	// Empty or bare "Mix" title avoids "Mix — Mix".
-	barePres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+	barePres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 		Title: "Mix",
 		Kind:  audio.PlaylistKindRadioMix,
 	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
@@ -1012,7 +1007,7 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 	}
 
 	// Ordinary playlist title is never stripped.
-	ordPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+	ordPres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 		Title:        "Mix - Best of 90s",
 		Kind:         audio.PlaylistKindOrdinary,
 		Completeness: audio.PlaylistComplete,
@@ -1023,7 +1018,7 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 }
 
 func TestPresentSessionStopped(t *testing.T) {
-	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc"}
 
 	known := QueueTrack{
 		ID: 1,
@@ -1038,7 +1033,7 @@ func TestPresentSessionStopped(t *testing.T) {
 	}
 
 	// 1. Intermediate progress preserves title, metadata, and elapsed time.
-	pMid := presentSessionStopped("primary", known, pctx, 50*time.Second)
+	pMid := presentSessionStopped(known, pctx, 50*time.Second)
 	plainMid := RenderPlainText(pMid)
 	for _, want := range []string{"Playback Stopped", "Stopped Song", "Artist", "Status: Stopped", "00:50 / 03:20 (25%)", "-02:30"} {
 		if !strings.Contains(plainMid, want) {
@@ -1051,7 +1046,7 @@ func TestPresentSessionStopped(t *testing.T) {
 
 	// 2. Boundary: elapsed == dur, elapsed > dur, and dur - elapsed < 1s.
 	for _, elapsed := range []time.Duration{200 * time.Second, 205 * time.Second, 199*time.Second + 500*time.Millisecond} {
-		pEdge := presentSessionStopped("primary", known, pctx, elapsed)
+		pEdge := presentSessionStopped(known, pctx, elapsed)
 		plainEdge := RenderPlainText(pEdge)
 		if !strings.Contains(plainEdge, "Stopped") || strings.Contains(plainEdge, "Completed") || strings.Contains(plainEdge, "100%") || strings.Contains(plainEdge, "-00:00") {
 			t.Fatalf("boundary stopped (%v) must show Stopped without Completed, 100%%, or -00:00:\n%s", elapsed, plainEdge)
@@ -1069,7 +1064,7 @@ func TestPresentSessionStopped(t *testing.T) {
 			Metadata:    audio.TrackMetadata{Title: "Stream", Duration: 0},
 		},
 	}
-	pUnknown := presentSessionStopped("primary", unknown, pctx, 42*time.Second)
+	pUnknown := presentSessionStopped(unknown, pctx, 42*time.Second)
 	plainUnknown := RenderPlainText(pUnknown)
 	if !strings.Contains(plainUnknown, "Stopped") || !strings.Contains(plainUnknown, "00:42 elapsed") {
 		t.Fatalf("unknown duration stopped missing Stopped or 00:42 elapsed:\n%s", plainUnknown)
@@ -1079,7 +1074,7 @@ func TestPresentSessionStopped(t *testing.T) {
 func TestPresentStatusCompactEmbedsAndFallback(t *testing.T) {
 	tones := []ResponseTone{ToneInfo, ToneSuccess, ToneWarning, ToneError}
 	for _, tone := range tones {
-		pres := presentStatus(tone, "primary", "  Playback *paused* @everyone.  ")
+		pres := presentStatus(tone, "  Playback *paused* @everyone.  ")
 		if pres.Style != StyleAuto {
 			t.Fatalf("tone %v: Style = %v, want StyleAuto", tone, pres.Style)
 		}
@@ -1115,7 +1110,7 @@ func TestPresentStatusCompactEmbedsAndFallback(t *testing.T) {
 
 func TestPresentPlayQueuedAndQueueProgress(t *testing.T) {
 	// 1. presentPlayQueued aligns metadata description with presentTrackDetails and validates TitleURL.
-	queued := presentPlayQueued("primary", EnqueueResult{
+	queued := presentPlayQueued(EnqueueResult{
 		Position: 2,
 		Track: QueueTrack{
 			ID:              10,
@@ -1166,7 +1161,7 @@ func TestPresentPlayQueuedAndQueueProgress(t *testing.T) {
 			Metadata:    audio.TrackMetadata{Title: "Stream", Duration: 0},
 		},
 	}
-	q := presentQueue("primary", PlaybackSnapshot{
+	q := presentQueue(PlaybackSnapshot{
 		State:   PlaybackPlaying,
 		Current: &cur,
 		Elapsed: 150 * time.Second, // clamped to 02:00
@@ -1180,7 +1175,7 @@ func TestPresentPlayQueuedAndQueueProgress(t *testing.T) {
 	}
 
 	// 3. presentQueue handles zero/unknown durations gracefully.
-	qUnknown := presentQueue("primary", PlaybackSnapshot{
+	qUnknown := presentQueue(PlaybackSnapshot{
 		State:   PlaybackPlaying,
 		Current: &nextUnknown,
 		Elapsed: 42 * time.Second,
@@ -1215,7 +1210,7 @@ func TestPresentBatchPreviewSharedFormatting(t *testing.T) {
 		entries[i] = audio.MediaEntry{Filename: meta.Title + ".mp3", Metadata: meta}
 	}
 
-	alb := presentAlbumPlay("primary", audio.AlbumGroup{
+	alb := presentAlbumPlay(audio.AlbumGroup{
 		Title:         "Album X",
 		Artist:        "Artist A",
 		TrackCount:    10,
@@ -1226,7 +1221,7 @@ func TestPresentBatchPreviewSharedFormatting(t *testing.T) {
 		t.Fatalf("unexpected album batch presentation: %+v", alb)
 	}
 
-	artPres := presentArtistPlay("primary", audio.ArtistGroup{
+	artPres := presentArtistPlay(audio.ArtistGroup{
 		Name:   "Artist A",
 		Albums: []audio.AlbumGroup{{Title: "Album X"}},
 	}, 600*time.Second, BatchEnqueueResult{StartedNow: false, FirstPosition: 2, Tracks: tracks}, PlaybackContext{})
@@ -1234,12 +1229,50 @@ func TestPresentBatchPreviewSharedFormatting(t *testing.T) {
 		t.Fatalf("unexpected artist batch presentation: %+v", artPres)
 	}
 
-	ytPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+	ytPres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 		Title:        "My List",
 		Kind:         audio.PlaylistKindOrdinary,
 		Completeness: audio.PlaylistComplete,
 	}, 600*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks}, PlaybackContext{ChannelName: "vc"})
 	if ytPres.Title != "Now Playing Playlist — My List" || ytPres.Thumbnail != "https://cdn.example.com/batch.png" || !strings.Contains(ytPres.Description, "...and 2 tracks more") {
 		t.Fatalf("unexpected youtube playlist batch presentation: %+v", ytPres)
+	}
+}
+
+func TestPresentSkipURLNormalization(t *testing.T) {
+	skipped := QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Prev"}}
+
+	// Invalid URLs such as javascript: are stripped from TitleURL.
+	badNext := QueueTrack{
+		ID: 2,
+		Spec: TrackSpec{
+			DisplayName: "Bad Next",
+			Metadata:    audio.TrackMetadata{Title: "Bad Next", SourceURL: "javascript:alert(1)"},
+		},
+	}
+	skBad := presentSkip(skipped, &badNext)
+	if skBad.TitleURL != "" {
+		t.Fatalf("presentSkip invalid TitleURL = %q, want empty", skBad.TitleURL)
+	}
+	skWarnBad := presentSkipWarning(skipped, badNext, errors.New("warn"))
+	if skWarnBad.TitleURL != "" {
+		t.Fatalf("presentSkipWarning invalid TitleURL = %q, want empty", skWarnBad.TitleURL)
+	}
+
+	// Valid HTTP(S) URLs remain intact.
+	goodNext := QueueTrack{
+		ID: 3,
+		Spec: TrackSpec{
+			DisplayName: "Good Next",
+			Metadata:    audio.TrackMetadata{Title: "Good Next", SourceURL: "https://youtube.com/watch?v=dQw4w9WgXcQ"},
+		},
+	}
+	skGood := presentSkip(skipped, &goodNext)
+	if skGood.TitleURL != "https://youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("presentSkip valid TitleURL = %q", skGood.TitleURL)
+	}
+	skWarnGood := presentSkipWarning(skipped, goodNext, errors.New("warn"))
+	if skWarnGood.TitleURL != "https://youtube.com/watch?v=dQw4w9WgXcQ" {
+		t.Fatalf("presentSkipWarning valid TitleURL = %q", skWarnGood.TitleURL)
 	}
 }

@@ -420,8 +420,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		threadREST = newDisgoSessionThreadREST(rawClient.Rest)
 	}
 	c.sessionThreads = NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: c.identityID,
-		REST:       threadREST,
+		REST: threadREST,
 		SnapshotFn: func(guildID snowflake.ID) PlaybackSnapshot {
 			return c.playback.Snapshot(guildID)
 		},
@@ -432,7 +431,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			c.playback.AckStops(guildID, upToTrackID)
 		},
 		ContextFn: func(guildID snowflake.ID) PlaybackContext {
-			pctx := PlaybackContext{GuildID: guildID, IdentityID: c.identityID}
+			pctx := PlaybackContext{GuildID: guildID}
 			if c.sessions != nil {
 				if sess, ok := c.sessions.Get(guildID); ok {
 					ch := sess.ChannelID()

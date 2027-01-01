@@ -253,7 +253,6 @@ type PlaybackContext struct {
 	GuildID     snowflake.ID
 	ChannelID   snowflake.ID
 	ChannelName string
-	IdentityID  string
 }
 
 // PlaybackSnapshot holds a concurrency-safe deep copy of a guild's playback state.

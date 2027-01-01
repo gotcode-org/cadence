@@ -201,7 +201,6 @@ func TestSessionThreadManagerLifecycleAndParentResolution(t *testing.T) {
 		snap   = PlaybackSnapshot{GuildID: guildID, State: PlaybackIdle}
 	)
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
 		REST:       r,
 		SnapshotFn: func(snowflake.ID) PlaybackSnapshot {
 			snapMu.Lock()
@@ -209,7 +208,7 @@ func TestSessionThreadManagerLifecycleAndParentResolution(t *testing.T) {
 			return snap
 		},
 		ContextFn: func(snowflake.ID) PlaybackContext {
-			return PlaybackContext{GuildID: guildID, ChannelName: "lounge", IdentityID: "primary"}
+			return PlaybackContext{GuildID: guildID, ChannelName: "lounge"}
 		},
 	})
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
@@ -350,7 +349,6 @@ func TestSessionThreadManagerErrorsAndEmbedFallback(t *testing.T) {
 		Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Song A"}},
 	}
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
 		REST:       r,
 		SnapshotFn: func(snowflake.ID) PlaybackSnapshot { return snap },
 		ContextFn:  func(snowflake.ID) PlaybackContext { return PlaybackContext{GuildID: guildID, ChannelName: "vc"} },
@@ -438,8 +436,7 @@ func TestSessionThreadManagerWorkerPeriodicCoalescingAndStaleGen(t *testing.T) {
 	}
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID:   "primary",
-		REST:         r,
+		REST:           r,
 		DrainTimeout: 25 * time.Millisecond,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 			snapMu.Lock()
@@ -533,8 +530,7 @@ func TestSessionThreadManagerConcurrentMoveAndShutdownRaceFree(t *testing.T) {
 	r.channels[parentCh] = mustTextChannel(t, parentCh)
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID:   "primary",
-		REST:         r,
+		REST:           r,
 		DrainTimeout: 25 * time.Millisecond,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 			return PlaybackSnapshot{
@@ -601,8 +597,7 @@ func TestSessionThreadManagerTeardownWaitsForWorkerEvenOnLifecycleCancel(t *test
 	}
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID:   "primary",
-		REST:         r,
+		REST:           r,
 		DrainTimeout: 25 * time.Millisecond,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 			return PlaybackSnapshot{
@@ -672,8 +667,7 @@ func TestSessionThreadManagerShutdownIndependentDrainAndExpiredCallerContext(t *
 		}
 
 		mgr := NewSessionThreadManager(SessionThreadOptions{
-			IdentityID:     "primary",
-			REST:           r,
+				REST:           r,
 			DrainTimeout:   2 * time.Second,
 			ArchiveTimeout: time.Second,
 			SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
@@ -740,8 +734,7 @@ func TestSessionThreadManagerShutdownIndependentDrainAndExpiredCallerContext(t *
 		}
 
 		mgr := NewSessionThreadManager(SessionThreadOptions{
-			IdentityID:   "primary",
-			REST:         r,
+			REST:           r,
 			DrainTimeout: 25 * time.Millisecond,
 			SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 				return PlaybackSnapshot{
@@ -803,7 +796,6 @@ func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
 	}
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
 		REST:       r,
 		SnapshotFn: func(snowflake.ID) PlaybackSnapshot {
 			snapMu.Lock()
@@ -1034,7 +1026,6 @@ func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
 	)
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
 		REST:       r,
 		NewTicker: func(time.Duration) SessionTicker {
 			tk := &fakeSessionTicker{ch: make(chan time.Time, 4)}
@@ -1243,7 +1234,6 @@ func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
 	)
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
 		REST:       r,
 		NewTicker: func(time.Duration) SessionTicker {
 			return &fakeSessionTicker{ch: make(chan time.Time, 8)}
@@ -1425,14 +1415,13 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	defer func() { _ = pb.Shutdown(context.Background()) }()
 
 	mgr = NewSessionThreadManager(SessionThreadOptions{
-		IdentityID:     "primary",
 		REST:           r,
 		SnapshotFn:     pb.Snapshot,
 		AckSkipsFn:     pb.AckSkips,
 		AckStopsFn:     pb.AckStops,
 		UpdateInterval: time.Hour,
 		ContextFn: func(gID snowflake.ID) PlaybackContext {
-			return PlaybackContext{GuildID: gID, ChannelID: voiceCh, ChannelName: "music-vc", IdentityID: "primary"}
+			return PlaybackContext{GuildID: gID, ChannelID: voiceCh, ChannelName: "music-vc"}
 		},
 	})
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
@@ -1601,7 +1590,6 @@ func TestSessionThreadManagerStopCoalescingAndFailureModes(t *testing.T) {
 	}
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID:     "primary",
 		REST:           r,
 		UpdateInterval: time.Hour,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {

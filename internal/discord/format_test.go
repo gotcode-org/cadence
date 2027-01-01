@@ -93,10 +93,9 @@ func TestFormatHelpersAndSafety(t *testing.T) {
 			GuildID:     1,
 			ChannelID:   50,
 			ChannelName: "#music-1",
-			IdentityID:  "Music Bot 1",
 		})
 		assertValidFencedText(t, active)
-		if !strings.Contains(active, "[Music Bot 1] — NOW PLAYING") ||
+		if !strings.Contains(active, "NOW PLAYING") ||
 			!strings.Contains(active, "Title: 01_my *special* `track` ` ` `mix` ` `") ||
 			!strings.Contains(active, "Artist: Synth Artist") ||
 			!strings.Contains(active, "Album: Night Album") ||

@@ -1038,7 +1038,7 @@ func TestCommandRouterYouTubeRadioMix(t *testing.T) {
 	}
 
 	// 2. Truncated mix produces extraction-limit notice.
-	truncPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+	truncPres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 		Title:        "Big Mix",
 		Kind:         audio.PlaylistKindRadioMix,
 		Completeness: audio.PlaylistTruncated,
@@ -1053,7 +1053,7 @@ func TestCommandRouterYouTubeRadioMix(t *testing.T) {
 	}
 
 	// 3. Complete ordinary playlist produces no partial/truncation notices.
-	ordPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+	ordPres := presentYouTubePlaylistPlay(audio.YouTubePlaylist{
 		Title:        "Finite Playlist",
 		Kind:         audio.PlaylistKindOrdinary,
 		Completeness: audio.PlaylistComplete,

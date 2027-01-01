@@ -70,7 +70,6 @@ type PresentationLink struct {
 type ResponsePresentation struct {
 	Tone        ResponseTone
 	Style       ResponseStyle
-	IdentityID  string
 	Title       string
 	TitleURL    string
 	Description string
@@ -552,43 +551,38 @@ func RenderPlainText(p ResponsePresentation) string {
 	return wrapCodeBlock(b.String())
 }
 
-func presentStatus(tone ResponseTone, id, msg string) ResponsePresentation {
+func presentStatus(tone ResponseTone, msg string) ResponsePresentation {
 	return ResponsePresentation{
 		Tone:        tone,
-		IdentityID:  id,
 		Description: strings.TrimSpace(msg),
 	}
 }
 
-func presentStop(id string) ResponsePresentation {
+func presentStop() ResponsePresentation {
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
-		IdentityID:  id,
 		Title:       "Playback stopped.",
 		Description: "Playback has stopped and the pending queue has been cleared.\nVoice connection remains active.",
 	}
 }
 
-func presentError(id, summary string, err error) ResponsePresentation {
+func presentError(summary string, err error) ResponsePresentation {
 	if err == nil {
 		return ResponsePresentation{
-			Tone:       ToneError,
-			IdentityID: id,
-			Title:      strings.TrimSpace(summary),
+			Tone:  ToneError,
+			Title: strings.TrimSpace(summary),
 		}
 	}
 	return ResponsePresentation{
 		Tone:        ToneError,
-		IdentityID:  id,
 		Title:       strings.TrimSpace(summary),
 		Description: presentUserError(err),
 	}
 }
 
-func presentErrorReason(id, summary, reason string) ResponsePresentation {
+func presentErrorReason(summary, reason string) ResponsePresentation {
 	return ResponsePresentation{
 		Tone:        ToneError,
-		IdentityID:  id,
 		Title:       strings.TrimSpace(summary),
 		Description: strings.TrimSpace(reason),
 	}
@@ -621,7 +615,7 @@ func formatTrackMetadataDescription(t QueueTrack) string {
 	return strings.Join(descParts, "\n\n")
 }
 
-func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pctx PlaybackContext, status, upNext string) ResponsePresentation {
+func presentTrackDetails(heading string, tone ResponseTone, t QueueTrack, pctx PlaybackContext, status, upNext string) ResponsePresentation {
 	var fields []PresentationField
 	addField := func(name, val string, inline bool) {
 		val = strings.TrimSpace(val)
@@ -640,7 +634,6 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 
 	return ResponsePresentation{
 		Tone:        tone,
-		IdentityID:  id,
 		Title:       trackDisplayTitle(t),
 		TitleURL:    titleURL,
 		Description: formatTrackMetadataDescription(t),
@@ -700,11 +693,11 @@ func presentProviderLabel(provider string) string {
 	return p
 }
 
-func presentPlayStarted(id string, res EnqueueResult, pctx PlaybackContext) ResponsePresentation {
-	return presentTrackDetails(id, "Now Playing", ToneSuccess, res.Track, pctx, "", "")
+func presentPlayStarted(res EnqueueResult, pctx PlaybackContext) ResponsePresentation {
+	return presentTrackDetails("Now Playing", ToneSuccess, res.Track, pctx, "", "")
 }
 
-func presentPlayQueued(id string, res EnqueueResult) ResponsePresentation {
+func presentPlayQueued(res EnqueueResult) ResponsePresentation {
 	var fields []PresentationField
 	if req := strings.TrimSpace(res.Track.RequestedByName); req != "" {
 		fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
@@ -712,7 +705,6 @@ func presentPlayQueued(id string, res EnqueueResult) ResponsePresentation {
 	titleURL, _ := ValidateMediaURL(res.Track.Spec.Metadata.SourceURL)
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
-		IdentityID:  id,
 		Title:       fmt.Sprintf("Queued #%d — %s", res.Position, trackDisplayTitle(res.Track)),
 		TitleURL:    titleURL,
 		Description: formatTrackMetadataDescription(res.Track),
@@ -721,7 +713,7 @@ func presentPlayQueued(id string, res EnqueueResult) ResponsePresentation {
 	}
 }
 
-func presentPlayAmbiguous(id, query string, candidates []audio.SearchCandidate) ResponsePresentation {
+func presentPlayAmbiguous(query string, candidates []audio.SearchCandidate) ResponsePresentation {
 	var lines []string
 	for i, cand := range candidates {
 		c := cand.Entry
@@ -740,18 +732,16 @@ func presentPlayAmbiguous(id, query string, candidates []audio.SearchCandidate) 
 		strings.TrimSpace(query), strings.Join(lines, "\n"))
 	return ResponsePresentation{
 		Tone:        ToneWarning,
-		IdentityID:  id,
 		Title:       "Multiple Local Matches",
 		Description: desc,
 	}
 }
 
-func presentPlayEntityAmbiguous(id, kindLabel, query string, lines []string) ResponsePresentation {
+func presentPlayEntityAmbiguous(kindLabel, query string, lines []string) ResponsePresentation {
 	desc := fmt.Sprintf("Multiple local %ss matched %q. Refine your query:\n\n%s",
 		kindLabel, strings.TrimSpace(query), strings.Join(lines, "\n"))
 	return ResponsePresentation{
 		Tone:        ToneWarning,
-		IdentityID:  id,
 		Title:       "Multiple Local Matches",
 		Description: desc,
 	}
@@ -809,7 +799,7 @@ func buildBatchPreview(total, maxPreview int, itemFn func(i int) (line, artworkU
 	return lines, thumb
 }
 
-func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+func presentAlbumPlay(album audio.AlbumGroup, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
 	title := formatBatchPlayTitle("Album", album.Title, res)
 
 	var fields []PresentationField
@@ -838,7 +828,6 @@ func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult,
 
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
-		IdentityID:  id,
 		Title:       title,
 		Description: strings.Join(lines, "\n"),
 		Thumbnail:   thumb,
@@ -846,7 +835,7 @@ func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult,
 	}
 }
 
-func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+func presentArtistPlay(artist audio.ArtistGroup, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
 	title := formatBatchPlayTitle("Artist", artist.Name, res)
 
 	fields := []PresentationField{
@@ -873,7 +862,6 @@ func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Durati
 
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
-		IdentityID:  id,
 		Title:       title,
 		Description: strings.Join(lines, "\n"),
 		Thumbnail:   thumb,
@@ -895,7 +883,7 @@ func stripMixTitlePrefix(title string) string {
 	return trimmed
 }
 
-func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+func presentYouTubePlaylistPlay(pl audio.YouTubePlaylist, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
 	isRadio := pl.Kind == audio.PlaylistKindRadioMix
 	plTitle := strings.TrimSpace(pl.Title)
 	if isRadio {
@@ -947,7 +935,6 @@ func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur ti
 
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
-		IdentityID:  id,
 		Title:       title,
 		Description: strings.Join(lines, "\n"),
 		Thumbnail:   thumb,
@@ -1058,12 +1045,11 @@ func presentSearchResults(query string, modeLabel string, artists []audio.Artist
 	}
 }
 
-func presentNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
+func presentNowPlaying(snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
 	if snap.Current == nil {
-		return presentStatus(ToneInfo, id, "Nothing is currently playing.")
+		return presentStatus(ToneInfo, "Nothing is currently playing.")
 	}
 	pres := presentTrackDetails(
-		id,
 		"Now Playing",
 		ToneInfo,
 		*snap.Current,
@@ -1097,10 +1083,10 @@ func formatUpNextSummary(queue []QueueTrack) string {
 	return strings.Join(lines, "\n")
 }
 
-func presentSessionNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackContext, stopped bool) ResponsePresentation {
+func presentSessionNowPlaying(snap PlaybackSnapshot, pctx PlaybackContext, stopped bool) ResponsePresentation {
 	if snap.Current == nil {
 		if stopped {
-			pres := presentStatus(ToneInfo, id, "Playback stopped. Queue tracks with `!play` or `/play` to resume.")
+			pres := presentStatus(ToneInfo, "Playback stopped. Queue tracks with `!play` or `/play` to resume.")
 			pres.Title = "Playback Stopped"
 			if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
 				pres.Fields = append(pres.Fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
@@ -1108,7 +1094,7 @@ func presentSessionNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackCon
 			pres.Fields = append(pres.Fields, PresentationField{Name: "Status", Value: "Stopped", Inline: true})
 			return pres
 		}
-		pres := presentStatus(ToneInfo, id, "Nothing is currently playing.")
+		pres := presentStatus(ToneInfo, "Nothing is currently playing.")
 		pres.Title = "Playback Idle"
 		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
 			pres.Fields = append(pres.Fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
@@ -1122,7 +1108,6 @@ func presentSessionNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackCon
 		status = "Stopped"
 	}
 	pres := presentTrackDetails(
-		id,
 		"Session Now Playing",
 		ToneInfo,
 		*snap.Current,
@@ -1138,9 +1123,8 @@ func presentSessionNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackCon
 	return pres
 }
 
-func presentSessionCompleted(id string, track QueueTrack, pctx PlaybackContext) ResponsePresentation {
+func presentSessionCompleted(track QueueTrack, pctx PlaybackContext) ResponsePresentation {
 	pres := presentTrackDetails(
-		id,
 		"Session Now Playing",
 		ToneInfo,
 		track,
@@ -1160,17 +1144,16 @@ func presentSessionCompleted(id string, track QueueTrack, pctx PlaybackContext) 
 	return pres
 }
 
-func presentSessionSkipped(id string, track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
-	return presentSessionEndedWithProgress(id, "Session Now Playing", track, pctx, "Skipped", elapsed)
+func presentSessionSkipped(track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
+	return presentSessionEndedWithProgress("Session Now Playing", track, pctx, "Skipped", elapsed)
 }
 
-func presentSessionStopped(id string, track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
-	return presentSessionEndedWithProgress(id, "Playback Stopped", track, pctx, "Stopped", elapsed)
+func presentSessionStopped(track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
+	return presentSessionEndedWithProgress("Playback Stopped", track, pctx, "Stopped", elapsed)
 }
 
-func presentSessionEndedWithProgress(id, title string, track QueueTrack, pctx PlaybackContext, status string, elapsed time.Duration) ResponsePresentation {
+func presentSessionEndedWithProgress(title string, track QueueTrack, pctx PlaybackContext, status string, elapsed time.Duration) ResponsePresentation {
 	pres := presentTrackDetails(
-		id,
 		title,
 		ToneInfo,
 		track,
@@ -1201,9 +1184,9 @@ func presentSessionEndedWithProgress(id, title string, track QueueTrack, pctx Pl
 	return pres
 }
 
-func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
+func presentQueue(snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
 	if snap.Current == nil && len(snap.Queue) == 0 {
-		return presentStatus(ToneInfo, id, "Playback queue is empty.")
+		return presentStatus(ToneInfo, "Playback queue is empty.")
 	}
 
 	var b strings.Builder
@@ -1275,7 +1258,6 @@ func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) Respon
 
 	return ResponsePresentation{
 		Tone:        ToneInfo,
-		IdentityID:  id,
 		Title:       "Playback Queue",
 		Description: b.String(),
 		Thumbnail:   thumb,
@@ -1283,7 +1265,7 @@ func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) Respon
 	}
 }
 
-func presentSkip(id string, skipped QueueTrack, next *QueueTrack) ResponsePresentation {
+func presentSkip(skipped QueueTrack, next *QueueTrack) ResponsePresentation {
 	fields := []PresentationField{
 		{Name: "Skipped", Value: trackDisplayTitle(skipped)},
 	}
@@ -1296,20 +1278,19 @@ func presentSkip(id string, skipped QueueTrack, next *QueueTrack) ResponsePresen
 			val += "\n" + meta
 		}
 		fields = append(fields, PresentationField{Name: "Now playing", Value: val})
-		titleURL = next.Spec.Metadata.SourceURL
+		titleURL, _ = ValidateMediaURL(next.Spec.Metadata.SourceURL)
 		thumb = next.Spec.Metadata.ArtworkURL
 	}
 	return ResponsePresentation{
-		Tone:       ToneInfo,
-		IdentityID: id,
-		Title:      "Skipped Track",
-		TitleURL:   titleURL,
-		Thumbnail:  thumb,
-		Fields:     fields,
+		Tone:      ToneInfo,
+		Title:     "Skipped Track",
+		TitleURL:  titleURL,
+		Thumbnail: thumb,
+		Fields:    fields,
 	}
 }
 
-func presentSkipWarning(id string, skipped QueueTrack, next QueueTrack, err error) ResponsePresentation {
+func presentSkipWarning(skipped QueueTrack, next QueueTrack, err error) ResponsePresentation {
 	val := trackDisplayTitle(next)
 	if meta := trackMetaDetailLine(next); meta != "" {
 		val += "\n" + meta
@@ -1321,12 +1302,12 @@ func presentSkipWarning(id string, skipped QueueTrack, next QueueTrack, err erro
 	if err != nil {
 		fields = append(fields, PresentationField{Name: "Reason", Value: presentUserError(err)})
 	}
+	titleURL, _ := ValidateMediaURL(next.Spec.Metadata.SourceURL)
 	return ResponsePresentation{
-		Tone:       ToneWarning,
-		IdentityID: id,
-		Title:      "Skipped Track (with warning)",
-		TitleURL:   next.Spec.Metadata.SourceURL,
-		Thumbnail:  next.Spec.Metadata.ArtworkURL,
-		Fields:     fields,
+		Tone:      ToneWarning,
+		Title:     "Skipped Track (with warning)",
+		TitleURL:  titleURL,
+		Thumbnail: next.Spec.Metadata.ArtworkURL,
+		Fields:    fields,
 	}
 }

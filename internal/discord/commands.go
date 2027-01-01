@@ -536,7 +536,7 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 
 	guildIDPtr := e.GuildID()
 	if guildIDPtr == nil || *guildIDPtr == 0 {
-		pres := presentStatus(ToneError, "", "Slash commands can only be used inside a server.")
+		pres := presentStatus(ToneError, "Slash commands can only be used inside a server.")
 		if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
 			source.logger.Warn("failed to respond to non-guild interaction", slog.Any("err", err))
 		}
@@ -571,12 +571,12 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 	// are always delivered ephemerally.
 	if cmd != "settings" {
 		if msg, failed := r.prevalidateSlash(source, req); failed {
-			pres := presentErrorReason("", "Command unavailable.", msg)
+			pres := presentErrorReason("Command unavailable.", msg)
 			if msg == "Join a voice channel in this server first." ||
 				msg == "No bot identity is connected to your voice channel." ||
 				strings.HasPrefix(msg, "Usage:") ||
 				strings.HasPrefix(msg, "This voice channel is currently handled by") {
-				pres = presentStatus(ToneError, "", msg)
+				pres = presentStatus(ToneError, msg)
 			}
 			if err := r.deliverSlashOutcome(source, e, commandOutcome{Presentation: &pres, Ephemeral: true}); err != nil {
 				source.logger.Warn("failed to send ephemeral validation response", slog.String("cmd", cmd), slog.Any("err", err))
@@ -602,7 +602,7 @@ func (r *CommandRouter) HandleInteraction(source *Client, e *events.ApplicationC
 
 	opCtx, done, admitted := source.admitCommandOp(context.Background())
 	if !admitted {
-		pres := presentStatus(ToneWarning, "", "Cadence is shutting down.")
+		pres := presentStatus(ToneWarning, "Cadence is shutting down.")
 		_ = r.deliverDeferredOutcome(source, e, commandOutcome{Presentation: &pres})
 		return
 	}
@@ -740,7 +740,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 
 	vs, ok := r.voiceStateFn(source, req.GuildID, req.AuthorID)
 	if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
-		return presentOutcome(nil, presentStatus(ToneError, "", "Join a voice channel in this server first."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Join a voice channel in this server first."), true)
 	}
 	targetChannel := *vs.ChannelID
 
@@ -748,7 +748,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 		if assignedID, assigned := r.registry.allocator.LookupChannel(req.GuildID, targetChannel); assigned {
 			if source != nil && source.identityID != "" && assignedID != source.identityID {
 				msg := "This voice channel is currently handled by another Cadence bot. Use the bot currently connected to that voice channel for slash commands (or use prefix commands)."
-				return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+				return presentOutcome(nil, presentStatus(ToneError, msg), true)
 			}
 		}
 	}
@@ -779,7 +779,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 	case "stop":
 		return r.runStop(ctx, req.GuildID, targetChannel)
 	default:
-		return presentOutcome(nil, presentStatus(ToneError, "", "Unsupported command."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Unsupported command."), true)
 	}
 }
 
@@ -835,12 +835,12 @@ func (r *CommandRouter) ensureChannelIdentityPreferring(ctx context.Context, gui
 func (r *CommandRouter) runJoin(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, existing, err := r.ensureChannelIdentity(ctx, guildID, targetChannel)
 	if err != nil {
-		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+		return presentOutcome(nil, presentErrorReason("Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 	if existing {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Already connected in this voice channel."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Already connected in this voice channel."), false)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Joined voice channel."), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, "Joined voice channel."), false)
 }
 
 type guildLeaveCleanupResult struct {
@@ -920,7 +920,7 @@ func executeGuildLeaveCleanup(
 func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 
 	res := executeGuildLeaveCleanup(
@@ -939,15 +939,15 @@ func (r *CommandRouter) runLeave(ctx context.Context, guildID, targetChannel sno
 		},
 	)
 	if res.cleanupPending {
-		return presentOutcome(id, presentStatus(ToneWarning, id.ID, "Leave cleanup pending; voice identity quarantined until teardown completes."), true)
+		return presentOutcome(id, presentStatus(ToneWarning, "Leave cleanup pending; voice identity quarantined until teardown completes."), true)
 	}
 	if res.leaveErr != nil && !isNoSessionErr(res.leaveErr) {
 		if id.Client != nil && id.Client.sessions != nil {
-			return presentOutcome(id, presentError(id.ID, "Left voice channel with cleanup warning.", res.leaveErr), true)
+			return presentOutcome(id, presentError("Left voice channel with cleanup warning.", res.leaveErr), true)
 		}
-		return presentOutcome(id, presentError(id.ID, "Unable to leave voice channel.", res.leaveErr), true)
+		return presentOutcome(id, presentError("Unable to leave voice channel.", res.leaveErr), true)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Left voice channel."), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, "Left voice channel."), false)
 }
 
 type playSearchMode uint8
@@ -1150,10 +1150,10 @@ func parseSearchArgs(raw, slashMode string, isSlash bool) (playRequest, string) 
 func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, isSlash bool) commandOutcome {
 	req, errMsg := parseSearchArgs(raw, slashMode, isSlash)
 	if errMsg != "" {
-		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
+		return presentOutcome(nil, presentStatus(ToneError, errMsg), true)
 	}
 	if r.mediaIndex == nil {
-		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Local media library indexing is unavailable."), true)
 	}
 
 	var (
@@ -1165,7 +1165,7 @@ func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, is
 	if req.mode == playModeAuto || req.mode == playModeArtist {
 		res, err := r.mediaIndex.SearchArtists(ctx, req.query)
 		if err != nil {
-			return presentOutcome(nil, presentError("", "Unable to search local artists.", err), true)
+			return presentOutcome(nil, presentError("Unable to search local artists.", err), true)
 		}
 		if res.Status == audio.MatchFound && res.Artist != nil {
 			artists = append(artists, *res.Artist)
@@ -1179,7 +1179,7 @@ func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, is
 	if req.mode == playModeAuto || req.mode == playModeAlbum {
 		res, err := r.mediaIndex.SearchAlbums(ctx, req.query)
 		if err != nil {
-			return presentOutcome(nil, presentError("", "Unable to search local albums.", err), true)
+			return presentOutcome(nil, presentError("Unable to search local albums.", err), true)
 		}
 		if res.Status == audio.MatchFound && res.Album != nil {
 			albums = append(albums, *res.Album)
@@ -1193,7 +1193,7 @@ func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, is
 	if req.mode == playModeAuto || req.mode == playModeTrack {
 		res, err := r.mediaIndex.SearchTracks(ctx, req.query)
 		if err != nil {
-			return presentOutcome(nil, presentError("", "Unable to search local tracks.", err), true)
+			return presentOutcome(nil, presentError("Unable to search local tracks.", err), true)
 		}
 		if res.Status == audio.MatchFound && res.Match != nil {
 			tracks = append(tracks, *res.Match)
@@ -1220,7 +1220,7 @@ func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, is
 func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, query, slashMode string, isSlash bool, preferredID string) commandOutcome {
 	req, errMsg := parsePlayArgs(query, slashMode, isSlash)
 	if errMsg != "" {
-		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
+		return presentOutcome(nil, presentStatus(ToneError, errMsg), true)
 	}
 
 	switch req.mode {
@@ -1240,14 +1240,14 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 		if urlErr != nil {
 			if errors.Is(urlErr, audio.ErrYouTubePlaylistUnsupported) {
 				if req.mode == playModeTrack {
-					return presentOutcome(nil, presentStatus(ToneError, "", "Playlist URLs cannot be used with --track (-t). Use !play <playlist-url> instead."), true)
+					return presentOutcome(nil, presentStatus(ToneError, "Playlist URLs cannot be used with --track (-t). Use !play <playlist-url> instead."), true)
 				}
 				return r.runPlayYouTubePlaylist(ctx, guildID, targetChannel, textChannelID, authorID, authorName, req.query, preferredID)
 			}
-			return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(urlErr)), true)
+			return presentOutcome(nil, presentStatus(ToneError, youtubeUserError(urlErr)), true)
 		}
 		if r.youtubeResolveStreamFn == nil && r.youtubeResolveFn == nil {
-			return presentOutcome(nil, presentStatus(ToneError, "", "YouTube playback is not configured."), true)
+			return presentOutcome(nil, presentStatus(ToneError, "YouTube playback is not configured."), true)
 		}
 		startup := audio.NewStartupTrace("youtube", uint64(guildID), r.logger)
 		resolveStart := time.Now()
@@ -1267,7 +1267,7 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 		resolveDur := time.Since(resolveStart)
 		if resErr != nil {
 			startup.LogStage(r.logger, "youtube_resolve", "error", resolveDur, resErr)
-			return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(resErr)), true)
+			return presentOutcome(nil, presentStatus(ToneError, youtubeUserError(resErr)), true)
 		}
 		startup.LogStage(r.logger, "youtube_resolve", "ok", resolveDur, nil)
 		if strings.TrimSpace(meta.Provider) == "" {
@@ -1294,38 +1294,38 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 	}
 	if req.explicitFile || r.mediaIndex == nil {
 		if r.mediaIndex == nil && strings.TrimSpace(r.mediaRootDir) == "" {
-			return presentOutcome(nil, presentStatus(ToneError, "", "Local media library is not configured; provide a supported YouTube video URL."), true)
+			return presentOutcome(nil, presentStatus(ToneError, "Local media library is not configured; provide a supported YouTube video URL."), true)
 		}
-		return presentOutcome(nil, presentError("", "Invalid media file.", exactErr), true)
+		return presentOutcome(nil, presentError("Invalid media file.", exactErr), true)
 	}
 
 	searchRes, searchErr := r.mediaIndex.SearchTracks(ctx, req.query)
 	if searchErr != nil {
-		return presentOutcome(nil, presentError("", "Unable to search local media library.", searchErr), true)
+		return presentOutcome(nil, presentError("Unable to search local media library.", searchErr), true)
 	}
 	switch searchRes.Status {
 	case audio.MatchNone:
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
 	case audio.MatchAmbiguous:
-		return presentOutcome(nil, presentPlayAmbiguous("", req.query, searchRes.Candidates), true)
+		return presentOutcome(nil, presentPlayAmbiguous(req.query, searchRes.Candidates), true)
 	case audio.MatchFound:
 		return r.enqueueMatchedTrack(ctx, guildID, targetChannel, textChannelID, authorID, authorName, searchRes.Match, req.query, preferredID)
 	default:
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
 	}
 }
 
 func (r *CommandRouter) runPlayAlbum(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
 	if r.mediaIndex == nil {
-		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Local media library indexing is unavailable."), true)
 	}
 	albumRes, err := r.mediaIndex.SearchAlbums(ctx, query)
 	if err != nil {
-		return presentOutcome(nil, presentError("", "Unable to search local albums.", err), true)
+		return presentOutcome(nil, presentError("Unable to search local albums.", err), true)
 	}
 	switch albumRes.Status {
 	case audio.MatchNone:
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
 	case audio.MatchAmbiguous:
 		lines := make([]string, 0, len(albumRes.Candidates))
 		for i := range albumRes.Candidates {
@@ -1341,28 +1341,28 @@ func (r *CommandRouter) runPlayAlbum(ctx context.Context, guildID, targetChannel
 			label += fmt.Sprintf(" (%s)", meta)
 			lines = append(lines, label)
 		}
-		return presentOutcome(nil, presentPlayEntityAmbiguous("", "album", query, lines), true)
+		return presentOutcome(nil, presentPlayEntityAmbiguous("album", query, lines), true)
 	case audio.MatchFound:
 		if albumRes.Album == nil {
-			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
+			return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
 		}
 		return r.enqueueAlbum(ctx, guildID, targetChannel, textChannelID, authorID, authorName, *albumRes.Album, preferredID)
 	default:
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
 	}
 }
 
 func (r *CommandRouter) runPlayArtist(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
 	if r.mediaIndex == nil {
-		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Local media library indexing is unavailable."), true)
 	}
 	artistRes, err := r.mediaIndex.SearchArtists(ctx, query)
 	if err != nil {
-		return presentOutcome(nil, presentError("", "Unable to search local artists.", err), true)
+		return presentOutcome(nil, presentError("Unable to search local artists.", err), true)
 	}
 	switch artistRes.Status {
 	case audio.MatchNone:
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
 	case audio.MatchAmbiguous:
 		lines := make([]string, 0, len(artistRes.Candidates))
 		for i := range artistRes.Candidates {
@@ -1374,25 +1374,25 @@ func (r *CommandRouter) runPlayArtist(ctx context.Context, guildID, targetChanne
 			label += ")"
 			lines = append(lines, label)
 		}
-		return presentOutcome(nil, presentPlayEntityAmbiguous("", "artist", query, lines), true)
+		return presentOutcome(nil, presentPlayEntityAmbiguous("artist", query, lines), true)
 	case audio.MatchFound:
 		if artistRes.Artist == nil {
-			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
+			return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
 		}
 		return r.enqueueArtist(ctx, guildID, targetChannel, textChannelID, authorID, authorName, *artistRes.Artist, preferredID)
 	default:
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
 	}
 }
 
 func (r *CommandRouter) enqueueMatchedTrack(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, match *audio.MediaEntry, query, preferredID string) commandOutcome {
 	if match == nil {
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", query)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("No matching track found in the local media library for %q.", query)), true)
 	}
 	revalidated, revalErr := audio.ResolveMediaPath(r.mediaRootDir, match.RelPath)
 	if revalErr != nil {
 		r.mediaIndex.DeleteEntry(ctx, match.RelPath)
-		return presentOutcome(nil, presentStatus(ToneError, "", "The matched local media file is no longer available."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "The matched local media file is no longer available."), true)
 	}
 	meta := match.Metadata
 	if strings.TrimSpace(meta.Provider) == "" {
@@ -1410,10 +1410,10 @@ func (r *CommandRouter) ensureSessionThread(ctx context.Context, id *BotIdentity
 func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, rawURL, preferredID string) commandOutcome {
 	canonicalURL, err := audio.ParseYouTubePlaylistURL(rawURL)
 	if err != nil {
-		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(err)), true)
+		return presentOutcome(nil, presentStatus(ToneError, youtubeUserError(err)), true)
 	}
 	if r.youtubeResolvePlaylistFn == nil {
-		return presentOutcome(nil, presentStatus(ToneError, "", "YouTube playback is not configured."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "YouTube playback is not configured."), true)
 	}
 
 	playlistKind := string(audio.PlaylistKindOrdinary)
@@ -1433,12 +1433,12 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 			)
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return presentOutcome(nil, presentStatus(ToneError, "", "Timed out loading the YouTube playlist or mix. Please try again."), true)
+			return presentOutcome(nil, presentStatus(ToneError, "Timed out loading the YouTube playlist or mix. Please try again."), true)
 		}
-		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(err)), true)
+		return presentOutcome(nil, presentStatus(ToneError, youtubeUserError(err)), true)
 	}
 	if len(pl.Entries) == 0 {
-		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(audio.ErrYouTubePlaylistEmpty)), true)
+		return presentOutcome(nil, presentStatus(ToneError, youtubeUserError(audio.ErrYouTubePlaylistEmpty)), true)
 	}
 
 	var (
@@ -1485,34 +1485,34 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 		})
 	}
 	if len(specs) == 0 {
-		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(audio.ErrYouTubePlaylistEmpty)), true)
+		return presentOutcome(nil, presentStatus(ToneError, youtubeUserError(audio.ErrYouTubePlaylistEmpty)), true)
 	}
 
 	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
 	if err != nil {
-		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+		return presentOutcome(nil, presentErrorReason("Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneError, id.ID, "Playlist queueing requires an active playback manager."), true)
+		return presentOutcome(id, presentStatus(ToneError, "Playlist queueing requires an active playback manager."), true)
 	}
 	r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 
 	res, err := pb.PlayBatch(ctx, guildID, specs)
 	if err != nil {
 		if errors.Is(err, ErrQueueFull) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue does not have room for %s from playlist %q (maximum %s pending).", pluralTracks(len(specs)), pl.Title, pluralTracks(pb.MaxQueueLen()))), true)
+			return presentOutcome(id, presentStatus(ToneError, fmt.Sprintf("Playback queue does not have room for %s from playlist %q (maximum %s pending).", pluralTracks(len(specs)), pl.Title, pluralTracks(pb.MaxQueueLen()))), true)
 		}
 		if errors.Is(err, ErrPlaybackResetInProgress) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback is currently resetting. Try again in a moment."), true)
+			return presentOutcome(id, presentStatus(ToneError, "Playback is currently resetting. Try again in a moment."), true)
 		}
 		if errors.Is(err, ErrPlaybackClosed) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback manager is shutting down."), true)
+			return presentOutcome(id, presentStatus(ToneError, "Playback manager is shutting down."), true)
 		}
-		return presentOutcome(id, presentError(id.ID, fmt.Sprintf("Unable to queue playlist %q.", pl.Title), err), true)
+		return presentOutcome(id, presentError(fmt.Sprintf("Unable to queue playlist %q.", pl.Title), err), true)
 	}
-	return presentOutcome(id, presentYouTubePlaylistPlay(id.ID, pl, totalDur, res, r.resolvePlaybackContext(id, guildID)), false)
+	return presentOutcome(id, presentYouTubePlaylistPlay(pl, totalDur, res, r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func youtubeUserError(err error) string {
@@ -1552,7 +1552,7 @@ func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetC
 		if startup != nil {
 			startup.LogStage(r.logger, "voice_connect", "error", joinDur, err)
 		}
-		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+		return presentOutcome(nil, presentErrorReason("Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 	if startup != nil {
 		startup.LogStage(r.logger, "voice_connect", "ok", joinDur, nil, slog.Bool("already_connected", existingConn))
@@ -1575,36 +1575,36 @@ func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetC
 		})
 		if err != nil {
 			if errors.Is(err, ErrQueueFull) {
-				return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue is full (maximum %s).", pluralTracks(pb.MaxQueueLen()))), true)
+				return presentOutcome(id, presentStatus(ToneError, fmt.Sprintf("Playback queue is full (maximum %s).", pluralTracks(pb.MaxQueueLen()))), true)
 			}
-			return presentOutcome(id, presentError(id.ID, "Unable to play track.", err), true)
+			return presentOutcome(id, presentError("Unable to play track.", err), true)
 		}
 		if res.StartedNow {
-			return presentOutcome(id, presentPlayStarted(id.ID, res, r.resolvePlaybackContext(id, guildID)), false)
+			return presentOutcome(id, presentPlayStarted(res, r.resolvePlaybackContext(id, guildID)), false)
 		}
-		return presentOutcome(id, presentPlayQueued(id.ID, res), false)
+		return presentOutcome(id, presentPlayQueued(res), false)
 	}
 
 	// Fallback path for unit tests constructing CommandRouter without PlaybackManager.
 	pcmSrc, err := r.newPCMFn(ctx, absPath, audio.FFmpegOptions{BinaryPath: r.ffmpegPath})
 	if err != nil {
-		return presentOutcome(id, presentError(id.ID, "Unable to open media decoder.", err), true)
+		return presentOutcome(id, presentError("Unable to open media decoder.", err), true)
 	}
 	encSrc, err := audio.NewPCMEncoderSource(pcmSrc, audio.PCMEncoderOptions{})
 	if err != nil {
 		_ = pcmSrc.Close()
-		return presentOutcome(id, presentError(id.ID, "Unable to initialize Opus encoder.", err), true)
+		return presentOutcome(id, presentError("Unable to initialize Opus encoder.", err), true)
 	}
 	if err := r.setSourceFn(id, ctx, guildID, encSrc); err != nil {
 		_ = encSrc.Close()
-		return presentOutcome(id, presentError(id.ID, "Unable to start playback.", err), true)
+		return presentOutcome(id, presentError("Unable to start playback.", err), true)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, fmt.Sprintf("Playback queued: %s", safeFilename(filepath.Base(absPath)))), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, fmt.Sprintf("Playback queued: %s", safeFilename(filepath.Base(absPath)))), false)
 }
 
 func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, album audio.AlbumGroup, preferredID string) commandOutcome {
 	if len(album.Tracks) == 0 {
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Album %q contains no playable tracks.", album.Title)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("Album %q contains no playable tracks.", album.Title)), true)
 	}
 
 	// Preflight: validate every track on disk before touching voice or playback queue.
@@ -1613,7 +1613,7 @@ func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel
 		revalidated, revalErr := audio.ResolveMediaPath(r.mediaRootDir, tr.RelPath)
 		if revalErr != nil {
 			r.mediaIndex.DeleteEntry(ctx, tr.RelPath)
-			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Unable to queue album %q: track %q is no longer available.", album.Title, tr.RelPath)), true)
+			return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("Unable to queue album %q: track %q is no longer available.", album.Title, tr.RelPath)), true)
 		}
 		meta := tr.Metadata
 		if strings.TrimSpace(meta.Provider) == "" {
@@ -1630,35 +1630,35 @@ func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel
 
 	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
 	if err != nil {
-		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+		return presentOutcome(nil, presentErrorReason("Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneError, id.ID, "Album queueing requires an active playback manager."), true)
+		return presentOutcome(id, presentStatus(ToneError, "Album queueing requires an active playback manager."), true)
 	}
 	r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 
 	res, err := pb.PlayBatch(ctx, guildID, specs)
 	if err != nil {
 		if errors.Is(err, ErrQueueFull) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue does not have room for %s from %q (maximum %s pending).", pluralTracks(len(specs)), album.Title, pluralTracks(pb.MaxQueueLen()))), true)
+			return presentOutcome(id, presentStatus(ToneError, fmt.Sprintf("Playback queue does not have room for %s from %q (maximum %s pending).", pluralTracks(len(specs)), album.Title, pluralTracks(pb.MaxQueueLen()))), true)
 		}
 		if errors.Is(err, ErrPlaybackResetInProgress) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback is currently resetting. Try again in a moment."), true)
+			return presentOutcome(id, presentStatus(ToneError, "Playback is currently resetting. Try again in a moment."), true)
 		}
 		if errors.Is(err, ErrPlaybackClosed) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback manager is shutting down."), true)
+			return presentOutcome(id, presentStatus(ToneError, "Playback manager is shutting down."), true)
 		}
-		return presentOutcome(id, presentError(id.ID, fmt.Sprintf("Unable to queue album %q.", album.Title), err), true)
+		return presentOutcome(id, presentError(fmt.Sprintf("Unable to queue album %q.", album.Title), err), true)
 	}
-	return presentOutcome(id, presentAlbumPlay(id.ID, album, res, r.resolvePlaybackContext(id, guildID)), false)
+	return presentOutcome(id, presentAlbumPlay(album, res, r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, artist audio.ArtistGroup, preferredID string) commandOutcome {
 	// Only queue albums owned by the artist (never compilation/guest appearances).
 	if len(artist.Albums) == 0 {
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Artist %q has no owned albums to play.", artist.Name)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("Artist %q has no owned albums to play.", artist.Name)), true)
 	}
 
 	var (
@@ -1675,7 +1675,7 @@ func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChanne
 			revalidated, revalErr := audio.ResolveMediaPath(r.mediaRootDir, tr.RelPath)
 			if revalErr != nil {
 				r.mediaIndex.DeleteEntry(ctx, tr.RelPath)
-				return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Unable to queue artist %q: track %q is no longer available.", artist.Name, tr.RelPath)), true)
+				return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("Unable to queue artist %q: track %q is no longer available.", artist.Name, tr.RelPath)), true)
 			}
 			meta := tr.Metadata
 			if strings.TrimSpace(meta.Provider) == "" {
@@ -1694,162 +1694,162 @@ func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChanne
 		}
 	}
 	if len(specs) == 0 {
-		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Artist %q contains no playable tracks.", artist.Name)), true)
+		return presentOutcome(nil, presentStatus(ToneError, fmt.Sprintf("Artist %q contains no playable tracks.", artist.Name)), true)
 	}
 
 	id, _, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
 	if err != nil {
-		return presentOutcome(nil, presentErrorReason("", "Unable to join voice channel.", allocationErrorMessage(err)), true)
+		return presentOutcome(nil, presentErrorReason("Unable to join voice channel.", allocationErrorMessage(err)), true)
 	}
 
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneError, id.ID, "Artist queueing requires an active playback manager."), true)
+		return presentOutcome(id, presentStatus(ToneError, "Artist queueing requires an active playback manager."), true)
 	}
 	r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 
 	res, err := pb.PlayBatch(ctx, guildID, specs)
 	if err != nil {
 		if errors.Is(err, ErrQueueFull) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, fmt.Sprintf("Playback queue does not have room for %s from %q (maximum %s pending).", pluralTracks(len(specs)), artist.Name, pluralTracks(pb.MaxQueueLen()))), true)
+			return presentOutcome(id, presentStatus(ToneError, fmt.Sprintf("Playback queue does not have room for %s from %q (maximum %s pending).", pluralTracks(len(specs)), artist.Name, pluralTracks(pb.MaxQueueLen()))), true)
 		}
 		if errors.Is(err, ErrPlaybackResetInProgress) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback is currently resetting. Try again in a moment."), true)
+			return presentOutcome(id, presentStatus(ToneError, "Playback is currently resetting. Try again in a moment."), true)
 		}
 		if errors.Is(err, ErrPlaybackClosed) {
-			return presentOutcome(id, presentStatus(ToneError, id.ID, "Playback manager is shutting down."), true)
+			return presentOutcome(id, presentStatus(ToneError, "Playback manager is shutting down."), true)
 		}
-		return presentOutcome(id, presentError(id.ID, fmt.Sprintf("Unable to queue artist %q.", artist.Name), err), true)
+		return presentOutcome(id, presentError(fmt.Sprintf("Unable to queue artist %q.", artist.Name), err), true)
 	}
-	return presentOutcome(id, presentArtistPlay(id.ID, artist, totalDur, res, r.resolvePlaybackContext(id, guildID)), false)
+	return presentOutcome(id, presentArtistPlay(artist, totalDur, res, r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) runNowPlaying(guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Nothing is currently playing."), false)
 	}
-	return presentOutcome(id, presentNowPlaying(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)), false)
+	return presentOutcome(id, presentNowPlaying(pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) runQueue(guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback queue is empty."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Playback queue is empty."), false)
 	}
-	return presentOutcome(id, presentQueue(id.ID, pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)), false)
+	return presentOutcome(id, presentQueue(pb.Snapshot(guildID), r.resolvePlaybackContext(id, guildID)), false)
 }
 
 func (r *CommandRouter) runSkip(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), true)
+		return presentOutcome(id, presentStatus(ToneInfo, "Nothing is currently playing."), true)
 	}
 	skipped, next, err := pb.Skip(ctx, guildID)
 	if skipped == nil && err == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Nothing is currently playing."), false)
 	}
 	if err != nil {
 		if next != nil {
-			return presentOutcome(id, presentSkipWarning(id.ID, *skipped, *next, err), true)
+			return presentOutcome(id, presentSkipWarning(*skipped, *next, err), true)
 		}
-		return presentOutcome(id, presentError(id.ID, "Unable to skip track.", err), true)
+		return presentOutcome(id, presentError("Unable to skip track.", err), true)
 	}
-	return presentOutcome(id, presentSkip(id.ID, *skipped, next), false)
+	return presentOutcome(id, presentSkip(*skipped, next), false)
 }
 
 func (r *CommandRouter) runPause(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), true)
+		return presentOutcome(id, presentStatus(ToneInfo, "Nothing is currently playing."), true)
 	}
 	changed, err := pb.Pause(ctx, guildID)
 	if err != nil {
-		return presentOutcome(id, presentError(id.ID, "Unable to pause playback.", err), true)
+		return presentOutcome(id, presentError("Unable to pause playback.", err), true)
 	}
 	if !changed {
 		snap := pb.Snapshot(guildID)
 		if snap.State == PlaybackPaused {
-			return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback is already paused."), false)
+			return presentOutcome(id, presentStatus(ToneInfo, "Playback is already paused."), false)
 		}
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Nothing is currently playing."), false)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback paused."), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, "Playback paused."), false)
 }
 
 func (r *CommandRouter) runResume(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback is not paused."), true)
+		return presentOutcome(id, presentStatus(ToneInfo, "Playback is not paused."), true)
 	}
 	changed, err := pb.Resume(ctx, guildID)
 	if err != nil {
-		return presentOutcome(id, presentError(id.ID, "Unable to resume playback.", err), true)
+		return presentOutcome(id, presentError("Unable to resume playback.", err), true)
 	}
 	if !changed {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback is not paused."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Playback is not paused."), false)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback resumed."), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, "Playback resumed."), false)
 }
 
 func (r *CommandRouter) runClear(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	pb := r.playbackFn(id)
 	if pb == nil {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback queue is already empty."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Playback queue is already empty."), false)
 	}
 	cleared, err := pb.Clear(ctx, guildID)
 	if err != nil {
-		return presentOutcome(id, presentError(id.ID, "Unable to clear queue.", err), true)
+		return presentOutcome(id, presentError("Unable to clear queue.", err), true)
 	}
 	if cleared == 0 {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Playback queue is already empty."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Playback queue is already empty."), false)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, fmt.Sprintf("Cleared %s from queue.", pluralTracks(cleared))), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, fmt.Sprintf("Cleared %s from queue.", pluralTracks(cleared))), false)
 }
 
 func (r *CommandRouter) runStop(ctx context.Context, guildID, targetChannel snowflake.ID) commandOutcome {
 	id, msg, ok := r.lookupChannelIdentity(guildID, targetChannel)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
+		return presentOutcome(nil, presentStatus(ToneError, msg), true)
 	}
 	if pb := r.playbackFn(id); pb != nil {
 		if err := pb.Stop(ctx, guildID); err != nil {
-			return presentOutcome(id, presentError(id.ID, "Unable to stop playback.", err), true)
+			return presentOutcome(id, presentError("Unable to stop playback.", err), true)
 		}
-		return presentOutcome(id, presentStop(id.ID), false)
+		return presentOutcome(id, presentStop(), false)
 	}
 	err := r.clearSrcFn(id, ctx, guildID)
 	if errors.Is(err, voice.ErrSessionNotFound) {
-		return presentOutcome(id, presentStatus(ToneInfo, id.ID, "Nothing is currently playing."), false)
+		return presentOutcome(id, presentStatus(ToneInfo, "Nothing is currently playing."), false)
 	}
 	if err != nil {
-		return presentOutcome(id, presentError(id.ID, "Unable to stop playback.", err), true)
+		return presentOutcome(id, presentError("Unable to stop playback.", err), true)
 	}
-	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, "Playback stopped."), false)
+	return presentOutcome(id, presentStatus(ToneSuccess, "Playback stopped."), false)
 }
 
 func (r *CommandRouter) resolvePlaybackContext(id *BotIdentity, guildID snowflake.ID) PlaybackContext {
@@ -1857,7 +1857,6 @@ func (r *CommandRouter) resolvePlaybackContext(id *BotIdentity, guildID snowflak
 	if id == nil {
 		return pctx
 	}
-	pctx.IdentityID = id.ID
 	if r.sessionStateFn == nil {
 		return pctx
 	}
@@ -2196,7 +2195,7 @@ func (r *CommandRouter) runSettings(ctx context.Context, source *Client, req com
 	case "empty-channel-grace":
 		return r.runSettingsEmptyChannelGrace(ctx, source, req, rest)
 	default:
-		return presentOutcome(nil, presentStatus(ToneError, "", "Usage: !settings [show|empty-channel-grace <duration|default>]"), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Usage: !settings [show|empty-channel-grace <duration|default>]"), true)
 	}
 }
 
@@ -2260,15 +2259,15 @@ func (r *CommandRouter) runSettingsShow(ctx context.Context, source *Client, req
 
 func (r *CommandRouter) runSettingsEmptyChannelGrace(ctx context.Context, source *Client, req commandRequest, rawVal string) commandOutcome {
 	if !req.CanManageGuild {
-		return presentOutcome(nil, presentStatus(ToneError, "", "You need the Manage Server permission to update server settings."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "You need the Manage Server permission to update server settings."), true)
 	}
 	if r.guildSettings == nil {
-		return presentOutcome(nil, presentStatus(ToneWarning, "", "Persistent server settings require storage to be enabled."), true)
+		return presentOutcome(nil, presentStatus(ToneWarning, "Persistent server settings require storage to be enabled."), true)
 	}
 
 	gracePtr, errMsg, ok := parseEmptyChannelGraceInput(rawVal)
 	if !ok {
-		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
+		return presentOutcome(nil, presentStatus(ToneError, errMsg), true)
 	}
 
 	if ctx == nil {
@@ -2284,7 +2283,7 @@ func (r *CommandRouter) runSettingsEmptyChannelGrace(ctx context.Context, source
 				slog.Any("err", err),
 			)
 		}
-		return presentOutcome(nil, presentStatus(ToneError, "", "Failed to save server settings. Please try again later."), true)
+		return presentOutcome(nil, presentStatus(ToneError, "Failed to save server settings. Please try again later."), true)
 	}
 
 	if r.registry != nil {

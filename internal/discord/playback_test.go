@@ -862,7 +862,7 @@ func TestChannelNameAndPlaybackContextLifecycle(t *testing.T) {
 	}
 
 	ctx1 := router.resolvePlaybackContext(bot1, 10)
-	if ctx1.GuildID != 10 || ctx1.ChannelID != 7001 || ctx1.ChannelName != "#7001" || ctx1.IdentityID != "bot1" {
+	if ctx1.GuildID != 10 || ctx1.ChannelID != 7001 || ctx1.ChannelName != "#7001" {
 		t.Fatalf("unexpected connected playback context: %+v", ctx1)
 	}
 

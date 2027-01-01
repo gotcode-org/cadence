@@ -1199,3 +1199,189 @@ func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
 	}
 	r.mu.Unlock()
 }
+
+func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
+	r := newFakeSessionThreadREST()
+	const (
+		guild1   = snowflake.ID(120)
+		guild2   = snowflake.ID(121)
+		voice1   = snowflake.ID(240)
+		voice2   = snowflake.ID(241)
+		parent1  = snowflake.ID(320)
+		parent2  = snowflake.ID(321)
+	)
+	r.channels[parent1] = mustTextChannel(t, parent1)
+	r.channels[parent2] = mustTextChannel(t, parent2)
+
+	var failUpdate atomic.Bool
+	r.updateMsgErrFn = func(snowflake.ID, snowflake.ID, disgodiscord.MessageUpdate, int) error {
+		if failUpdate.Swap(false) {
+			return &rest.Error{Response: &http.Response{StatusCode: http.StatusNotFound}, Code: rest.JSONErrorCodeUnknownMessage}
+		}
+		return nil
+	}
+
+	type guildState struct {
+		snap PlaybackSnapshot
+	}
+	var (
+		stateMu sync.Mutex
+		states  = map[snowflake.ID]*guildState{
+			guild1: {snap: PlaybackSnapshot{
+				GuildID: guild1,
+				State:   PlaybackPlaying,
+				Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Track 1", Metadata: audio.TrackMetadata{Title: "Track 1", Duration: 180 * time.Second}}},
+				Elapsed: 45 * time.Second,
+			}},
+			guild2: {snap: PlaybackSnapshot{
+				GuildID: guild2,
+				State:   PlaybackPlaying,
+				Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "G2 Track 1", Metadata: audio.TrackMetadata{Title: "G2 Track 1", Duration: 120 * time.Second}}},
+				Elapsed: 30 * time.Second,
+			}},
+		}
+	)
+
+	mgr := NewSessionThreadManager(SessionThreadOptions{
+		IdentityID: "primary",
+		REST:       r,
+		NewTicker: func(time.Duration) SessionTicker {
+			return &fakeSessionTicker{ch: make(chan time.Time, 8)}
+		},
+		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
+			stateMu.Lock()
+			defer stateMu.Unlock()
+			st := states[gID]
+			if st == nil {
+				return PlaybackSnapshot{GuildID: gID, State: PlaybackIdle}
+			}
+			cp := st.snap
+			if len(st.snap.PendingSkips) > 0 {
+				cp.PendingSkips = append([]SkippedTrackRecord(nil), st.snap.PendingSkips...)
+			}
+			return cp
+		},
+		AckSkipsFn: func(gID snowflake.ID, upTo uint64) {
+			stateMu.Lock()
+			if st := states[gID]; st != nil && len(st.snap.PendingSkips) > 0 {
+				n := 0
+				for _, rec := range st.snap.PendingSkips {
+					if rec.TrackID > upTo {
+						st.snap.PendingSkips[n] = rec
+						n++
+					}
+				}
+				st.snap.PendingSkips = st.snap.PendingSkips[:n]
+			}
+			stateMu.Unlock()
+		},
+		ContextFn: func(gID snowflake.ID) PlaybackContext {
+			return PlaybackContext{GuildID: gID, ChannelName: "vc"}
+		},
+	})
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	mgr.EnsureSession(context.Background(), guild1, voice1, parent1)
+	mgr.EnsureSession(context.Background(), guild2, voice2, parent2)
+
+	// 1. Create msg1 for guild1 Track 1 and msgG2 for guild2 Track 1.
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guild1, Kind: PlaybackEventPlay, TrackID: 1})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guild2, Kind: PlaybackEventPlay, TrackID: 1})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) >= 4 // 2 parent notices + 2 track messages
+	}, "expected initial messages for guild1 and guild2")
+
+	// 2. Rapid >32 consecutive skips on guild1 (Track 1 -> Track 36) before worker wakes; guild2 also skips concurrently.
+	stateMu.Lock()
+	for id := uint64(1); id <= 35; id++ {
+		if len(states[guild1].snap.PendingSkips) < maxPendingSkipsPerGuild {
+			states[guild1].snap.PendingSkips = append(states[guild1].snap.PendingSkips, SkippedTrackRecord{
+				TrackID: id,
+				Elapsed: time.Duration(45+id) * time.Second,
+			})
+		}
+	}
+	states[guild1].snap.Current = &QueueTrack{ID: 36, Spec: TrackSpec{DisplayName: "Track 36", Metadata: audio.TrackMetadata{Title: "Track 36", Duration: 200 * time.Second}}}
+	states[guild1].snap.Elapsed = 0
+
+	states[guild2].snap.PendingSkips = append(states[guild2].snap.PendingSkips, SkippedTrackRecord{TrackID: 1, Elapsed: 30 * time.Second})
+	states[guild2].snap.Current = nil
+	states[guild2].snap.State = PlaybackIdle
+	stateMu.Unlock()
+
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guild1, Kind: PlaybackEventSkip, TrackID: 36})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guild2, Kind: PlaybackEventSkip})
+
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgUpdates) >= 2 && len(r.msgCreates) >= 5
+	}, "expected Skipped updates for guild1 & guild2 and Track 36 creation")
+
+	r.mu.Lock()
+	var sawG1Skipped, sawG2Skipped bool
+	for _, u := range r.msgUpdates {
+		b, _ := json.Marshal(u.msg)
+		s := string(b)
+		if strings.Contains(s, "Track 1") && !strings.Contains(s, "G2 Track 1") && strings.Contains(s, "Skipped") && strings.Contains(s, "00:46 / 03:00") {
+			sawG1Skipped = true
+		}
+		if strings.Contains(s, "G2 Track 1") && strings.Contains(s, "Skipped") && strings.Contains(s, "00:30 / 02:00") {
+			sawG2Skipped = true
+		}
+		if strings.Contains(s, "100%") || strings.Contains(s, "-00:00") {
+			t.Fatalf("Skipped update must not contain 100%% or -00:00: %s", s)
+		}
+	}
+	if !sawG1Skipped || !sawG2Skipped {
+		t.Fatalf("missing Skipped updates: g1=%v g2=%v", sawG1Skipped, sawG2Skipped)
+	}
+	if len(r.msgCreates) != 5 {
+		t.Fatalf("expected exactly 5 CreateMessages (no retroactive 2..35), got %d", len(r.msgCreates))
+	}
+	r.mu.Unlock()
+
+	stateMu.Lock()
+	if len(states[guild1].snap.PendingSkips) != 0 || len(states[guild2].snap.PendingSkips) != 0 {
+		t.Fatalf("expected PendingSkips acknowledged for both guilds, got g1=%+v g2=%+v", states[guild1].snap.PendingSkips, states[guild2].snap.PendingSkips)
+	}
+	stateMu.Unlock()
+
+	// 3. 404 Unknown Message on Skipped update detaches Track 36 and still creates Track 37.
+	failUpdate.Store(true)
+	stateMu.Lock()
+	states[guild1].snap.PendingSkips = append(states[guild1].snap.PendingSkips, SkippedTrackRecord{TrackID: 36, Elapsed: 15 * time.Second})
+	states[guild1].snap.Current = &QueueTrack{ID: 37, Spec: TrackSpec{DisplayName: "Track 37"}}
+	stateMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guild1, Kind: PlaybackEventSkip, TrackID: 37})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 6 && !failUpdate.Load()
+	}, "expected Track 37 created after 404 on Track 36 Skipped update")
+
+	// Verify AckSkips ran before/with Track 37 and cleared Track 36.
+	stateMu.Lock()
+	if len(states[guild1].snap.PendingSkips) != 0 {
+		t.Fatalf("expected Track 36 skip acknowledged after 404, got %+v", states[guild1].snap.PendingSkips)
+	}
+	stateMu.Unlock()
+
+	// 4. Final-track skip on guild1 (empty queue) updates Track 37 to Skipped and leaves thread open.
+	stateMu.Lock()
+	states[guild1].snap.PendingSkips = append(states[guild1].snap.PendingSkips, SkippedTrackRecord{TrackID: 37, Elapsed: 12 * time.Second})
+	states[guild1].snap.Current = nil
+	states[guild1].snap.State = PlaybackIdle
+	stateMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guild1, Kind: PlaybackEventSkip})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return len(states[guild1].snap.PendingSkips) == 0
+	}, "expected final-track skip acknowledged")
+	if mgr.ThreadID(guild1) == 0 {
+		t.Fatal("expected guild1 thread to remain open after final-track skip")
+	}
+}

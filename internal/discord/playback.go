@@ -265,6 +265,16 @@ type PlaybackSnapshot struct {
 	Elapsed       time.Duration
 	LastEndReason voice.TrackEndReason
 	LastEndErr    error
+	PendingSkips  []SkippedTrackRecord
+}
+
+const maxPendingSkipsPerGuild = 32
+
+// SkippedTrackRecord captures the identity and final elapsed playback time of a
+// track removed by an explicit PlaybackManager.Skip call.
+type SkippedTrackRecord struct {
+	TrackID uint64
+	Elapsed time.Duration
 }
 
 // EnqueueResult describes the outcome of PlaybackManager.Play.
@@ -1156,6 +1166,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 	}
 	myResetGen := gp.resetGen
 	skipped := copyTrack(gp.current)
+	skippedElapsed := gp.elapsedLocked(m.nowFn())
 	wasPaused := gp.state == PlaybackPaused
 	gp.mu.Unlock()
 
@@ -1209,6 +1220,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 				gp.cancelClaimedPrep(cand.ID)
 				gp.mu.Lock()
 				gp.clearCurrentLocked(PlaybackIdle)
+				gp.recordSkipLocked(skipped.ID, skippedElapsed)
 				gp.mu.Unlock()
 				m.notifyStateChanged(PlaybackStateEvent{
 					GuildID: guildID,
@@ -1318,6 +1330,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 			gp.mu.Lock()
 			if isNoSessionErr(err) || clearedOldSource {
 				gp.clearCurrentLocked(PlaybackIdle)
+				gp.recordSkipLocked(skipped.ID, skippedElapsed)
 				gp.mu.Unlock()
 				m.notifyStateChanged(PlaybackStateEvent{
 					GuildID: guildID,
@@ -1340,6 +1353,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 
 		gp.mu.Lock()
 		gp.commitSourceInstallLocked(cand, PlaybackPlaying, sourceGen)
+		gp.recordSkipLocked(skipped.ID, skippedElapsed)
 		prepCancel, prepSrc := gp.ensureNextPreparedLocked()
 		gp.mu.Unlock()
 		closeDetachedPrep(prepCancel, prepSrc)
@@ -1389,6 +1403,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 		if unpauseErr := m.voice.SetPlaybackPaused(m.lifecycleCtx, guildID, false); unpauseErr != nil {
 			gp.mu.Lock()
 			gp.clearCurrentLocked(PlaybackPaused)
+			gp.recordSkipLocked(skipped.ID, skippedElapsed)
 			gp.mu.Unlock()
 			m.notifyStateChanged(PlaybackStateEvent{
 				GuildID: guildID,
@@ -1401,6 +1416,7 @@ func (m *PlaybackManager) Skip(ctx context.Context, guildID snowflake.ID) (*Queu
 
 	gp.mu.Lock()
 	gp.clearCurrentLocked(PlaybackIdle)
+	gp.recordSkipLocked(skipped.ID, skippedElapsed)
 	gp.mu.Unlock()
 	m.notifyStateChanged(PlaybackStateEvent{
 		GuildID: guildID,
@@ -1719,6 +1735,11 @@ func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
 		qCopy = make([]QueueTrack, len(gp.queue))
 		copy(qCopy, gp.queue)
 	}
+	var skipsCopy []SkippedTrackRecord
+	if len(gp.pendingSkips) > 0 {
+		skipsCopy = make([]SkippedTrackRecord, len(gp.pendingSkips))
+		copy(skipsCopy, gp.pendingSkips)
+	}
 	return PlaybackSnapshot{
 		GuildID:       guildID,
 		State:         gp.state,
@@ -1727,7 +1748,35 @@ func (m *PlaybackManager) Snapshot(guildID snowflake.ID) PlaybackSnapshot {
 		Elapsed:       gp.elapsedLocked(m.nowFn()),
 		LastEndReason: gp.lastEndReason,
 		LastEndErr:    gp.lastEndErr,
+		PendingSkips:  skipsCopy,
 	}
+}
+
+// AckSkips discards pending skip records up to and including upToTrackID for guildID.
+func (m *PlaybackManager) AckSkips(guildID snowflake.ID, upToTrackID uint64) {
+	if m == nil || guildID == 0 || upToTrackID == 0 || m.closedAtomic.Load() {
+		return
+	}
+	gp, ok := m.lookupGuild(guildID)
+	if !ok {
+		return
+	}
+	gp.mu.Lock()
+	if len(gp.pendingSkips) > 0 {
+		n := 0
+		for _, rec := range gp.pendingSkips {
+			if rec.TrackID > upToTrackID {
+				gp.pendingSkips[n] = rec
+				n++
+			}
+		}
+		if n == 0 {
+			gp.pendingSkips = nil
+		} else {
+			gp.pendingSkips = gp.pendingSkips[:n]
+		}
+	}
+	gp.mu.Unlock()
 }
 
 // Shutdown rejects new operations, cancels in-flight source openings and waits, and
@@ -1814,6 +1863,7 @@ type GuildPlayback struct {
 	nextTrackID      uint64
 	lastEndReason    voice.TrackEndReason
 	lastEndErr       error
+	pendingSkips     []SkippedTrackRecord
 	resetGen            uint64
 	resettingCount      int
 	openSeq             uint64
@@ -2046,6 +2096,19 @@ func (gp *GuildPlayback) commitSourceInstallLocked(track QueueTrack, state Playb
 	}
 }
 
+func (gp *GuildPlayback) recordSkipLocked(trackID uint64, elapsed time.Duration) {
+	if trackID == 0 || len(gp.pendingSkips) >= maxPendingSkipsPerGuild {
+		return
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	gp.pendingSkips = append(gp.pendingSkips, SkippedTrackRecord{
+		TrackID: trackID,
+		Elapsed: elapsed,
+	})
+}
+
 func (gp *GuildPlayback) clearCurrentLocked(state PlaybackState) {
 	gp.current = nil
 	gp.pendingTrackID = 0
@@ -2086,6 +2149,7 @@ func (gp *GuildPlayback) beginReset() context.CancelFunc {
 	gp.mu.Lock()
 	gp.resetGen++
 	gp.resettingCount++
+	gp.pendingSkips = nil
 	cancel := gp.activeOpenCancel
 	gp.activeOpenCancel = nil
 	prepCancel, prepSrc := gp.invalidatePrepLocked()

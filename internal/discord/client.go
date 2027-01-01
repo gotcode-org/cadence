@@ -425,6 +425,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		SnapshotFn: func(guildID snowflake.ID) PlaybackSnapshot {
 			return c.playback.Snapshot(guildID)
 		},
+		AckSkipsFn: func(guildID snowflake.ID, upToTrackID uint64) {
+			c.playback.AckSkips(guildID, upToTrackID)
+		},
 		ContextFn: func(guildID snowflake.ID) PlaybackContext {
 			pctx := PlaybackContext{GuildID: guildID, IdentityID: c.identityID}
 			if c.sessions != nil {

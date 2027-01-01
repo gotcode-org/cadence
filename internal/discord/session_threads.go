@@ -124,6 +124,7 @@ type SessionThreadOptions struct {
 	IdentityID     string
 	REST           SessionThreadREST
 	SnapshotFn     func(guildID snowflake.ID) PlaybackSnapshot
+	AckSkipsFn     func(guildID snowflake.ID, upToTrackID uint64)
 	ContextFn      func(guildID snowflake.ID) PlaybackContext
 	Logger         *slog.Logger
 	UpdateInterval time.Duration
@@ -157,6 +158,7 @@ type SessionThreadManager struct {
 	identityID     string
 	rest           SessionThreadREST
 	snapshotFn     func(guildID snowflake.ID) PlaybackSnapshot
+	ackSkipsFn     func(guildID snowflake.ID, upToTrackID uint64)
 	contextFn      func(guildID snowflake.ID) PlaybackContext
 	logger         *slog.Logger
 	updateInterval time.Duration
@@ -221,6 +223,7 @@ func NewSessionThreadManager(opts SessionThreadOptions) *SessionThreadManager {
 		identityID:      opts.IdentityID,
 		rest:            opts.REST,
 		snapshotFn:      snapshotFn,
+		ackSkipsFn:      opts.AckSkipsFn,
 		contextFn:       contextFn,
 		logger:          logger,
 		updateInterval:  updateInterval,
@@ -666,6 +669,10 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 	}
 
 	if snap.Current == nil {
+		ackUpTo := maxPendingSkipID(snap.PendingSkips)
+		if trackID > ackUpTo {
+			ackUpTo = trackID
+		}
 		if msgID == 0 {
 			if trackID != 0 || lastTrack != nil {
 				m.mu.Lock()
@@ -675,10 +682,16 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 				}
 				m.mu.Unlock()
 			}
+			m.ackSkips(sess.guildID, ackUpTo)
 			return false
 		}
 		if stopped {
 			pres := presentSessionNowPlaying(m.identityID, snap, pctx, true)
+			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
+				m.handleTargetError(sess, myGen, targetCh == threadID, err)
+			}
+		} else if skippedElapsed, skipped := lookupSkippedElapsed(snap.PendingSkips, trackID); skipped && lastTrack != nil {
+			pres := presentSessionSkipped(m.identityID, *lastTrack, pctx, skippedElapsed)
 			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
 				m.handleTargetError(sess, myGen, targetCh == threadID, err)
 			}
@@ -688,7 +701,7 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 				m.handleTargetError(sess, myGen, targetCh == threadID, err)
 			}
 		}
-		// Detach the finished or stopped track message so it remains as history and
+		// Detach the finished, skipped, or stopped track message so it remains as history and
 		// any subsequent playback starts a fresh Now Playing message.
 		m.mu.Lock()
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
@@ -697,12 +710,18 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 			sess.nowPlayingTrack = nil
 		}
 		m.mu.Unlock()
+		m.ackSkips(sess.guildID, ackUpTo)
 		return false
 	}
 
 	activeTrack := copyTrack(snap.Current)
 	if msgID != 0 && trackID != snap.Current.ID {
-		if lastTrack != nil {
+		if skippedElapsed, skipped := lookupSkippedElapsed(snap.PendingSkips, trackID); skipped && lastTrack != nil {
+			pres := presentSessionSkipped(m.identityID, *lastTrack, pctx, skippedElapsed)
+			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
+				m.handleTargetError(sess, myGen, targetCh == threadID, err)
+			}
+		} else if lastTrack != nil {
 			pres := presentSessionCompleted(m.identityID, *lastTrack, pctx)
 			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
 				m.handleTargetError(sess, myGen, targetCh == threadID, err)
@@ -722,6 +741,10 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 
 	pres := presentSessionNowPlaying(m.identityID, snap, pctx, false)
 	if msgID == 0 {
+		// Acknowledge obsolete skip records before publishing the new active message.
+		if snap.Current.ID > 1 {
+			m.ackSkips(sess.guildID, snap.Current.ID-1)
+		}
 		createdMsgID, err := m.sendPresentationMessage(workerCtx, targetCh, pres)
 		if err != nil {
 			m.handleTargetError(sess, myGen, targetCh == threadID, err)
@@ -735,6 +758,10 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 		}
 		m.mu.Unlock()
 		return snap.State == PlaybackPlaying
+	}
+
+	if len(snap.PendingSkips) > 0 && trackID > 1 {
+		m.ackSkips(sess.guildID, trackID-1)
 	}
 
 	err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres)
@@ -815,6 +842,34 @@ func (m *SessionThreadManager) updatePresentationMessage(workerCtx context.Conte
 		return fbErr
 	}
 	return err
+}
+
+func (m *SessionThreadManager) ackSkips(guildID snowflake.ID, upToTrackID uint64) {
+	if m.ackSkipsFn != nil && upToTrackID > 0 {
+		m.ackSkipsFn(guildID, upToTrackID)
+	}
+}
+
+func lookupSkippedElapsed(skips []SkippedTrackRecord, trackID uint64) (time.Duration, bool) {
+	if trackID == 0 {
+		return 0, false
+	}
+	for _, rec := range skips {
+		if rec.TrackID == trackID {
+			return rec.Elapsed, true
+		}
+	}
+	return 0, false
+}
+
+func maxPendingSkipID(skips []SkippedTrackRecord) uint64 {
+	var maxID uint64
+	for _, rec := range skips {
+		if rec.TrackID > maxID {
+			maxID = rec.TrackID
+		}
+	}
+	return maxID
 }
 
 func (m *SessionThreadManager) handleTargetError(sess *guildThreadSession, myGen uint64, targetingThread bool, err error) {

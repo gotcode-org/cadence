@@ -3881,3 +3881,114 @@ func TestPlaybackManagerOnStateChangedObserver(t *testing.T) {
 		mgr.eventWG.Wait()
 	})
 }
+
+func TestPlaybackManagerSkipRetentionAndAck(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var nowMu sync.Mutex
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	vt := newFakeVoiceTarget()
+	mgr, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		},
+		nowFn: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	const guildID = snowflake.ID(9201)
+
+	// Queue 40 tracks so we can exceed maxPendingSkipsPerGuild (32).
+	specs := make([]TrackSpec, 40)
+	for i := range specs {
+		specs[i] = TrackSpec{Source: fmt.Sprintf("t%d.mp3", i+1), DisplayName: fmt.Sprintf("Track %d", i+1)}
+	}
+	res, err := mgr.PlayBatch(context.Background(), guildID, specs)
+	if err != nil || len(res.Tracks) != 40 {
+		t.Fatalf("PlayBatch error=%v len=%d", err, len(res.Tracks))
+	}
+
+	// Start Track 1 timing and advance 12s, then pause and advance 10s (ignored), then Skip.
+	gp, _ := mgr.lookupGuild(guildID)
+	gp.mu.Lock()
+	sg1 := gp.activeSourceGen
+	gp.mu.Unlock()
+	mgr.OnTrackStarted(guildID, res.Tracks[0].ID, sg1)
+	advance(12 * time.Second)
+	if _, err := mgr.Pause(context.Background(), guildID); err != nil {
+		t.Fatalf("Pause error: %v", err)
+	}
+	advance(10 * time.Second)
+
+	// Rapidly skip 35 times without calling AckSkips.
+	for i := 0; i < 35; i++ {
+		if _, _, err := mgr.Skip(context.Background(), guildID); err != nil {
+			t.Fatalf("Skip %d error: %v", i, err)
+		}
+		advance(2 * time.Second)
+	}
+
+	snap := mgr.Snapshot(guildID)
+	if len(snap.PendingSkips) != maxPendingSkipsPerGuild {
+		t.Fatalf("len(PendingSkips) = %d, want %d", len(snap.PendingSkips), maxPendingSkipsPerGuild)
+	}
+	// Oldest record (Track 1) must be pinned at index 0 with its exact 12s paused elapsed time!
+	if snap.PendingSkips[0].TrackID != res.Tracks[0].ID || snap.PendingSkips[0].Elapsed != 12*time.Second {
+		t.Fatalf("PendingSkips[0] = %+v, want {TrackID:%d Elapsed:12s}", snap.PendingSkips[0], res.Tracks[0].ID)
+	}
+
+	// AckSkips up to Track 10 removes <= 10 and preserves 11..32.
+	mgr.AckSkips(guildID, res.Tracks[9].ID)
+	snapAfterAck := mgr.Snapshot(guildID)
+	if len(snapAfterAck.PendingSkips) != maxPendingSkipsPerGuild-10 {
+		t.Fatalf("len(PendingSkips) after Ack = %d, want %d", len(snapAfterAck.PendingSkips), maxPendingSkipsPerGuild-10)
+	}
+	if snapAfterAck.PendingSkips[0].TrackID != res.Tracks[10].ID {
+		t.Fatalf("PendingSkips[0].TrackID = %d, want %d", snapAfterAck.PendingSkips[0].TrackID, res.Tracks[10].ID)
+	}
+
+	// ForceResetGuild clears pendingSkips.
+	if err := mgr.ForceResetGuild(context.Background(), guildID); err != nil {
+		t.Fatalf("ForceResetGuild error: %v", err)
+	}
+	if snapReset := mgr.Snapshot(guildID); len(snapReset.PendingSkips) != 0 {
+		t.Fatalf("expected PendingSkips cleared on ForceResetGuild, got %+v", snapReset.PendingSkips)
+	}
+
+	// Failed SetSourceWithID rollback must NOT record a skip.
+	rPlay, err := mgr.Play(context.Background(), guildID, TrackSpec{Source: "a.mp3"})
+	if err != nil {
+		t.Fatalf("Play a error: %v", err)
+	}
+	if _, err := mgr.Play(context.Background(), guildID, TrackSpec{Source: "b.mp3"}); err != nil {
+		t.Fatalf("Play b error: %v", err)
+	}
+	vt.mu.Lock()
+	vt.setSourceErr = errors.New("transient voice error")
+	vt.mu.Unlock()
+	if _, _, err := mgr.Skip(context.Background(), guildID); err == nil {
+		t.Fatal("expected Skip error on SetSourceWithID failure")
+	}
+	vt.mu.Lock()
+	vt.setSourceErr = nil
+	vt.mu.Unlock()
+	snapFail := mgr.Snapshot(guildID)
+	if snapFail.Current == nil || snapFail.Current.ID != rPlay.Track.ID {
+		t.Fatalf("expected rollback to Track %d, got %+v", rPlay.Track.ID, snapFail.Current)
+	}
+	if len(snapFail.PendingSkips) != 0 {
+		t.Fatalf("failed Skip rollback must not record PendingSkips, got %+v", snapFail.PendingSkips)
+	}
+}

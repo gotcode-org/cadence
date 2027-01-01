@@ -912,3 +912,112 @@ func TestNoInternalIdentityPrefixInDiscordMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestPresentSessionSkipped(t *testing.T) {
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+
+	known := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName: "Skipped Song",
+			Metadata: audio.TrackMetadata{
+				Title:    "Skipped Song",
+				Artist:   "Artist",
+				Duration: 200 * time.Second,
+			},
+		},
+	}
+
+	// 1. Intermediate progress.
+	pMid := presentSessionSkipped("primary", known, pctx, 50*time.Second)
+	plainMid := RenderPlainText(pMid)
+	for _, want := range []string{"Skipped", "00:50 / 03:20 (25%)", "-02:30"} {
+		if !strings.Contains(plainMid, want) {
+			t.Fatalf("mid skipped missing %q in:\n%s", want, plainMid)
+		}
+	}
+	if strings.Contains(plainMid, "100%") || strings.Contains(plainMid, "-00:00") || strings.Contains(plainMid, "Up Next") {
+		t.Fatalf("mid skipped must not show 100%%, -00:00, or Up Next:\n%s", plainMid)
+	}
+
+	// 2. Boundary: elapsed == dur, elapsed > dur, and dur - elapsed < 1s.
+	for _, elapsed := range []time.Duration{200 * time.Second, 205 * time.Second, 199*time.Second + 500*time.Millisecond} {
+		pEdge := presentSessionSkipped("primary", known, pctx, elapsed)
+		plainEdge := RenderPlainText(pEdge)
+		if !strings.Contains(plainEdge, "Skipped") || strings.Contains(plainEdge, "100%") || strings.Contains(plainEdge, "-00:00") {
+			t.Fatalf("boundary skipped (%v) must show Skipped without 100%% or -00:00:\n%s", elapsed, plainEdge)
+		}
+		if elapsed >= 200*time.Second && !strings.Contains(plainEdge, formatElapsedDuration(elapsed)) {
+			t.Fatalf("boundary skipped (%v) must preserve actual elapsed:\n%s", elapsed, plainEdge)
+		}
+	}
+
+	// 3. Unknown/zero duration.
+	unknown := QueueTrack{
+		ID: 2,
+		Spec: TrackSpec{
+			DisplayName: "Stream",
+			Metadata:    audio.TrackMetadata{Title: "Stream", Duration: 0},
+		},
+	}
+	pUnknown := presentSessionSkipped("primary", unknown, pctx, 42*time.Second)
+	plainUnknown := RenderPlainText(pUnknown)
+	if !strings.Contains(plainUnknown, "Skipped") || !strings.Contains(plainUnknown, "00:42 elapsed") {
+		t.Fatalf("unknown duration skipped missing Skipped or 00:42 elapsed:\n%s", plainUnknown)
+	}
+}
+
+func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
+	tracks := []QueueTrack{
+		{ID: 1, Spec: TrackSpec{DisplayName: "KMFDM - Megalomaniac"}},
+		{ID: 2, Spec: TrackSpec{DisplayName: "Second Track"}},
+	}
+
+	// Immediate playback strips leading "Mix - " / "Mix — " from YouTube's mix title.
+	for _, rawTitle := range []string{"Mix - KMFDM - Megalomaniac", "Mix — KMFDM - Megalomaniac", "mix: KMFDM - Megalomaniac", "KMFDM - Megalomaniac"} {
+		pres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+			Title:        rawTitle,
+			Kind:         audio.PlaylistKindRadioMix,
+			Completeness: audio.PlaylistUncertain,
+		}, 240*time.Second, BatchEnqueueResult{
+			StartedNow: true,
+			Tracks:     tracks,
+		}, PlaybackContext{ChannelName: "music"})
+		if pres.Title != "Now Playing Mix — KMFDM - Megalomaniac" {
+			t.Fatalf("rawTitle=%q: Title = %q, want %q", rawTitle, pres.Title, "Now Playing Mix — KMFDM - Megalomaniac")
+		}
+	}
+
+	// Queued mix playback also strips duplicate "Mix" prefix.
+	qPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "Mix - KMFDM - Megalomaniac",
+		Kind:         audio.PlaylistKindRadioMix,
+		Completeness: audio.PlaylistTruncated,
+	}, 240*time.Second, BatchEnqueueResult{
+		StartedNow:    false,
+		FirstPosition: 3,
+		Tracks:        tracks,
+	}, PlaybackContext{})
+	if qPres.Title != "Queued Mix #3–#4 — KMFDM - Megalomaniac" {
+		t.Fatalf("queued mix Title = %q, want %q", qPres.Title, "Queued Mix #3–#4 — KMFDM - Megalomaniac")
+	}
+
+	// Empty or bare "Mix" title avoids "Mix — Mix".
+	barePres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title: "Mix",
+		Kind:  audio.PlaylistKindRadioMix,
+	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
+	if barePres.Title != "Now Playing Mix" {
+		t.Fatalf("bare mix Title = %q, want %q", barePres.Title, "Now Playing Mix")
+	}
+
+	// Ordinary playlist title is never stripped.
+	ordPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "Mix - Best of 90s",
+		Kind:         audio.PlaylistKindOrdinary,
+		Completeness: audio.PlaylistComplete,
+	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
+	if ordPres.Title != "Now Playing Playlist — Mix - Best of 90s" {
+		t.Fatalf("ordinary playlist Title = %q, want %q", ordPres.Title, "Now Playing Playlist — Mix - Best of 90s")
+	}
+}

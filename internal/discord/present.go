@@ -1210,6 +1210,39 @@ func presentSessionCompleted(id string, track QueueTrack, pctx PlaybackContext) 
 	return pres
 }
 
+func presentSessionSkipped(id string, track QueueTrack, pctx PlaybackContext, elapsed time.Duration) ResponsePresentation {
+	pres := presentTrackDetails(
+		id,
+		"Session Now Playing",
+		ToneInfo,
+		track,
+		pctx,
+		"Skipped",
+		"",
+	)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	var progress string
+	if dur := track.Spec.Metadata.Duration; dur > 0 {
+		pct := int(elapsed * 100 / dur)
+		remaining := dur - elapsed
+		if elapsed < dur && pct < 100 && remaining >= time.Second {
+			progress = formatProgressBar(elapsed, dur)
+		} else {
+			progress = fmt.Sprintf("[▓▓▓▓▓▓▓▓▓░] %s / %s (Skipped)", formatElapsedDuration(elapsed), formatElapsedDuration(dur))
+		}
+	} else {
+		progress = formatProgressBar(elapsed, 0)
+	}
+	pres.Fields = append(pres.Fields, PresentationField{
+		Name:   "Progress",
+		Value:  progress,
+		Inline: false,
+	})
+	return pres
+}
+
 func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
 	if snap.Current == nil && len(snap.Queue) == 0 {
 		return presentStatus(ToneInfo, id, "Playback queue is empty.")

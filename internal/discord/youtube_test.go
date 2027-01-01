@@ -18,6 +18,7 @@
 package discord
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -928,5 +929,233 @@ func TestYouTubePlaylistPrefixSlashParityOrderingLazyOpenAndErrors(t *testing.T)
 	}
 	if joinCalls != joinBefore {
 		t.Fatalf("empty playlist should not join voice: %d -> %d", joinBefore, joinCalls)
+	}
+}
+
+func TestCommandRouterYouTubeRadioMix(t *testing.T) {
+	reg, err := NewBotRegistry(RegistryOptions{
+		Identities: []IdentitySpec{
+			{ID: "primary", Token: config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token1"), Gateway: newStubGateway()},
+		},
+		Version: "v0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewBotRegistry() error: %v", err)
+	}
+	defer func() { _ = reg.Shutdown(context.Background()) }()
+	if err := reg.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	bot1, _ := reg.Identity("primary")
+	bot1.Client.onReady(&events.Ready{User: disgodiscord.OAuth2User{ID: 1001}})
+
+	vt := newFakeVoiceTarget()
+	pb, err := NewPlaybackManager(PlaybackOptions{
+		Voice: vt,
+		OpenTrack: func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &trackingStreamSource{frames: 1}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager error: %v", err)
+	}
+	defer func() { _ = pb.Shutdown(context.Background()) }()
+	var joinCalls int
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return pb }
+	reg.router.joinFn = func(_ *BotIdentity, _ context.Context, _ snowflake.ID, _ snowflake.ID) error {
+		joinCalls++
+		return nil
+	}
+
+	const (
+		guildID = snowflake.ID(89)
+		voiceCh = snowflake.ID(989)
+	)
+	reg.router.voiceStateFn = func(_ *Client, _ snowflake.ID, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
+		ch := voiceCh
+		return disgodiscord.VoiceState{ChannelID: &ch}, true
+	}
+
+	var (
+		resolvedURL  string
+		resolveCalls int
+	)
+	mixResp := audio.YouTubePlaylist{
+		ID:           "RD91w6Q2tytLc",
+		Title:        "Mix — Seed Song",
+		Kind:         audio.PlaylistKindRadioMix,
+		Completeness: audio.PlaylistUncertain,
+		LimitApplied: 1000,
+		Entries: []audio.YouTubePlaylistEntry{
+			{ID: "vid11111111", Metadata: audio.TrackMetadata{Title: "Seed Song", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=vid11111111", Duration: 100 * time.Second}},
+			{ID: "vid22222222", Metadata: audio.TrackMetadata{Title: "Second Song", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=vid22222222", Duration: 120 * time.Second}},
+			{ID: "vid11111111", Metadata: audio.TrackMetadata{Title: "Seed Song", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=vid11111111", Duration: 100 * time.Second}},
+			{ID: "vid33333333", Metadata: audio.TrackMetadata{Title: "Third Song", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=vid33333333", Duration: 90 * time.Second}},
+			{ID: "vid22222222", Metadata: audio.TrackMetadata{Title: "Second Song", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=vid22222222", Duration: 120 * time.Second}},
+		},
+	}
+	reg.router.youtubeResolvePlaylistFn = func(_ context.Context, rawURL string) (audio.YouTubePlaylist, error) {
+		resolveCalls++
+		resolvedURL = rawURL
+		return mixResp, nil
+	}
+
+	ctx := context.Background()
+	mixURL := "https://www.youtube.com/watch?v=91w6Q2tytLc&list=RD91w6Q2tytLc"
+
+	// 1. Seeded RD Mix routes to playlist extraction, preserves seed URL, deduplicates first-seen order,
+	//    does not mutate audio-layer Entries, and shows Uncertain notice without internal names.
+	out := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: mixURL, GuildID: guildID, AuthorID: 99, AuthorName: "Tester",
+	})
+	if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
+		t.Fatalf("seeded RD mix play failed: %+v", out.Presentation)
+	}
+	if resolvedURL != mixURL {
+		t.Fatalf("resolvedURL = %q, want preserved seed URL %q", resolvedURL, mixURL)
+	}
+	if len(mixResp.Entries) != 5 {
+		t.Fatalf("original audio-layer Entries mutated: len=%d, want 5", len(mixResp.Entries))
+	}
+	snap := pb.Snapshot(guildID)
+	if snap.Current == nil || snap.Current.Spec.Metadata.Title != "Seed Song" ||
+		len(snap.Queue) != 2 ||
+		snap.Queue[0].Spec.Metadata.Title != "Second Song" ||
+		snap.Queue[1].Spec.Metadata.Title != "Third Song" {
+		t.Fatalf("unexpected deduplicated queue order: current=%+v queue=%+v", snap.Current, snap.Queue)
+	}
+	plain := RenderPlainText(*out.Presentation)
+	if !strings.Contains(plain, "Now Playing Mix — Seed Song") ||
+		strings.Contains(plain, "Mix — Mix") ||
+		!strings.Contains(plain, "3 tracks") ||
+		!strings.Contains(out.Presentation.Description, "partial or dynamic mix") {
+		t.Fatalf("unexpected uncertain mix presentation:\n%s", plain)
+	}
+	for _, forbidden := range []string{"PlaylistUncertain", "PlaylistTruncated", "yt-dlp"} {
+		if strings.Contains(plain, forbidden) {
+			t.Fatalf("presentation leaked internal term %q:\n%s", forbidden, plain)
+		}
+	}
+
+	// 2. Truncated mix produces extraction-limit notice.
+	truncPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "Big Mix",
+		Kind:         audio.PlaylistKindRadioMix,
+		Completeness: audio.PlaylistTruncated,
+	}, 200*time.Second, BatchEnqueueResult{
+		StartedNow:    false,
+		FirstPosition: 3,
+		Tracks:        []QueueTrack{{ID: 10, Spec: TrackSpec{DisplayName: "A"}}},
+	}, PlaybackContext{GuildID: guildID})
+	truncPlain := RenderPlainText(truncPres)
+	if !strings.Contains(truncPlain, "Queued Mix #3 — Big Mix") || !strings.Contains(truncPlain, "extraction limit") {
+		t.Fatalf("unexpected truncated mix presentation:\n%s", truncPlain)
+	}
+
+	// 3. Complete ordinary playlist produces no partial/truncation notices.
+	ordPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "Finite Playlist",
+		Kind:         audio.PlaylistKindOrdinary,
+		Completeness: audio.PlaylistComplete,
+	}, 100*time.Second, BatchEnqueueResult{
+		StartedNow: true,
+		Tracks:     []QueueTrack{{ID: 11, Spec: TrackSpec{DisplayName: "B"}}},
+	}, PlaybackContext{GuildID: guildID, ChannelName: "vc"})
+	ordPlain := RenderPlainText(ordPres)
+	if strings.Contains(ordPlain, "extraction limit") || strings.Contains(ordPlain, "completeness cannot be guaranteed") {
+		t.Fatalf("complete ordinary playlist should not show partial notices:\n%s", ordPlain)
+	}
+
+	// 4. --track / -t is rejected for seeded RD Mix URLs before extraction or voice join.
+	resolveBeforeTrack := resolveCalls
+	joinBeforeTrack := joinCalls
+	for _, flag := range []string{"--track", "-t"} {
+		trackMixReject := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+			Command: "play", Arg: flag + " " + mixURL, GuildID: guildID, AuthorID: 99,
+		})
+		if trackMixReject.Presentation == nil || trackMixReject.Presentation.Tone != ToneError ||
+			!strings.Contains(RenderPlainText(*trackMixReject.Presentation), "--track (-t)") {
+			t.Fatalf("expected %s rejection for seeded RD mix URL, got %+v", flag, trackMixReject.Presentation)
+		}
+	}
+	if resolveCalls != resolveBeforeTrack || joinCalls != joinBeforeTrack {
+		t.Fatalf("rejected --track/-t RD mix should not resolve or join voice: resolve %d->%d join %d->%d",
+			resolveBeforeTrack, resolveCalls, joinBeforeTrack, joinCalls)
+	}
+
+	// 5. Empty entry.ID falls back to meta.SourceURL for RD Mix deduplication.
+	const guildFallback = snowflake.ID(90)
+	reg.router.youtubeResolvePlaylistFn = func(_ context.Context, _ string) (audio.YouTubePlaylist, error) {
+		return audio.YouTubePlaylist{
+			ID:           "RDfallback",
+			Title:        "Fallback Dedupe Mix",
+			Kind:         audio.PlaylistKindRadioMix,
+			Completeness: audio.PlaylistUncertain,
+			Entries: []audio.YouTubePlaylistEntry{
+				{ID: "", Metadata: audio.TrackMetadata{Title: "First", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=fb111111111", Duration: 50 * time.Second}},
+				{ID: "", Metadata: audio.TrackMetadata{Title: "First Dup", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=fb111111111", Duration: 50 * time.Second}},
+				{ID: "", Metadata: audio.TrackMetadata{Title: "Second", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=fb222222222", Duration: 60 * time.Second}},
+			},
+		}, nil
+	}
+	fbOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: mixURL, GuildID: guildFallback, AuthorID: 99,
+	})
+	if fbOut.Presentation == nil || fbOut.Presentation.Tone != ToneSuccess {
+		t.Fatalf("fallback dedupe RD mix failed: %+v", fbOut.Presentation)
+	}
+	fbSnap := pb.Snapshot(guildFallback)
+	if fbSnap.Current == nil || fbSnap.Current.Spec.Metadata.Title != "First" ||
+		len(fbSnap.Queue) != 1 || fbSnap.Queue[0].Spec.Metadata.Title != "Second" {
+		t.Fatalf("unexpected fallback-deduped queue: current=%+v queue=%+v", fbSnap.Current, fbSnap.Queue)
+	}
+
+	// 6. ErrQueueFull on RD Mix batch does not partially enter the queue.
+	pbSmall, err := NewPlaybackManager(PlaybackOptions{
+		Voice:       newFakeVoiceTarget(),
+		OpenTrack:   func(_ context.Context, _ TrackSpec) (audio.TrackSource, error) { return &trackingStreamSource{frames: 1}, nil },
+		MaxQueueLen: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybackManager(small) error: %v", err)
+	}
+	defer func() { _ = pbSmall.Shutdown(ctx) }()
+	const guildCap = snowflake.ID(91)
+	_, _ = pbSmall.Play(ctx, guildCap, TrackSpec{Source: "seed.mp3"})
+	_, _ = pbSmall.Play(ctx, guildCap, TrackSpec{Source: "q1.mp3"})
+	reg.router.playbackFn = func(_ *BotIdentity) *PlaybackManager { return pbSmall }
+
+	capOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: mixURL, GuildID: guildCap, AuthorID: 99,
+	})
+	if capOut.Presentation == nil || capOut.Presentation.Tone != ToneError ||
+		!strings.Contains(RenderPlainText(*capOut.Presentation), "does not have room") {
+		t.Fatalf("expected atomic ErrQueueFull rejection for RD mix, got %+v", capOut.Presentation)
+	}
+	if q := pbSmall.Snapshot(guildCap).Queue; len(q) != 1 || q[0].Spec.Source != "q1.mp3" {
+		t.Fatalf("ErrQueueFull partially mutated queue: %+v", q)
+	}
+
+	// 7. Playlist/Mix timeout returns playlist-specific message and logs structured failure details.
+	var logBuf bytes.Buffer
+	reg.router.logger = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	reg.router.youtubeResolvePlaylistFn = func(_ context.Context, _ string) (audio.YouTubePlaylist, error) {
+		return audio.YouTubePlaylist{}, fmt.Errorf("yt-dlp failed (WARNING: retrying): %w", context.DeadlineExceeded)
+	}
+	timeoutOut := reg.router.executeCommand(ctx, bot1.Client, commandRequest{
+		Command: "play", Arg: mixURL, GuildID: guildCap, AuthorID: 99,
+	})
+	if timeoutOut.Presentation == nil || timeoutOut.Presentation.Tone != ToneError {
+		t.Fatalf("expected ToneError on playlist timeout, got %+v", timeoutOut.Presentation)
+	}
+	timeoutPlain := RenderPlainText(*timeoutOut.Presentation)
+	if !strings.Contains(timeoutPlain, "Timed out loading the YouTube playlist or mix.") || strings.Contains(timeoutPlain, "yt-dlp") {
+		t.Fatalf("unexpected playlist timeout user message:\n%s", timeoutPlain)
+	}
+	logOut := logBuf.String()
+	for _, wantLog := range []string{"youtube playlist resolution failed", "guild_id=91", "playlist_kind=radio_mix", "duration_ms="} {
+		if !strings.Contains(logOut, wantLog) {
+			t.Fatalf("expected %q in structured failure log:\n%s", wantLog, logOut)
+		}
 	}
 }

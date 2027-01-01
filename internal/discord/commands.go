@@ -1410,8 +1410,25 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 		return presentOutcome(nil, presentStatus(ToneError, "", "YouTube playback is not configured."), true)
 	}
 
+	playlistKind := string(audio.PlaylistKindOrdinary)
+	if strings.Contains(strings.ToUpper(canonicalURL), "LIST=RD") {
+		playlistKind = string(audio.PlaylistKindRadioMix)
+	}
+	resolveStart := time.Now()
 	pl, err := r.youtubeResolvePlaylistFn(ctx, canonicalURL)
 	if err != nil {
+		resolveDur := time.Since(resolveStart)
+		if r.logger != nil {
+			r.logger.Warn("youtube playlist resolution failed",
+				slog.Uint64("guild_id", uint64(guildID)),
+				slog.String("playlist_kind", playlistKind),
+				slog.Int64("duration_ms", resolveDur.Milliseconds()),
+				slog.Any("err", err),
+			)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return presentOutcome(nil, presentStatus(ToneError, "", "Timed out loading the YouTube playlist or mix. Please try again."), true)
+		}
 		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(err)), true)
 	}
 	if len(pl.Entries) == 0 {
@@ -1421,7 +1438,11 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 	var (
 		specs    = make([]TrackSpec, 0, len(pl.Entries))
 		totalDur time.Duration
+		seenIDs  map[string]struct{}
 	)
+	if pl.Kind == audio.PlaylistKindRadioMix {
+		seenIDs = make(map[string]struct{}, len(pl.Entries))
+	}
 	for _, entry := range pl.Entries {
 		meta := entry.Metadata
 		if strings.TrimSpace(meta.Provider) == "" {
@@ -1429,6 +1450,16 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 		}
 		if strings.TrimSpace(meta.SourceURL) == "" {
 			continue
+		}
+		if seenIDs != nil {
+			dedupeKey := strings.TrimSpace(entry.ID)
+			if dedupeKey == "" {
+				dedupeKey = strings.TrimSpace(meta.SourceURL)
+			}
+			if _, seen := seenIDs[dedupeKey]; seen {
+				continue
+			}
+			seenIDs[dedupeKey] = struct{}{}
 		}
 		title := strings.TrimSpace(meta.Title)
 		if title == "" {
@@ -1480,7 +1511,7 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 func youtubeUserError(err error) string {
 	switch {
 	case errors.Is(err, audio.ErrYouTubeRadioUnsupported):
-		return "YouTube radio and mix playlists (RD...) are not supported."
+		return "YouTube radio/mix playlist-only URLs (RD...) are not supported without a seed video. Use a watch?v=...&list=RD... URL instead."
 	case errors.Is(err, audio.ErrYouTubePlaylistEmpty):
 		return "This YouTube playlist contains no playable videos."
 	case errors.Is(err, audio.ErrYouTubePlaylistTooLarge):

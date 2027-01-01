@@ -812,3 +812,58 @@ func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
 		t.Fatalf("expected unknown-duration elapsed:\n%s", RenderPlainText(pBad))
 	}
 }
+
+func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
+	tracks := []QueueTrack{
+		{ID: 1, Spec: TrackSpec{DisplayName: "KMFDM - Megalomaniac"}},
+		{ID: 2, Spec: TrackSpec{DisplayName: "Second Track"}},
+	}
+
+	// Immediate playback strips leading "Mix - " / "Mix — " from YouTube's mix title.
+	for _, rawTitle := range []string{"Mix - KMFDM - Megalomaniac", "Mix — KMFDM - Megalomaniac", "mix: KMFDM - Megalomaniac", "KMFDM - Megalomaniac"} {
+		pres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+			Title:        rawTitle,
+			Kind:         audio.PlaylistKindRadioMix,
+			Completeness: audio.PlaylistUncertain,
+		}, 240*time.Second, BatchEnqueueResult{
+			StartedNow: true,
+			Tracks:     tracks,
+		}, PlaybackContext{ChannelName: "music"})
+		if pres.Title != "Now Playing Mix — KMFDM - Megalomaniac" {
+			t.Fatalf("rawTitle=%q: Title = %q, want %q", rawTitle, pres.Title, "Now Playing Mix — KMFDM - Megalomaniac")
+		}
+	}
+
+	// Queued mix playback also strips duplicate "Mix" prefix.
+	qPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "Mix - KMFDM - Megalomaniac",
+		Kind:         audio.PlaylistKindRadioMix,
+		Completeness: audio.PlaylistTruncated,
+	}, 240*time.Second, BatchEnqueueResult{
+		StartedNow:    false,
+		FirstPosition: 3,
+		Tracks:        tracks,
+	}, PlaybackContext{})
+	if qPres.Title != "Queued Mix #3–#4 — KMFDM - Megalomaniac" {
+		t.Fatalf("queued mix Title = %q, want %q", qPres.Title, "Queued Mix #3–#4 — KMFDM - Megalomaniac")
+	}
+
+	// Empty or bare "Mix" title avoids "Mix — Mix".
+	barePres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title: "Mix",
+		Kind:  audio.PlaylistKindRadioMix,
+	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
+	if barePres.Title != "Now Playing Mix" {
+		t.Fatalf("bare mix Title = %q, want %q", barePres.Title, "Now Playing Mix")
+	}
+
+	// Ordinary playlist title is never stripped.
+	ordPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "Mix - Best of 90s",
+		Kind:         audio.PlaylistKindOrdinary,
+		Completeness: audio.PlaylistComplete,
+	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
+	if ordPres.Title != "Now Playing Playlist — Mix - Best of 90s" {
+		t.Fatalf("ordinary playlist Title = %q, want %q", ordPres.Title, "Now Playing Playlist — Mix - Best of 90s")
+	}
+}

@@ -904,19 +904,43 @@ func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Durati
 	}
 }
 
+func stripMixTitlePrefix(title string) string {
+	trimmed := strings.TrimSpace(title)
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"mix — ", "mix - ", "mix – ", "mix: "} {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	if lower == "mix" {
+		return ""
+	}
+	return trimmed
+}
+
 func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+	isRadio := pl.Kind == audio.PlaylistKindRadioMix
 	plTitle := strings.TrimSpace(pl.Title)
-	if plTitle == "" {
+	if isRadio {
+		plTitle = stripMixTitlePrefix(plTitle)
+	} else if plTitle == "" {
 		plTitle = "YouTube Playlist"
 	}
-	title := fmt.Sprintf("Now Playing Playlist — %s", plTitle)
+	kindLabel := "Playlist"
+	if isRadio {
+		kindLabel = "Mix"
+	}
+	title := fmt.Sprintf("Now Playing %s", kindLabel)
 	if !res.StartedNow {
 		endPos := res.FirstPosition + len(res.Tracks) - 1
 		if endPos > res.FirstPosition {
-			title = fmt.Sprintf("Queued Playlist #%d–#%d — %s", res.FirstPosition, endPos, plTitle)
+			title = fmt.Sprintf("Queued %s #%d–#%d", kindLabel, res.FirstPosition, endPos)
 		} else {
-			title = fmt.Sprintf("Queued Playlist #%d — %s", res.FirstPosition, plTitle)
+			title = fmt.Sprintf("Queued %s #%d", kindLabel, res.FirstPosition)
 		}
+	}
+	if plTitle != "" {
+		title = fmt.Sprintf("%s — %s", title, plTitle)
 	}
 
 	var fields []PresentationField
@@ -965,6 +989,16 @@ func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur ti
 	}
 	if pl.SkippedCount > 0 {
 		lines = append(lines, fmt.Sprintf("Note: Skipped %d unavailable or unsupported video(s).", pl.SkippedCount))
+	}
+	switch pl.Completeness {
+	case audio.PlaylistTruncated:
+		lines = append(lines, "Note: This mix reached the extraction limit; playback is using the available tracks.")
+	case audio.PlaylistUncertain:
+		if isRadio {
+			lines = append(lines, "Note: YouTube returned a partial or dynamic mix, so completeness cannot be guaranteed.")
+		} else {
+			lines = append(lines, "Note: YouTube returned partial playlist data, so completeness cannot be guaranteed.")
+		}
 	}
 
 	return ResponsePresentation{

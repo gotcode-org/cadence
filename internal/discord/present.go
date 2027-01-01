@@ -594,7 +594,7 @@ func presentErrorReason(id, summary, reason string) ResponsePresentation {
 	}
 }
 
-func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pctx PlaybackContext, status, upNext string) ResponsePresentation {
+func formatTrackMetadataDescription(t QueueTrack) string {
 	var metaLines []string
 	if artist := strings.TrimSpace(t.Spec.Metadata.Artist); artist != "" {
 		metaLines = append(metaLines, "Artist: "+artist)
@@ -618,7 +618,10 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 	if len(detailParts) > 0 {
 		descParts = append(descParts, strings.Join(detailParts, " • "))
 	}
+	return strings.Join(descParts, "\n\n")
+}
 
+func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pctx PlaybackContext, status, upNext string) ResponsePresentation {
 	var fields []PresentationField
 	addField := func(name, val string, inline bool) {
 		val = strings.TrimSpace(val)
@@ -640,7 +643,7 @@ func presentTrackDetails(id, heading string, tone ResponseTone, t QueueTrack, pc
 		IdentityID:  id,
 		Title:       trackDisplayTitle(t),
 		TitleURL:    titleURL,
-		Description: strings.Join(descParts, "\n\n"),
+		Description: formatTrackMetadataDescription(t),
 		Thumbnail:   t.Spec.Metadata.ArtworkURL,
 		Fields:      fields,
 		Footer:      heading,
@@ -703,28 +706,18 @@ func presentPlayStarted(id string, res EnqueueResult, pctx PlaybackContext) Resp
 
 func presentPlayQueued(id string, res EnqueueResult) ResponsePresentation {
 	var fields []PresentationField
-	if artist := strings.TrimSpace(res.Track.Spec.Metadata.Artist); artist != "" {
-		fields = append(fields, PresentationField{Name: "Artist", Value: artist, Inline: true})
-	}
-	if album := strings.TrimSpace(res.Track.Spec.Metadata.Album); album != "" {
-		fields = append(fields, PresentationField{Name: "Album", Value: album, Inline: true})
-	}
-	if dur := formatTrackDuration(res.Track.Spec.Metadata.Duration); dur != "" {
-		fields = append(fields, PresentationField{Name: "Duration", Value: dur, Inline: true})
-	}
-	if prov := presentProviderLabel(res.Track.Spec.Metadata.Provider); prov != "" {
-		fields = append(fields, PresentationField{Name: "Source", Value: prov, Inline: true})
-	}
 	if req := strings.TrimSpace(res.Track.RequestedByName); req != "" {
 		fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
 	}
+	titleURL, _ := ValidateMediaURL(res.Track.Spec.Metadata.SourceURL)
 	return ResponsePresentation{
-		Tone:       ToneSuccess,
-		IdentityID: id,
-		Title:      fmt.Sprintf("Queued #%d — %s", res.Position, trackDisplayTitle(res.Track)),
-		TitleURL:   res.Track.Spec.Metadata.SourceURL,
-		Thumbnail:  res.Track.Spec.Metadata.ArtworkURL,
-		Fields:     fields,
+		Tone:        ToneSuccess,
+		IdentityID:  id,
+		Title:       fmt.Sprintf("Queued #%d — %s", res.Position, trackDisplayTitle(res.Track)),
+		TitleURL:    titleURL,
+		Description: formatTrackMetadataDescription(res.Track),
+		Thumbnail:   res.Track.Spec.Metadata.ArtworkURL,
+		Fields:      fields,
 	}
 }
 
@@ -764,25 +757,23 @@ func presentPlayEntityAmbiguous(id, kindLabel, query string, lines []string) Res
 	}
 }
 
-func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
-	title := fmt.Sprintf("Now Playing Album — %s", album.Title)
+func formatBatchPlayTitle(kind, entityTitle string, res BatchEnqueueResult) string {
+	title := fmt.Sprintf("Now Playing %s", kind)
 	if !res.StartedNow {
 		endPos := res.FirstPosition + len(res.Tracks) - 1
 		if endPos > res.FirstPosition {
-			title = fmt.Sprintf("Queued Album #%d–#%d — %s", res.FirstPosition, endPos, album.Title)
+			title = fmt.Sprintf("Queued %s #%d–#%d", kind, res.FirstPosition, endPos)
 		} else {
-			title = fmt.Sprintf("Queued Album #%d — %s", res.FirstPosition, album.Title)
+			title = fmt.Sprintf("Queued %s #%d", kind, res.FirstPosition)
 		}
 	}
+	if entityTitle != "" {
+		title = fmt.Sprintf("%s — %s", title, entityTitle)
+	}
+	return title
+}
 
-	var fields []PresentationField
-	if artist := strings.TrimSpace(album.Artist); artist != "" {
-		fields = append(fields, PresentationField{Name: "Artist", Value: artist, Inline: true})
-	}
-	fields = append(fields, PresentationField{Name: "Tracks", Value: pluralTracks(album.TrackCount), Inline: true})
-	if album.TotalDuration > 0 {
-		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(album.TotalDuration), Inline: true})
-	}
+func appendBatchContextFields(fields []PresentationField, res BatchEnqueueResult, pctx PlaybackContext) []PresentationField {
 	if len(res.Tracks) > 0 {
 		if req := strings.TrimSpace(res.Tracks[0].RequestedByName); req != "" {
 			fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
@@ -793,13 +784,47 @@ func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult,
 			fields = append(fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
 		}
 	}
+	return fields
+}
+
+func buildBatchPreview(total, maxPreview int, itemFn func(i int) (line, artworkURL string)) ([]string, string) {
+	var (
+		lines []string
+		thumb string
+	)
+	for i := 0; i < total; i++ {
+		line, art := itemFn(i)
+		if thumb == "" {
+			if u := strings.TrimSpace(art); u != "" {
+				thumb = u
+			}
+		}
+		if i < maxPreview {
+			lines = append(lines, line)
+		}
+	}
+	if total > maxPreview {
+		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(total-maxPreview)))
+	}
+	return lines, thumb
+}
+
+func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
+	title := formatBatchPlayTitle("Album", album.Title, res)
+
+	var fields []PresentationField
+	if artist := strings.TrimSpace(album.Artist); artist != "" {
+		fields = append(fields, PresentationField{Name: "Artist", Value: artist, Inline: true})
+	}
+	fields = append(fields, PresentationField{Name: "Tracks", Value: pluralTracks(album.TrackCount), Inline: true})
+	if album.TotalDuration > 0 {
+		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(album.TotalDuration), Inline: true})
+	}
+	fields = appendBatchContextFields(fields, res, pctx)
 
 	const maxPreview = 8
-	var lines []string
-	for i, tr := range album.Tracks {
-		if i >= maxPreview {
-			break
-		}
+	lines, thumb := buildBatchPreview(len(album.Tracks), maxPreview, func(i int) (string, string) {
+		tr := album.Tracks[i]
 		name := strings.TrimSpace(tr.Metadata.Title)
 		if name == "" {
 			name = tr.Filename
@@ -808,19 +833,8 @@ func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult,
 		if tr.Metadata.Duration > 0 {
 			line += fmt.Sprintf(" (%s)", formatTrackDuration(tr.Metadata.Duration))
 		}
-		lines = append(lines, line)
-	}
-	if len(album.Tracks) > maxPreview {
-		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(len(album.Tracks)-maxPreview)))
-	}
-
-	var thumb string
-	for _, tr := range album.Tracks {
-		if u := strings.TrimSpace(tr.Metadata.ArtworkURL); u != "" {
-			thumb = u
-			break
-		}
-	}
+		return line, tr.Metadata.ArtworkURL
+	})
 
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
@@ -833,15 +847,7 @@ func presentAlbumPlay(id string, album audio.AlbumGroup, res BatchEnqueueResult,
 }
 
 func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Duration, res BatchEnqueueResult, pctx PlaybackContext) ResponsePresentation {
-	title := fmt.Sprintf("Now Playing Artist — %s", artist.Name)
-	if !res.StartedNow {
-		endPos := res.FirstPosition + len(res.Tracks) - 1
-		if endPos > res.FirstPosition {
-			title = fmt.Sprintf("Queued Artist #%d–#%d — %s", res.FirstPosition, endPos, artist.Name)
-		} else {
-			title = fmt.Sprintf("Queued Artist #%d — %s", res.FirstPosition, artist.Name)
-		}
-	}
+	title := formatBatchPlayTitle("Artist", artist.Name, res)
 
 	fields := []PresentationField{
 		{Name: "Albums", Value: fmt.Sprintf("%d", len(artist.Albums)), Inline: true},
@@ -850,42 +856,20 @@ func presentArtistPlay(id string, artist audio.ArtistGroup, totalDur time.Durati
 	if totalDur > 0 {
 		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(totalDur), Inline: true})
 	}
-	if len(res.Tracks) > 0 {
-		if req := strings.TrimSpace(res.Tracks[0].RequestedByName); req != "" {
-			fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
-		}
-	}
-	if res.StartedNow {
-		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
-			fields = append(fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
-		}
-	}
+	fields = appendBatchContextFields(fields, res, pctx)
 
 	const maxPreview = 8
-	var lines []string
-	var thumb string
-	for i, qt := range res.Tracks {
-		if thumb == "" {
-			if u := strings.TrimSpace(qt.Spec.Metadata.ArtworkURL); u != "" {
-				thumb = u
-			}
-		}
-		if i >= maxPreview {
-			continue
-		}
-		name := trackDisplayTitle(qt)
-		line := fmt.Sprintf("%d. %s", i+1, name)
+	lines, thumb := buildBatchPreview(len(res.Tracks), maxPreview, func(i int) (string, string) {
+		qt := res.Tracks[i]
+		line := fmt.Sprintf("%d. %s", i+1, trackDisplayTitle(qt))
 		if alb := strings.TrimSpace(qt.Spec.Metadata.Album); alb != "" {
 			line += " — " + alb
 		}
 		if qt.Spec.Metadata.Duration > 0 {
 			line += fmt.Sprintf(" (%s)", formatTrackDuration(qt.Spec.Metadata.Duration))
 		}
-		lines = append(lines, line)
-	}
-	if len(res.Tracks) > maxPreview {
-		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(len(res.Tracks)-maxPreview)))
-	}
+		return line, qt.Spec.Metadata.ArtworkURL
+	})
 
 	return ResponsePresentation{
 		Tone:        ToneSuccess,
@@ -923,18 +907,7 @@ func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur ti
 	if isRadio {
 		kindLabel = "Mix"
 	}
-	title := fmt.Sprintf("Now Playing %s", kindLabel)
-	if !res.StartedNow {
-		endPos := res.FirstPosition + len(res.Tracks) - 1
-		if endPos > res.FirstPosition {
-			title = fmt.Sprintf("Queued %s #%d–#%d", kindLabel, res.FirstPosition, endPos)
-		} else {
-			title = fmt.Sprintf("Queued %s #%d", kindLabel, res.FirstPosition)
-		}
-	}
-	if plTitle != "" {
-		title = fmt.Sprintf("%s — %s", title, plTitle)
-	}
+	title := formatBatchPlayTitle(kindLabel, plTitle, res)
 
 	var fields []PresentationField
 	if uploader := strings.TrimSpace(pl.Uploader); uploader != "" {
@@ -947,39 +920,17 @@ func presentYouTubePlaylistPlay(id string, pl audio.YouTubePlaylist, totalDur ti
 	if totalDur > 0 {
 		fields = append(fields, PresentationField{Name: "Duration", Value: formatTrackDuration(totalDur), Inline: true})
 	}
-	if len(res.Tracks) > 0 {
-		if req := strings.TrimSpace(res.Tracks[0].RequestedByName); req != "" {
-			fields = append(fields, PresentationField{Name: "Requested", Value: req, Inline: true})
-		}
-	}
-	if res.StartedNow {
-		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
-			fields = append(fields, PresentationField{Name: "Channel", Value: ch, Inline: true})
-		}
-	}
+	fields = appendBatchContextFields(fields, res, pctx)
 
 	const maxPreview = 8
-	var lines []string
-	var thumb string
-	for i, qt := range res.Tracks {
-		if thumb == "" {
-			if u := strings.TrimSpace(qt.Spec.Metadata.ArtworkURL); u != "" {
-				thumb = u
-			}
-		}
-		if i >= maxPreview {
-			continue
-		}
-		name := trackDisplayTitle(qt)
-		line := fmt.Sprintf("%d. %s", i+1, name)
+	lines, thumb := buildBatchPreview(len(res.Tracks), maxPreview, func(i int) (string, string) {
+		qt := res.Tracks[i]
+		line := fmt.Sprintf("%d. %s", i+1, trackDisplayTitle(qt))
 		if qt.Spec.Metadata.Duration > 0 {
 			line += fmt.Sprintf(" (%s)", formatTrackDuration(qt.Spec.Metadata.Duration))
 		}
-		lines = append(lines, line)
-	}
-	if len(res.Tracks) > maxPreview {
-		lines = append(lines, fmt.Sprintf("...and %s more", pluralTracks(len(res.Tracks)-maxPreview)))
-	}
+		return line, qt.Spec.Metadata.ArtworkURL
+	})
 	if pl.SkippedCount > 0 {
 		lines = append(lines, fmt.Sprintf("Note: Skipped %d unavailable or unsupported video(s).", pl.SkippedCount))
 	}
@@ -1257,10 +1208,16 @@ func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) Respon
 
 	var b strings.Builder
 	total := len(snap.Queue)
-	var thumb string
+	var (
+		thumb    string
+		totalDur time.Duration
+	)
 	if snap.Current != nil {
 		total++
 		thumb = snap.Current.Spec.Metadata.ArtworkURL
+		if dur := snap.Current.Spec.Metadata.Duration; dur > 0 {
+			totalDur += dur
+		}
 		header := playbackStatusLabel(snap.State)
 		if ch := strings.TrimSpace(pctx.ChannelName); ch != "" {
 			header = fmt.Sprintf("%s, %s", header, ch)
@@ -1269,8 +1226,26 @@ func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) Respon
 		if meta := trackMetaDetailLine(*snap.Current); meta != "" {
 			fmt.Fprintf(&b, "\n%s", meta)
 		}
+		elapsed := snap.Elapsed
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if dur := snap.Current.Spec.Metadata.Duration; dur > 0 {
+			if elapsed > dur {
+				elapsed = dur
+			}
+			fmt.Fprintf(&b, "\nProgress: %s / %s", formatElapsedDuration(elapsed), formatTrackDuration(dur))
+		} else if elapsed > 0 {
+			fmt.Fprintf(&b, "\nProgress: %s elapsed", formatElapsedDuration(elapsed))
+		}
 	} else {
 		fmt.Fprintf(&b, "Status: %s", playbackStatusLabel(snap.State))
+	}
+
+	for _, t := range snap.Queue {
+		if t.Spec.Metadata.Duration > 0 {
+			totalDur += t.Spec.Metadata.Duration
+		}
 	}
 
 	if len(snap.Queue) == 0 {
@@ -1293,13 +1268,18 @@ func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) Respon
 		}
 	}
 
+	footer := fmt.Sprintf("Total: %s", pluralTracks(total))
+	if totalDur > 0 {
+		footer = fmt.Sprintf("Total: %s • %s", pluralTracks(total), formatTrackDuration(totalDur))
+	}
+
 	return ResponsePresentation{
 		Tone:        ToneInfo,
 		IdentityID:  id,
 		Title:       "Playback Queue",
 		Description: b.String(),
 		Thumbnail:   thumb,
-		Footer:      fmt.Sprintf("Total: %s", pluralTracks(total)),
+		Footer:      footer,
 	}
 }
 

@@ -1112,3 +1112,134 @@ func TestPresentStatusCompactEmbedsAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestPresentPlayQueuedAndQueueProgress(t *testing.T) {
+	// 1. presentPlayQueued aligns metadata description with presentTrackDetails and validates TitleURL.
+	queued := presentPlayQueued("primary", EnqueueResult{
+		Position: 2,
+		Track: QueueTrack{
+			ID:              10,
+			RequestedByName: "Alice",
+			Spec: TrackSpec{
+				DisplayName: "Song",
+				Metadata: audio.TrackMetadata{
+					Title:      "Song",
+					Artist:     "Artist",
+					Album:      "Album",
+					Duration:   195 * time.Second,
+					Provider:   "local",
+					SourceURL:  "javascript:alert(1)",
+					ArtworkURL: "https://cdn.example.com/art.png",
+				},
+			},
+		},
+	})
+	if queued.Title != "Queued #2 — Song" || queued.TitleURL != "" {
+		t.Fatalf("unexpected queued title/url: %+v", queued)
+	}
+	if !strings.Contains(queued.Description, "Artist: Artist") || !strings.Contains(queued.Description, "Album: Album") || !strings.Contains(queued.Description, "Duration: 03:15 • Source: Local Library") {
+		t.Fatalf("unexpected queued description: %q", queued.Description)
+	}
+	if len(queued.Fields) != 1 || queued.Fields[0].Name != "Requested" || queued.Fields[0].Value != "Alice" {
+		t.Fatalf("unexpected queued fields: %+v", queued.Fields)
+	}
+
+	// 2. presentQueue includes clamped progress and aggregate known duration.
+	cur := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName: "Current",
+			Metadata:    audio.TrackMetadata{Title: "Current", Duration: 120 * time.Second},
+		},
+	}
+	nextKnown := QueueTrack{
+		ID: 2,
+		Spec: TrackSpec{
+			DisplayName: "Next",
+			Metadata:    audio.TrackMetadata{Title: "Next", Duration: 90 * time.Second},
+		},
+	}
+	nextUnknown := QueueTrack{
+		ID: 3,
+		Spec: TrackSpec{
+			DisplayName: "Stream",
+			Metadata:    audio.TrackMetadata{Title: "Stream", Duration: 0},
+		},
+	}
+	q := presentQueue("primary", PlaybackSnapshot{
+		State:   PlaybackPlaying,
+		Current: &cur,
+		Elapsed: 150 * time.Second, // clamped to 02:00
+		Queue:   []QueueTrack{nextKnown, nextUnknown},
+	}, PlaybackContext{ChannelName: "music"})
+	if !strings.Contains(q.Description, "Progress: 02:00 / 02:00") {
+		t.Fatalf("expected clamped progress in queue description:\n%s", q.Description)
+	}
+	if q.Footer != "Total: 3 tracks • 03:30" {
+		t.Fatalf("Footer = %q, want %q", q.Footer, "Total: 3 tracks • 03:30")
+	}
+
+	// 3. presentQueue handles zero/unknown durations gracefully.
+	qUnknown := presentQueue("primary", PlaybackSnapshot{
+		State:   PlaybackPlaying,
+		Current: &nextUnknown,
+		Elapsed: 42 * time.Second,
+	}, PlaybackContext{})
+	if !strings.Contains(qUnknown.Description, "Progress: 00:42 elapsed") {
+		t.Fatalf("expected elapsed-only progress:\n%s", qUnknown.Description)
+	}
+	if qUnknown.Footer != "Total: 1 track" {
+		t.Fatalf("Footer = %q, want %q", qUnknown.Footer, "Total: 1 track")
+	}
+}
+
+func TestPresentBatchPreviewSharedFormatting(t *testing.T) {
+	tracks := make([]QueueTrack, 10)
+	entries := make([]audio.MediaEntry, 10)
+	for i := range tracks {
+		art := ""
+		if i == 3 {
+			art = "https://cdn.example.com/batch.png"
+		}
+		meta := audio.TrackMetadata{
+			Title:      fmt.Sprintf("Track %d", i+1),
+			Album:      "Album X",
+			Duration:   60 * time.Second,
+			ArtworkURL: art,
+		}
+		tracks[i] = QueueTrack{
+			ID:              uint64(i + 1),
+			RequestedByName: "Bob",
+			Spec:            TrackSpec{DisplayName: meta.Title, Metadata: meta},
+		}
+		entries[i] = audio.MediaEntry{Filename: meta.Title + ".mp3", Metadata: meta}
+	}
+
+	alb := presentAlbumPlay("primary", audio.AlbumGroup{
+		Title:         "Album X",
+		Artist:        "Artist A",
+		TrackCount:    10,
+		TotalDuration: 600 * time.Second,
+		Tracks:        entries,
+	}, BatchEnqueueResult{StartedNow: true, Tracks: tracks}, PlaybackContext{ChannelName: "vc"})
+	if alb.Title != "Now Playing Album — Album X" || alb.Thumbnail != "https://cdn.example.com/batch.png" || !strings.Contains(alb.Description, "...and 2 tracks more") {
+		t.Fatalf("unexpected album batch presentation: %+v", alb)
+	}
+
+	artPres := presentArtistPlay("primary", audio.ArtistGroup{
+		Name:   "Artist A",
+		Albums: []audio.AlbumGroup{{Title: "Album X"}},
+	}, 600*time.Second, BatchEnqueueResult{StartedNow: false, FirstPosition: 2, Tracks: tracks}, PlaybackContext{})
+	if artPres.Title != "Queued Artist #2–#11 — Artist A" || artPres.Thumbnail != "https://cdn.example.com/batch.png" || !strings.Contains(artPres.Description, "...and 2 tracks more") {
+		t.Fatalf("unexpected artist batch presentation: %+v", artPres)
+	}
+
+	ytPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
+		Title:        "My List",
+		Kind:         audio.PlaylistKindOrdinary,
+		Completeness: audio.PlaylistComplete,
+	}, 600*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks}, PlaybackContext{ChannelName: "vc"})
+	if ytPres.Title != "Now Playing Playlist — My List" || ytPres.Thumbnail != "https://cdn.example.com/batch.png" || !strings.Contains(ytPres.Description, "...and 2 tracks more") {
+		t.Fatalf("unexpected youtube playlist batch presentation: %+v", ytPres)
+	}
+}

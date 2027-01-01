@@ -106,6 +106,7 @@ type ClientOptions struct {
 	OnExternalDisconnectCleanupPending func(guildID snowflake.ID)
 	CommandHandler                     func(source *Client, e *events.GuildMessageCreate)
 	InteractionHandler                 func(source *Client, e *events.ApplicationCommandInteractionCreate)
+	SessionThreadREST                  SessionThreadREST
 }
 
 // ======================================================================================
@@ -124,6 +125,7 @@ type Client struct {
 	intents                            gateway.Intents
 	commands                           *commandHandler
 	playback                           *PlaybackManager
+	sessionThreads                     *SessionThreadManager
 	commandHandler                     func(source *Client, e *events.GuildMessageCreate)
 	interactionHandler                 func(source *Client, e *events.ApplicationCommandInteractionCreate)
 	onExternalDisconnect               func(guildID snowflake.ID)
@@ -400,6 +402,11 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		OpenTimeout:        opts.TrackOpenTimeout,
 		YouTubeOpenTimeout: opts.YouTubeTrackOpenTimeout,
 		Logger:             logger,
+		OnStateChanged: func(ev PlaybackStateEvent) {
+			if c.sessionThreads != nil {
+				c.sessionThreads.NotifyEvent(ev)
+			}
+		},
 	})
 	if err != nil {
 		_ = sessions.Shutdown(context.Background())
@@ -407,6 +414,30 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("create playback manager: %w", err)
 	}
 	c.playback = pb
+
+	threadREST := opts.SessionThreadREST
+	if threadREST == nil && rawClient != nil {
+		threadREST = newDisgoSessionThreadREST(rawClient.Rest)
+	}
+	c.sessionThreads = NewSessionThreadManager(SessionThreadOptions{
+		IdentityID: c.identityID,
+		REST:       threadREST,
+		SnapshotFn: func(guildID snowflake.ID) PlaybackSnapshot {
+			return c.playback.Snapshot(guildID)
+		},
+		ContextFn: func(guildID snowflake.ID) PlaybackContext {
+			pctx := PlaybackContext{GuildID: guildID, IdentityID: c.identityID}
+			if c.sessions != nil {
+				if sess, ok := c.sessions.Get(guildID); ok {
+					ch := sess.ChannelID()
+					pctx.ChannelID = ch
+					pctx.ChannelName = c.ChannelName(ch)
+				}
+			}
+			return pctx
+		},
+		Logger: logger,
+	})
 
 	c.listeners = []bot.EventListener{
 		bot.NewListenerFunc(c.onReady),
@@ -685,6 +716,7 @@ func (c *Client) Move(ctx context.Context, guildID, targetChannelID snowflake.ID
 	}
 	c.metrics.RecordVoiceOperation("move", "ok")
 	c.metrics.RecordVoiceDisconnect("move")
+	c.archiveSessionThread(opCtx, guildID)
 	c.evaluateEmptyChannel(guildID)
 	return nil
 }
@@ -713,7 +745,20 @@ func (c *Client) Leave(ctx context.Context, guildID snowflake.ID) error {
 	if wasActive {
 		c.metrics.RecordVoiceDisconnect("explicit")
 	}
+	c.archiveSessionThread(ctx, guildID)
 	return nil
+}
+
+func (c *Client) archiveSessionThread(ctx context.Context, guildID snowflake.ID) {
+	if c == nil || c.sessionThreads == nil || guildID == 0 {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	archCtx, cancel := context.WithTimeout(ctx, defaultSessionArchiveTimeout)
+	defer cancel()
+	_ = c.sessionThreads.ArchiveSession(archCtx, guildID)
 }
 
 // ======================================================================================
@@ -1000,6 +1045,12 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	waitWG("open", &c.openWG)
 	waitWG("voice_ops", &c.joinWG)
 
+	if c.sessionThreads != nil {
+		if err := c.sessionThreads.Shutdown(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("shutdown session threads: %w", err))
+		}
+	}
+
 	closeDone := make(chan struct{})
 	go func() {
 		c.raw.Close(ctx)
@@ -1118,6 +1169,7 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		c.logger.Warn("discord bot voice disconnected externally", slog.Uint64("guild_id", uint64(guildID)))
 		go func() {
 			defer c.asyncWG.Done()
+			defer c.archiveSessionThread(context.Background(), guildID)
 			if c.sessions == nil {
 				return
 			}
@@ -1181,6 +1233,25 @@ func (c *Client) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 			}
 		}()
 		return
+	}
+
+	if botID != 0 && e.VoiceState.UserID == botID && e.VoiceState.ChannelID != nil && c.sessions != nil {
+		if sess, ok := c.sessions.Get(guildID); ok {
+			oldCh := sess.ChannelID()
+			if sess.State() == voice.StateConnected && oldCh != 0 && *e.VoiceState.ChannelID != oldCh {
+				c.mu.Lock()
+				if !c.closing {
+					c.asyncWG.Add(1)
+					c.mu.Unlock()
+					go func() {
+						defer c.asyncWG.Done()
+						c.archiveSessionThread(context.Background(), guildID)
+					}()
+				} else {
+					c.mu.Unlock()
+				}
+			}
+		}
 	}
 
 	c.evaluateEmptyChannel(guildID)

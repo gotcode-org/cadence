@@ -20,6 +20,7 @@ package discord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -437,8 +438,9 @@ func TestSessionThreadManagerWorkerPeriodicCoalescingAndStaleGen(t *testing.T) {
 	}
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
-		REST:       r,
+		IdentityID:   "primary",
+		REST:         r,
+		DrainTimeout: 25 * time.Millisecond,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 			snapMu.Lock()
 			defer snapMu.Unlock()
@@ -531,8 +533,9 @@ func TestSessionThreadManagerConcurrentMoveAndShutdownRaceFree(t *testing.T) {
 	r.channels[parentCh] = mustTextChannel(t, parentCh)
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
-		REST:       r,
+		IdentityID:   "primary",
+		REST:         r,
+		DrainTimeout: 25 * time.Millisecond,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 			return PlaybackSnapshot{
 				GuildID: gID,
@@ -598,8 +601,9 @@ func TestSessionThreadManagerTeardownWaitsForWorkerEvenOnLifecycleCancel(t *test
 	}
 
 	mgr := NewSessionThreadManager(SessionThreadOptions{
-		IdentityID: "primary",
-		REST:       r,
+		IdentityID:   "primary",
+		REST:         r,
+		DrainTimeout: 25 * time.Millisecond,
 		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
 			return PlaybackSnapshot{
 				GuildID: gID,
@@ -645,4 +649,553 @@ func TestSessionThreadManagerTeardownWaitsForWorkerEvenOnLifecycleCancel(t *test
 	// Unblock worker1; teardownDetachedSession and all workers must now exit cleanly.
 	close(releaseUpdate)
 	mgr.wg.Wait()
+}
+
+func TestSessionThreadManagerShutdownIndependentDrainAndExpiredCallerContext(t *testing.T) {
+	t.Run("expired_caller_ctx_still_drains_context_aware_worker_and_archives", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		const (
+			guildID  = snowflake.ID(107)
+			voice1   = snowflake.ID(230)
+			parentCh = snowflake.ID(307)
+		)
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+		inCreate := make(chan struct{})
+		releaseCreate := make(chan struct{})
+		var createOnce sync.Once
+		r.onUpdateMsg = func(_ snowflake.ID, _ snowflake.ID, _ disgodiscord.MessageUpdate) {
+			createOnce.Do(func() {
+				close(inCreate)
+				<-releaseCreate
+			})
+		}
+
+		mgr := NewSessionThreadManager(SessionThreadOptions{
+			IdentityID:     "primary",
+			REST:           r,
+			DrainTimeout:   2 * time.Second,
+			ArchiveTimeout: time.Second,
+			SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
+				return PlaybackSnapshot{
+					GuildID: gID,
+					State:   PlaybackPlaying,
+					Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Track"}},
+				}
+			},
+			ContextFn: func(gID snowflake.ID) PlaybackContext {
+				return PlaybackContext{GuildID: gID, ChannelName: "vc"}
+			},
+		})
+
+		mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+		mgr.Notify(guildID)
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return mgr.ThreadID(guildID) != 0
+		}, "expected thread created")
+		threadID := mgr.ThreadID(guildID)
+
+		mgr.Notify(guildID)
+		<-inCreate
+
+		// Release the REST call shortly after Shutdown starts, while caller ctx is ALREADY expired.
+		expiredCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		shutDone := make(chan error, 1)
+		go func() {
+			shutDone <- mgr.Shutdown(expiredCtx)
+		}()
+		// Unblock worker REST call; independent drainCtx must wait for it and archive threadID.
+		close(releaseCreate)
+
+		if err := <-shutDone; err != nil {
+			t.Fatalf("Shutdown(expiredCtx) error: %v", err)
+		}
+		r.mu.Lock()
+		archived := len(r.archivedThreads) == 1 && r.archivedThreads[0] == threadID
+		r.mu.Unlock()
+		if !archived {
+			t.Fatalf("expected thread %d archived despite expired caller ctx, got %+v", threadID, r.archivedThreads)
+		}
+	})
+
+	t.Run("non_canceling_rest_returns_deadline_exceeded_within_drain_timeout", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		const (
+			guildID  = snowflake.ID(108)
+			voice1   = snowflake.ID(231)
+			parentCh = snowflake.ID(308)
+		)
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+		inUpdate := make(chan struct{})
+		releaseUpdate := make(chan struct{})
+		var once sync.Once
+		r.onUpdateMsg = func(snowflake.ID, snowflake.ID, disgodiscord.MessageUpdate) {
+			once.Do(func() {
+				close(inUpdate)
+				<-releaseUpdate
+			})
+		}
+
+		mgr := NewSessionThreadManager(SessionThreadOptions{
+			IdentityID:   "primary",
+			REST:         r,
+			DrainTimeout: 25 * time.Millisecond,
+			SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
+				return PlaybackSnapshot{
+					GuildID: gID,
+					State:   PlaybackPlaying,
+					Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Track"}},
+				}
+			},
+			ContextFn: func(gID snowflake.ID) PlaybackContext {
+				return PlaybackContext{GuildID: gID, ChannelName: "vc"}
+			},
+		})
+
+		mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+		mgr.Notify(guildID)
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return mgr.ThreadID(guildID) != 0
+		}, "expected thread created")
+
+		mgr.Notify(guildID)
+		<-inUpdate
+
+		err := mgr.Shutdown(context.Background())
+		close(releaseUpdate)
+		mgr.wg.Wait()
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown(non-canceling REST) = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
+	r := newFakeSessionThreadREST()
+	const (
+		guildID  = snowflake.ID(109)
+		voiceCh  = snowflake.ID(240)
+		parentCh = snowflake.ID(309)
+	)
+	r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+	var (
+		snapMu sync.Mutex
+		snap   = PlaybackSnapshot{
+			GuildID: guildID,
+			State:   PlaybackPlaying,
+			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Track 1", Metadata: audio.TrackMetadata{Duration: 60 * time.Second}}},
+			Elapsed: 0,
+		}
+		tickerMu sync.Mutex
+		tickers  []*fakeSessionTicker
+		failNext atomic.Bool
+	)
+	r.createMsgErrFn = func(chID snowflake.ID, _ disgodiscord.MessageCreate, _ int) error {
+		if chID != parentCh && failNext.CompareAndSwap(true, false) {
+			return errors.New("transient create failure")
+		}
+		return nil
+	}
+
+	mgr := NewSessionThreadManager(SessionThreadOptions{
+		IdentityID: "primary",
+		REST:       r,
+		SnapshotFn: func(snowflake.ID) PlaybackSnapshot {
+			snapMu.Lock()
+			defer snapMu.Unlock()
+			return snap
+		},
+		ContextFn: func(snowflake.ID) PlaybackContext {
+			return PlaybackContext{GuildID: guildID, ChannelName: "vc"}
+		},
+		NewTicker: func(time.Duration) SessionTicker {
+			tk := newFakeSessionTicker()
+			tickerMu.Lock()
+			tickers = append(tickers, tk)
+			tickerMu.Unlock()
+			return tk
+		},
+	})
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	// 1. Track 1 creates parent notice + msg1.
+	mgr.EnsureSession(context.Background(), guildID, voiceCh, parentCh)
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 2
+	}, "expected parent notice + msg1 for Track 1")
+	thID := mgr.ThreadID(guildID)
+
+	// Multiple notifications for Track 1 + periodic tick must edit msg1 in place (no duplicate CreateMessage).
+	snapMu.Lock()
+	snap.State = PlaybackPaused
+	snap.Elapsed = 10 * time.Second
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventTrackStarted})
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPause})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgUpdates) >= 1
+	}, "expected msg1 edited on Pause")
+
+	snapMu.Lock()
+	snap.State = PlaybackPlaying
+	snap.Elapsed = 15 * time.Second
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventResume})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		tickerMu.Lock()
+		defer tickerMu.Unlock()
+		return len(tickers) >= 2
+	}, "expected ticker restarted on Resume")
+	tickerMu.Lock()
+	tk := tickers[len(tickers)-1]
+	tickerMu.Unlock()
+	r.mu.Lock()
+	updatesBeforeTick := len(r.msgUpdates)
+	r.mu.Unlock()
+	tk.ch <- time.Now()
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgUpdates) >= updatesBeforeTick+1
+	}, "expected msg1 edited on periodic tick")
+
+	r.mu.Lock()
+	if len(r.msgCreates) != 2 {
+		t.Fatalf("expected no duplicate CreateMessage for Track 1, got %d", len(r.msgCreates))
+	}
+	msg1ID := r.msgUpdates[0].messageID
+	updatesBeforeTrack2 := len(r.msgUpdates)
+	r.mu.Unlock()
+
+	// 2. Track 2 starts on natural completion -> finalizes msg1 to Completed once, then creates msg2.
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 2, Spec: TrackSpec{DisplayName: "Track 2", Metadata: audio.TrackMetadata{Duration: 90 * time.Second}}}
+	snap.Elapsed = 0
+	snapMu.Unlock()
+	tk.ch <- time.Now() // Simulate ticker firing right as Track 2 starts!
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 3 && len(r.msgUpdates) == updatesBeforeTrack2+1
+	}, "expected msg1 finalized to Completed and msg2 created for Track 2")
+
+	// Subsequent tick edits msg2, never msg1.
+	snapMu.Lock()
+	snap.Elapsed = 15 * time.Second
+	snapMu.Unlock()
+	tk.ch <- time.Now()
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgUpdates) >= updatesBeforeTrack2+2
+	}, "expected msg2 edited on Track 2 tick")
+
+	r.mu.Lock()
+	for _, u := range r.msgUpdates[updatesBeforeTrack2+1:] {
+		if u.messageID == msg1ID {
+			t.Fatalf("msg1 (%d) must not be edited on Track 2 tick", msg1ID)
+		}
+	}
+	r.mu.Unlock()
+
+	// 3. !stop edits msg2 to Playback Stopped without archiving, and Track 3 creates fresh msg3.
+	snapMu.Lock()
+	snap.Current = nil
+	snap.State = PlaybackIdle
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventStop})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgUpdates) >= updatesBeforeTrack2+3
+	}, "expected msg2 edited on !stop")
+
+	r.mu.Lock()
+	if len(r.archivedThreads) != 0 || mgr.ThreadID(guildID) != thID {
+		t.Fatalf("!stop must keep thread %d open, archived=%+v", thID, r.archivedThreads)
+	}
+	r.mu.Unlock()
+
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 3, Spec: TrackSpec{DisplayName: "Track 3", Metadata: audio.TrackMetadata{Duration: 180 * time.Second}}}
+	snap.State = PlaybackPlaying
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 4
+	}, "expected fresh msg3 after !stop + !play")
+
+	// 4. Natural queue completion edits msg3 once to Completed / 100%, stops ticker, and keeps thread open.
+	r.mu.Lock()
+	updatesBeforeEOF := len(r.msgUpdates)
+	createsBeforeEOF := len(r.msgCreates)
+	r.mu.Unlock()
+	tickerMu.Lock()
+	tk3 := tickers[len(tickers)-1]
+	tickerMu.Unlock()
+
+	snapMu.Lock()
+	snap.Current = nil
+	snap.State = PlaybackIdle
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventTrackEnded})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return tk3.stopped.Load() && len(r.msgUpdates) == updatesBeforeEOF+1
+	}, "expected msg3 edited once to Completed and ticker stopped on natural queue completion")
+	r.mu.Lock()
+	if len(r.msgCreates) != createsBeforeEOF {
+		t.Fatalf("expected no new message on natural queue completion, got %d extra creates", len(r.msgCreates)-createsBeforeEOF)
+	}
+	if len(r.archivedThreads) != 0 || mgr.ThreadID(guildID) != thID {
+		t.Fatalf("natural completion must keep thread %d open, archived=%+v", thID, r.archivedThreads)
+	}
+	eofUpdate := r.msgUpdates[updatesBeforeEOF]
+	eofBody, _ := json.Marshal(eofUpdate.msg)
+	if !strings.Contains(string(eofBody), "Completed") || !strings.Contains(string(eofBody), "03:00 / 03:00") || !strings.Contains(string(eofBody), "100%") || !strings.Contains(string(eofBody), "-00:00") {
+		t.Fatalf("expected Completed 100%% update on msg3, got %s", string(eofBody))
+	}
+	r.mu.Unlock()
+
+	// 5. Transient CreateMessage failure on Track 4 retries cleanly without editing msg3.
+	failNext.Store(true)
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 4, Spec: TrackSpec{DisplayName: "Track 4"}}
+	snap.State = PlaybackPlaying
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		return !failNext.Load()
+	}, "expected first CreateMessage attempt for Track 4 to fail")
+	mgr.Notify(guildID)
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 5
+	}, "expected retry CreateMessage for Track 4 to succeed")
+	r.mu.Lock()
+	if len(r.msgUpdates) != updatesBeforeEOF+1 {
+		t.Fatalf("expected msg3 untouched during Track 4 retry, got %d extra updates", len(r.msgUpdates)-(updatesBeforeEOF+1))
+	}
+	r.mu.Unlock()
+}
+
+func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
+	r := newFakeSessionThreadREST()
+	const (
+		guildID  = snowflake.ID(111)
+		voice1   = snowflake.ID(235)
+		parentCh = snowflake.ID(311)
+	)
+	r.channels[parentCh] = mustTextChannel(t, parentCh)
+
+	var (
+		failCreate atomic.Bool
+		failUpdate atomic.Bool
+	)
+	r.createMsgErrFn = func(snowflake.ID, disgodiscord.MessageCreate, int) error {
+		if failCreate.Swap(false) {
+			return errors.New("transient create error")
+		}
+		return nil
+	}
+	r.updateMsgErrFn = func(snowflake.ID, snowflake.ID, disgodiscord.MessageUpdate, int) error {
+		if failUpdate.Swap(false) {
+			return errors.New("transient update error")
+		}
+		return nil
+	}
+
+	var (
+		snapMu sync.Mutex
+		snap   = PlaybackSnapshot{
+			GuildID: guildID,
+			State:   PlaybackPlaying,
+			Current: &QueueTrack{ID: 1, Spec: TrackSpec{DisplayName: "Track 1", Metadata: audio.TrackMetadata{Duration: 60 * time.Second}}},
+		}
+	)
+
+	var (
+		tickerMu sync.Mutex
+		tickers  []*fakeSessionTicker
+	)
+
+	mgr := NewSessionThreadManager(SessionThreadOptions{
+		IdentityID: "primary",
+		REST:       r,
+		NewTicker: func(time.Duration) SessionTicker {
+			tk := &fakeSessionTicker{ch: make(chan time.Time, 4)}
+			tickerMu.Lock()
+			tickers = append(tickers, tk)
+			tickerMu.Unlock()
+			return tk
+		},
+		SnapshotFn: func(gID snowflake.ID) PlaybackSnapshot {
+			snapMu.Lock()
+			defer snapMu.Unlock()
+			return snap
+		},
+		ContextFn: func(gID snowflake.ID) PlaybackContext {
+			return PlaybackContext{GuildID: gID, ChannelName: "vc"}
+		},
+	})
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+
+	mgr.EnsureSession(context.Background(), guildID, voice1, parentCh)
+
+	var (
+		createsAtCompletedUpdate int
+		sawCompletedUpdate       bool
+	)
+	r.onUpdateMsg = func(snowflake.ID, snowflake.ID, disgodiscord.MessageUpdate) {
+		r.mu.Lock()
+		if !sawCompletedUpdate {
+			sawCompletedUpdate = true
+			createsAtCompletedUpdate = len(r.msgCreates)
+		}
+		r.mu.Unlock()
+	}
+
+	// 1. Queued next-track transition finalizes msg1 to Completed (100%, 01:00 / 01:00, -00:00)
+	//    before creating msg2, and subsequent ticks only edit msg2.
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 2
+	}, "expected msg1 created")
+
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 2, Spec: TrackSpec{DisplayName: "Track 2", Metadata: audio.TrackMetadata{Duration: 120 * time.Second}}}
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventTrackEnded})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 3 && len(r.msgUpdates) == 1
+	}, "expected msg1 finalized to Completed and msg2 created on queued transition")
+	r.mu.Lock()
+	if !sawCompletedUpdate || createsAtCompletedUpdate != 2 {
+		t.Fatalf("expected msg1 finalized before msg2 creation (createsAtUpdate=%d, saw=%v)", createsAtCompletedUpdate, sawCompletedUpdate)
+	}
+	msg1ID := r.msgUpdates[0].messageID
+	uBody, _ := json.Marshal(r.msgUpdates[0].msg)
+	if !strings.Contains(string(uBody), "Completed") || !strings.Contains(string(uBody), "01:00 / 01:00") || !strings.Contains(string(uBody), "100%") || !strings.Contains(string(uBody), "-00:00") {
+		t.Fatalf("expected Completed 100%% update on msg1, got %s", string(uBody))
+	}
+	r.mu.Unlock()
+
+	// Ticker update on Track 2 edits msg2, never msg1.
+	tickerMu.Lock()
+	tk2 := tickers[len(tickers)-1]
+	tickerMu.Unlock()
+	snapMu.Lock()
+	snap.Elapsed = 15 * time.Second
+	snapMu.Unlock()
+	tk2.ch <- time.Now()
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgUpdates) == 2
+	}, "expected msg2 edited on Track 2 tick")
+	r.mu.Lock()
+	if r.msgUpdates[1].messageID == msg1ID {
+		t.Fatalf("Track 2 tick edited old msg1 (%d)", msg1ID)
+	}
+	r.mu.Unlock()
+
+	// 1b. Failed Completed UpdateMessage on queued transition detaches msg2 and still creates Track 2b.
+	failUpdate.Store(true)
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 20, Spec: TrackSpec{DisplayName: "Track 2b", Metadata: audio.TrackMetadata{Duration: 90 * time.Second}}}
+	snap.Elapsed = 0
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventTrackEnded})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return !failUpdate.Load() && len(r.msgCreates) == 4
+	}, "expected Track 2b created despite failed Completed UpdateMessage on msg2")
+
+	// 2. Final Completed UpdateMessage failure detaches state cleanly and subsequent Track 3 creates msg3.
+	failUpdate.Store(true)
+	snapMu.Lock()
+	snap.Current = nil
+	snap.State = PlaybackIdle
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventTrackEnded})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		return !failUpdate.Load()
+	}, "expected final Completed UpdateMessage attempt")
+
+	// Extra Notify while idle must not retry Completed UpdateMessage.
+	mgr.Notify(guildID)
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 3, Spec: TrackSpec{DisplayName: "Track 3"}}
+	snap.State = PlaybackPlaying
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == 5
+	}, "expected fresh msg3 after failed Completed UpdateMessage")
+
+	// 3. Failed CreateMessage for Track 4 followed by natural completion does not create or edit a message.
+	failCreate.Store(true)
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 4, Spec: TrackSpec{DisplayName: "Track 4"}}
+	snap.State = PlaybackPlaying
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		return !failCreate.Load()
+	}, "expected Track 4 CreateMessage to fail")
+
+	r.mu.Lock()
+	createsBeforeEmptyEOF := len(r.msgCreates)
+	updatesBeforeEmptyEOF := len(r.msgUpdates)
+	r.mu.Unlock()
+	tickerMu.Lock()
+	tk3 := tickers[len(tickers)-1]
+	tickerMu.Unlock()
+
+	snapMu.Lock()
+	snap.Current = nil
+	snap.State = PlaybackIdle
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventTrackEnded})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		return tk3.stopped.Load()
+	}, "expected ticker stopped on natural completion after failed CreateMessage")
+
+	// Subsequent Track 5 creates a fresh message cleanly.
+	snapMu.Lock()
+	snap.Current = &QueueTrack{ID: 5, Spec: TrackSpec{DisplayName: "Track 5"}}
+	snap.State = PlaybackPlaying
+	snapMu.Unlock()
+	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
+	waitThreadUntil(t, 2*time.Second, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.msgCreates) == createsBeforeEmptyEOF+1
+	}, "expected Track 5 message created cleanly")
+	r.mu.Lock()
+	if len(r.msgUpdates) != updatesBeforeEmptyEOF {
+		t.Fatalf("expected no UpdateMessage after failed CreateMessage + natural completion, got %d", len(r.msgUpdates)-updatesBeforeEmptyEOF)
+	}
+	r.mu.Unlock()
 }

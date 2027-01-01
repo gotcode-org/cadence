@@ -611,6 +611,7 @@ func TestClientPlaybackOwnershipExternalDisconnectAndRegistration(t *testing.T) 
 		}
 
 		c.mu.Lock()
+		c.readySeen = true
 		c.readyUserID = 999
 		c.mu.Unlock()
 		c.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
@@ -780,6 +781,178 @@ func TestClientOrphanSenderCleanupOnWedgedRemove(t *testing.T) {
 		}
 		if cleared.Load() {
 			t.Fatal("onCleared must not be called after Client.Shutdown began")
+		}
+	})
+}
+
+func TestClientSessionThreadsLifecycleAndMoveRaces(t *testing.T) {
+	newClientForThreadTest := func(t *testing.T, r *fakeSessionThreadREST) *Client {
+		t.Helper()
+		c, err := NewClient(ClientOptions{
+			IdentityID:        "primary",
+			Token:             config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:           newStubGateway(),
+			SessionThreadREST: r,
+			VoiceConnFactory: func(snowflake.ID) (voice.VoiceConn, error) {
+				return &integrationVoiceConn{tr: integrationTransport{}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		c.playback.openTrack = func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		}
+		if err := c.Open(context.Background()); err != nil {
+			t.Fatalf("Open() error: %v", err)
+		}
+		c.mu.Lock()
+		c.readySeen = true
+		c.readyUserID = 999
+		c.mu.Unlock()
+		return c
+	}
+
+	const (
+		guildID  = snowflake.ID(701)
+		voiceCh1 = snowflake.ID(801)
+		voiceCh2 = snowflake.ID(802)
+		voiceCh3 = snowflake.ID(803)
+		parentCh = snowflake.ID(901)
+	)
+
+	t.Run("observer_leave_external_move_and_move_echo_archive_once", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+		c := newClientForThreadTest(t, r)
+		defer func() { _ = c.Shutdown(context.Background()) }()
+
+		ctx := context.Background()
+		if err := c.Join(ctx, guildID, voiceCh1); err != nil {
+			t.Fatalf("Join(1) error: %v", err)
+		}
+		c.sessionThreads.EnsureSession(ctx, guildID, voiceCh1, parentCh)
+		if _, err := c.playback.Play(ctx, guildID, TrackSpec{Source: "a.mp3"}); err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return c.sessionThreads.ThreadID(guildID) != 0
+		}, "expected session thread created via PlaybackManager.OnStateChanged")
+		th1 := c.sessionThreads.ThreadID(guildID)
+
+		// 1. Explicit Leave archives th1 once.
+		if err := c.Leave(ctx, guildID); err != nil {
+			t.Fatalf("Leave error: %v", err)
+		}
+		r.mu.Lock()
+		if len(r.archivedThreads) != 1 || r.archivedThreads[0] != th1 {
+			t.Fatalf("expected [%d] archived on Leave, got %+v", th1, r.archivedThreads)
+		}
+		r.mu.Unlock()
+
+		// 2. Rejoin + Move racing with onGuildVoiceStateUpdate disconnect echo and target update.
+		if err := c.Join(ctx, guildID, voiceCh1); err != nil {
+			t.Fatalf("Join(2) error: %v", err)
+		}
+		c.sessionThreads.EnsureSession(ctx, guildID, voiceCh1, parentCh)
+		if _, err := c.playback.Play(ctx, guildID, TrackSpec{Source: "b.mp3"}); err != nil {
+			t.Fatalf("Play(2) error: %v", err)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return c.sessionThreads.ThreadID(guildID) != 0
+		}, "expected second session thread created")
+		th2 := c.sessionThreads.ThreadID(guildID)
+
+		if err := c.Move(ctx, guildID, voiceCh2); err != nil {
+			t.Fatalf("Move error: %v", err)
+		}
+		// Simulate gateway voice state update for the target channel after Move.
+		targetID := voiceCh2
+		c.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
+			GenericGuildVoiceState: &events.GenericGuildVoiceState{
+				VoiceState: disgodiscord.VoiceState{GuildID: guildID, UserID: 999, ChannelID: &targetID},
+			},
+		})
+
+		r.mu.Lock()
+		if len(r.archivedThreads) != 2 || r.archivedThreads[1] != th2 {
+			t.Fatalf("expected th2 (%d) archived once on Move, got %+v", th2, r.archivedThreads)
+		}
+		r.mu.Unlock()
+		if c.sessionThreads.ThreadID(guildID) != 0 {
+			t.Fatalf("expected no active thread recreated after Move echo, got %d", c.sessionThreads.ThreadID(guildID))
+		}
+
+		// 3. External admin move in onGuildVoiceStateUpdate archives active thread once.
+		c.sessionThreads.EnsureSession(ctx, guildID, voiceCh2, parentCh)
+		if _, err := c.playback.Play(ctx, guildID, TrackSpec{Source: "c.mp3"}); err != nil {
+			t.Fatalf("Play(3) error: %v", err)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return c.sessionThreads.ThreadID(guildID) != 0
+		}, "expected third session thread created")
+		th3 := c.sessionThreads.ThreadID(guildID)
+
+		extTarget := voiceCh3
+		c.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
+			GenericGuildVoiceState: &events.GenericGuildVoiceState{
+				VoiceState: disgodiscord.VoiceState{GuildID: guildID, UserID: 999, ChannelID: &extTarget},
+			},
+		})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.archivedThreads) == 3 && r.archivedThreads[2] == th3
+		}, "expected external voice move to archive th3")
+
+		// 4. External disconnect (ChannelID == nil) archives active session thread once.
+		c.sessionThreads.EnsureSession(ctx, guildID, voiceCh3, parentCh)
+		if _, err := c.playback.Play(ctx, guildID, TrackSpec{Source: "extdisc.mp3"}); err != nil {
+			t.Fatalf("Play(4) error: %v", err)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return c.sessionThreads.ThreadID(guildID) != 0
+		}, "expected fourth session thread created")
+		th4 := c.sessionThreads.ThreadID(guildID)
+
+		c.onGuildVoiceStateUpdate(&events.GuildVoiceStateUpdate{
+			GenericGuildVoiceState: &events.GenericGuildVoiceState{
+				VoiceState: disgodiscord.VoiceState{GuildID: guildID, UserID: 999, ChannelID: nil},
+			},
+		})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.archivedThreads) == 4 && r.archivedThreads[3] == th4
+		}, "expected external disconnect (ChannelID == nil) to archive th4")
+	})
+
+	t.Run("shutdown_archives_active_session_thread_before_returning", func(t *testing.T) {
+		r := newFakeSessionThreadREST()
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+		c := newClientForThreadTest(t, r)
+
+		ctx := context.Background()
+		if err := c.Join(ctx, guildID, voiceCh1); err != nil {
+			t.Fatalf("Join error: %v", err)
+		}
+		c.sessionThreads.EnsureSession(ctx, guildID, voiceCh1, parentCh)
+		if _, err := c.playback.Play(ctx, guildID, TrackSpec{Source: "d.mp3"}); err != nil {
+			t.Fatalf("Play error: %v", err)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			return c.sessionThreads.ThreadID(guildID) != 0
+		}, "expected active thread before Shutdown")
+		th := c.sessionThreads.ThreadID(guildID)
+
+		if err := c.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown error: %v", err)
+		}
+		r.mu.Lock()
+		archived := len(r.archivedThreads) == 1 && r.archivedThreads[0] == th
+		r.mu.Unlock()
+		if !archived {
+			t.Fatalf("expected thread %d archived during Shutdown, got %+v", th, r.archivedThreads)
 		}
 	})
 }

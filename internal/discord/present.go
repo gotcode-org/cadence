@@ -1188,6 +1188,28 @@ func presentSessionNowPlaying(id string, snap PlaybackSnapshot, pctx PlaybackCon
 	return pres
 }
 
+func presentSessionCompleted(id string, track QueueTrack, pctx PlaybackContext) ResponsePresentation {
+	pres := presentTrackDetails(
+		id,
+		"Session Now Playing",
+		ToneInfo,
+		track,
+		pctx,
+		"Completed",
+		"",
+	)
+	progress := "100%"
+	if dur := track.Spec.Metadata.Duration; dur > 0 {
+		progress = formatProgressBar(dur, dur)
+	}
+	pres.Fields = append(pres.Fields, PresentationField{
+		Name:   "Progress",
+		Value:  progress,
+		Inline: false,
+	})
+	return pres
+}
+
 func presentQueue(id string, snap PlaybackSnapshot, pctx PlaybackContext) ResponsePresentation {
 	if snap.Current == nil && len(snap.Queue) == 0 {
 		return presentStatus(ToneInfo, id, "Playback queue is empty.")

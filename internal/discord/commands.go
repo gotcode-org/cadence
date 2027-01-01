@@ -763,7 +763,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 		if req.IsSlash {
 			preferred = source.identityID
 		}
-		return r.runPlay(ctx, req.GuildID, targetChannel, req.AuthorID, req.AuthorName, req.Arg, req.PlayMode, req.IsSlash, preferred)
+		return r.runPlay(ctx, req.GuildID, targetChannel, req.TextChannelID, req.AuthorID, req.AuthorName, req.Arg, req.PlayMode, req.IsSlash, preferred)
 	case "nowplaying":
 		return r.runNowPlaying(req.GuildID, targetChannel)
 	case "queue":
@@ -1217,7 +1217,7 @@ func (r *CommandRouter) runSearch(ctx context.Context, raw, slashMode string, is
 	return presentOutcome(nil, presentSearchResults(req.query, modeLabel, artists, albums, tracks), false)
 }
 
-func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, query, slashMode string, isSlash bool, preferredID string) commandOutcome {
+func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, query, slashMode string, isSlash bool, preferredID string) commandOutcome {
 	req, errMsg := parsePlayArgs(query, slashMode, isSlash)
 	if errMsg != "" {
 		return presentOutcome(nil, presentStatus(ToneError, "", errMsg), true)
@@ -1225,16 +1225,16 @@ func (r *CommandRouter) runPlay(ctx context.Context, guildID, targetChannel, aut
 
 	switch req.mode {
 	case playModeAlbum:
-		return r.runPlayAlbum(ctx, guildID, targetChannel, authorID, authorName, req.query, preferredID)
+		return r.runPlayAlbum(ctx, guildID, targetChannel, textChannelID, authorID, authorName, req.query, preferredID)
 	case playModeArtist:
-		return r.runPlayArtist(ctx, guildID, targetChannel, authorID, authorName, req.query, preferredID)
+		return r.runPlayArtist(ctx, guildID, targetChannel, textChannelID, authorID, authorName, req.query, preferredID)
 	default:
 		// Default (!play <query>) and --track (-t) resolve and play a track.
-		return r.runPlayTrack(ctx, guildID, targetChannel, authorID, authorName, req, preferredID)
+		return r.runPlayTrack(ctx, guildID, targetChannel, textChannelID, authorID, authorName, req, preferredID)
 	}
 }
 
-func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, req playRequest, preferredID string) commandOutcome {
+func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, req playRequest, preferredID string) commandOutcome {
 	if !req.explicitFile && audio.LooksLikeHTTPURL(req.query) {
 		canonicalURL, urlErr := audio.ParseYouTubeVideoURL(req.query)
 		if urlErr != nil {
@@ -1242,7 +1242,7 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 				if req.mode == playModeTrack {
 					return presentOutcome(nil, presentStatus(ToneError, "", "Playlist URLs cannot be used with --track (-t). Use !play <playlist-url> instead."), true)
 				}
-				return r.runPlayYouTubePlaylist(ctx, guildID, targetChannel, authorID, authorName, req.query, preferredID)
+				return r.runPlayYouTubePlaylist(ctx, guildID, targetChannel, textChannelID, authorID, authorName, req.query, preferredID)
 			}
 			return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(urlErr)), true)
 		}
@@ -1276,7 +1276,7 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 		if strings.TrimSpace(meta.SourceURL) == "" {
 			meta.SourceURL = canonicalURL
 		}
-		return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, canonicalURL, meta, preferredID, stream, startup)
+		return r.enqueueSingleTrack(ctx, guildID, targetChannel, textChannelID, authorID, authorName, canonicalURL, meta, preferredID, stream, startup)
 	}
 
 	resolvedExact, exactErr := audio.ResolveMediaPath(r.mediaRootDir, req.query)
@@ -1290,7 +1290,7 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 				Provider: "local",
 			}
 		}
-		return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, resolvedExact, meta, preferredID, nil, nil)
+		return r.enqueueSingleTrack(ctx, guildID, targetChannel, textChannelID, authorID, authorName, resolvedExact, meta, preferredID, nil, nil)
 	}
 	if req.explicitFile || r.mediaIndex == nil {
 		if r.mediaIndex == nil && strings.TrimSpace(r.mediaRootDir) == "" {
@@ -1309,13 +1309,13 @@ func (r *CommandRouter) runPlayTrack(ctx context.Context, guildID, targetChannel
 	case audio.MatchAmbiguous:
 		return presentOutcome(nil, presentPlayAmbiguous("", req.query, searchRes.Candidates), true)
 	case audio.MatchFound:
-		return r.enqueueMatchedTrack(ctx, guildID, targetChannel, authorID, authorName, searchRes.Match, req.query, preferredID)
+		return r.enqueueMatchedTrack(ctx, guildID, targetChannel, textChannelID, authorID, authorName, searchRes.Match, req.query, preferredID)
 	default:
 		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", req.query)), true)
 	}
 }
 
-func (r *CommandRouter) runPlayAlbum(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
+func (r *CommandRouter) runPlayAlbum(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
 	if r.mediaIndex == nil {
 		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
 	}
@@ -1346,13 +1346,13 @@ func (r *CommandRouter) runPlayAlbum(ctx context.Context, guildID, targetChannel
 		if albumRes.Album == nil {
 			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
 		}
-		return r.enqueueAlbum(ctx, guildID, targetChannel, authorID, authorName, *albumRes.Album, preferredID)
+		return r.enqueueAlbum(ctx, guildID, targetChannel, textChannelID, authorID, authorName, *albumRes.Album, preferredID)
 	default:
 		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching album found in the local media library for %q.", query)), true)
 	}
 }
 
-func (r *CommandRouter) runPlayArtist(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
+func (r *CommandRouter) runPlayArtist(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, query, preferredID string) commandOutcome {
 	if r.mediaIndex == nil {
 		return presentOutcome(nil, presentStatus(ToneError, "", "Local media library indexing is unavailable."), true)
 	}
@@ -1379,13 +1379,13 @@ func (r *CommandRouter) runPlayArtist(ctx context.Context, guildID, targetChanne
 		if artistRes.Artist == nil {
 			return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
 		}
-		return r.enqueueArtist(ctx, guildID, targetChannel, authorID, authorName, *artistRes.Artist, preferredID)
+		return r.enqueueArtist(ctx, guildID, targetChannel, textChannelID, authorID, authorName, *artistRes.Artist, preferredID)
 	default:
 		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching artist found in the local media library for %q.", query)), true)
 	}
 }
 
-func (r *CommandRouter) enqueueMatchedTrack(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, match *audio.MediaEntry, query, preferredID string) commandOutcome {
+func (r *CommandRouter) enqueueMatchedTrack(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, match *audio.MediaEntry, query, preferredID string) commandOutcome {
 	if match == nil {
 		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("No matching track found in the local media library for %q.", query)), true)
 	}
@@ -1398,10 +1398,16 @@ func (r *CommandRouter) enqueueMatchedTrack(ctx context.Context, guildID, target
 	if strings.TrimSpace(meta.Provider) == "" {
 		meta.Provider = "local"
 	}
-	return r.enqueueSingleTrack(ctx, guildID, targetChannel, authorID, authorName, revalidated, meta, preferredID, nil, nil)
+	return r.enqueueSingleTrack(ctx, guildID, targetChannel, textChannelID, authorID, authorName, revalidated, meta, preferredID, nil, nil)
 }
 
-func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, rawURL, preferredID string) commandOutcome {
+func (r *CommandRouter) ensureSessionThread(ctx context.Context, id *BotIdentity, guildID, voiceChannelID, textChannelID snowflake.ID) {
+	if id != nil && id.Client != nil && id.Client.sessionThreads != nil {
+		id.Client.sessionThreads.EnsureSession(ctx, guildID, voiceChannelID, textChannelID)
+	}
+}
+
+func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, rawURL, preferredID string) commandOutcome {
 	canonicalURL, err := audio.ParseYouTubePlaylistURL(rawURL)
 	if err != nil {
 		return presentOutcome(nil, presentStatus(ToneError, "", youtubeUserError(err)), true)
@@ -1491,6 +1497,7 @@ func (r *CommandRouter) runPlayYouTubePlaylist(ctx context.Context, guildID, tar
 	if pb == nil {
 		return presentOutcome(id, presentStatus(ToneError, id.ID, "Playlist queueing requires an active playback manager."), true)
 	}
+	r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 
 	res, err := pb.PlayBatch(ctx, guildID, specs)
 	if err != nil {
@@ -1537,7 +1544,7 @@ func youtubeUserError(err error) string {
 	}
 }
 
-func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName, absPath string, meta audio.TrackMetadata, preferredID string, stream *audio.YouTubeStreamInfo, startup *audio.StartupTrace) commandOutcome {
+func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName, absPath string, meta audio.TrackMetadata, preferredID string, stream *audio.YouTubeStreamInfo, startup *audio.StartupTrace) commandOutcome {
 	joinStart := time.Now()
 	id, existingConn, err := r.ensureChannelIdentityPreferring(ctx, guildID, targetChannel, preferredID)
 	joinDur := time.Since(joinStart)
@@ -1552,6 +1559,7 @@ func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetC
 	}
 
 	if pb := r.playbackFn(id); pb != nil {
+		r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 		displayName := strings.TrimSpace(meta.Title)
 		if displayName == "" {
 			displayName = filepath.Base(absPath)
@@ -1594,7 +1602,7 @@ func (r *CommandRouter) enqueueSingleTrack(ctx context.Context, guildID, targetC
 	return presentOutcome(id, presentStatus(ToneSuccess, id.ID, fmt.Sprintf("Playback queued: %s", safeFilename(filepath.Base(absPath)))), false)
 }
 
-func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, album audio.AlbumGroup, preferredID string) commandOutcome {
+func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, album audio.AlbumGroup, preferredID string) commandOutcome {
 	if len(album.Tracks) == 0 {
 		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Album %q contains no playable tracks.", album.Title)), true)
 	}
@@ -1629,6 +1637,7 @@ func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel
 	if pb == nil {
 		return presentOutcome(id, presentStatus(ToneError, id.ID, "Album queueing requires an active playback manager."), true)
 	}
+	r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 
 	res, err := pb.PlayBatch(ctx, guildID, specs)
 	if err != nil {
@@ -1646,7 +1655,7 @@ func (r *CommandRouter) enqueueAlbum(ctx context.Context, guildID, targetChannel
 	return presentOutcome(id, presentAlbumPlay(id.ID, album, res, r.resolvePlaybackContext(id, guildID)), false)
 }
 
-func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChannel, authorID snowflake.ID, authorName string, artist audio.ArtistGroup, preferredID string) commandOutcome {
+func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChannel, textChannelID, authorID snowflake.ID, authorName string, artist audio.ArtistGroup, preferredID string) commandOutcome {
 	// Only queue albums owned by the artist (never compilation/guest appearances).
 	if len(artist.Albums) == 0 {
 		return presentOutcome(nil, presentStatus(ToneError, "", fmt.Sprintf("Artist %q has no owned albums to play.", artist.Name)), true)
@@ -1697,6 +1706,7 @@ func (r *CommandRouter) enqueueArtist(ctx context.Context, guildID, targetChanne
 	if pb == nil {
 		return presentOutcome(id, presentStatus(ToneError, id.ID, "Artist queueing requires an active playback manager."), true)
 	}
+	r.ensureSessionThread(ctx, id, guildID, targetChannel, textChannelID)
 
 	res, err := pb.PlayBatch(ctx, guildID, specs)
 	if err != nil {

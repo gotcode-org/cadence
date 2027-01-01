@@ -39,6 +39,7 @@ const (
 	DefaultSessionThreadUpdateInterval = 15 * time.Second
 
 	defaultSessionThreadRESTTimeout = 5 * time.Second
+	defaultSessionDrainTimeout      = 2 * time.Second
 	defaultSessionArchiveTimeout    = 3 * time.Second
 	maxDiscordThreadNameRunes       = 100
 )
@@ -127,6 +128,7 @@ type SessionThreadOptions struct {
 	Logger         *slog.Logger
 	UpdateInterval time.Duration
 	RESTTimeout    time.Duration
+	DrainTimeout   time.Duration
 	ArchiveTimeout time.Duration
 	NewTicker      func(d time.Duration) SessionTicker
 }
@@ -136,9 +138,11 @@ type guildThreadSession struct {
 	guildID         snowflake.ID
 	voiceChannelID  snowflake.ID
 	parentChannelID snowflake.ID
-	threadID        snowflake.ID
-	nowPlayingMsgID snowflake.ID
-	parentNoticed   bool
+	threadID          snowflake.ID
+	nowPlayingMsgID   snowflake.ID
+	nowPlayingTrackID uint64
+	nowPlayingTrack   *QueueTrack
+	parentNoticed     bool
 	threadDisabled  bool
 	stopped         bool
 
@@ -157,6 +161,7 @@ type SessionThreadManager struct {
 	logger         *slog.Logger
 	updateInterval time.Duration
 	restTimeout    time.Duration
+	drainTimeout   time.Duration
 	archiveTimeout time.Duration
 	newTicker      func(d time.Duration) SessionTicker
 
@@ -179,6 +184,10 @@ func NewSessionThreadManager(opts SessionThreadOptions) *SessionThreadManager {
 	restTimeout := opts.RESTTimeout
 	if restTimeout <= 0 {
 		restTimeout = defaultSessionThreadRESTTimeout
+	}
+	drainTimeout := opts.DrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = defaultSessionDrainTimeout
 	}
 	archiveTimeout := opts.ArchiveTimeout
 	if archiveTimeout <= 0 {
@@ -216,6 +225,7 @@ func NewSessionThreadManager(opts SessionThreadOptions) *SessionThreadManager {
 		logger:          logger,
 		updateInterval:  updateInterval,
 		restTimeout:     restTimeout,
+		drainTimeout:    drainTimeout,
 		archiveTimeout:  archiveTimeout,
 		newTicker:       newTicker,
 		lifecycleCtx:    ctx,
@@ -429,23 +439,29 @@ func (m *SessionThreadManager) Shutdown(ctx context.Context) error {
 		close(workersDone)
 	}()
 
+	// Phase A: Wait for workers to unwind using an independent bounded drain context
+	// so caller ctx expiration mid-drain does not abandon canceling REST calls.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), m.drainTimeout)
+	defer drainCancel()
 	select {
 	case <-workersDone:
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-drainCtx.Done():
+		return drainCtx.Err()
 	}
 
+	// Phase B: Best-effort archive active session threads using a separate cleanup
+	// context (falling back to archiveTimeout if caller ctx already expired).
 	var errs []error
 	if m.rest != nil {
 		for _, sess := range detached {
 			if sess.threadID == 0 {
 				continue
 			}
-			if ctx.Err() != nil {
-				errs = append(errs, ctx.Err())
-				break
+			archParent := ctx
+			if archParent.Err() != nil {
+				archParent = context.Background()
 			}
-			archCtx, archCancel := context.WithTimeout(ctx, m.archiveTimeout)
+			archCtx, archCancel := context.WithTimeout(archParent, m.archiveTimeout)
 			err := m.rest.ArchiveThread(archCtx, sess.threadID)
 			archCancel()
 			if err != nil && !isThreadUnavailableErr(err) {
@@ -568,6 +584,8 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 	parentID := sess.parentChannelID
 	threadID := sess.threadID
 	msgID := sess.nowPlayingMsgID
+	trackID := sess.nowPlayingTrackID
+	lastTrack := sess.nowPlayingTrack
 	parentNoticed := sess.parentNoticed
 	threadDisabled := sess.threadDisabled
 	stopped := sess.stopped
@@ -647,7 +665,62 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 		targetCh = parentID
 	}
 
-	pres := presentSessionNowPlaying(m.identityID, snap, pctx, stopped && snap.Current == nil)
+	if snap.Current == nil {
+		if msgID == 0 {
+			if trackID != 0 || lastTrack != nil {
+				m.mu.Lock()
+				if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
+					sess.nowPlayingTrackID = 0
+					sess.nowPlayingTrack = nil
+				}
+				m.mu.Unlock()
+			}
+			return false
+		}
+		if stopped {
+			pres := presentSessionNowPlaying(m.identityID, snap, pctx, true)
+			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
+				m.handleTargetError(sess, myGen, targetCh == threadID, err)
+			}
+		} else if lastTrack != nil {
+			pres := presentSessionCompleted(m.identityID, *lastTrack, pctx)
+			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
+				m.handleTargetError(sess, myGen, targetCh == threadID, err)
+			}
+		}
+		// Detach the finished or stopped track message so it remains as history and
+		// any subsequent playback starts a fresh Now Playing message.
+		m.mu.Lock()
+		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
+			sess.nowPlayingMsgID = 0
+			sess.nowPlayingTrackID = 0
+			sess.nowPlayingTrack = nil
+		}
+		m.mu.Unlock()
+		return false
+	}
+
+	activeTrack := copyTrack(snap.Current)
+	if msgID != 0 && trackID != snap.Current.ID {
+		if lastTrack != nil {
+			pres := presentSessionCompleted(m.identityID, *lastTrack, pctx)
+			if err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres); err != nil {
+				m.handleTargetError(sess, myGen, targetCh == threadID, err)
+			}
+		}
+		// New track started: detach the previous track's message before creating the next one.
+		m.mu.Lock()
+		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
+			sess.nowPlayingMsgID = 0
+			sess.nowPlayingTrackID = 0
+			sess.nowPlayingTrack = nil
+		}
+		m.mu.Unlock()
+		msgID = 0
+		trackID = 0
+	}
+
+	pres := presentSessionNowPlaying(m.identityID, snap, pctx, false)
 	if msgID == 0 {
 		createdMsgID, err := m.sendPresentationMessage(workerCtx, targetCh, pres)
 		if err != nil {
@@ -657,6 +730,8 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 		m.mu.Lock()
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
 			sess.nowPlayingMsgID = createdMsgID
+			sess.nowPlayingTrackID = snap.Current.ID
+			sess.nowPlayingTrack = activeTrack
 		}
 		m.mu.Unlock()
 		return snap.State == PlaybackPlaying
@@ -664,12 +739,18 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 
 	err := m.updatePresentationMessage(workerCtx, targetCh, msgID, pres)
 	if err == nil {
+		m.mu.Lock()
+		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
+			sess.nowPlayingTrack = activeTrack
+		}
+		m.mu.Unlock()
 		return snap.State == PlaybackPlaying
 	}
 	if isUnknownMessageErr(err) {
 		m.mu.Lock()
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
 			sess.nowPlayingMsgID = 0
+			sess.nowPlayingTrack = nil
 		}
 		m.mu.Unlock()
 		createdMsgID, recErr := m.sendPresentationMessage(workerCtx, targetCh, pres)
@@ -680,6 +761,8 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 		m.mu.Lock()
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
 			sess.nowPlayingMsgID = createdMsgID
+			sess.nowPlayingTrackID = snap.Current.ID
+			sess.nowPlayingTrack = activeTrack
 		}
 		m.mu.Unlock()
 		return snap.State == PlaybackPlaying
@@ -748,6 +831,8 @@ func (m *SessionThreadManager) handleTargetError(sess *guildThreadSession, myGen
 		if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
 			sess.threadID = 0
 			sess.nowPlayingMsgID = 0
+			sess.nowPlayingTrackID = 0
+			sess.nowPlayingTrack = nil
 			sess.threadDisabled = true
 		}
 		m.mu.Unlock()

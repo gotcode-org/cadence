@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,7 @@ import (
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"gotcode.org/gotcode/cadence/internal/audio"
@@ -404,4 +406,286 @@ func TestHelpCatalogAndPrefixCommandParsing(t *testing.T) {
 	if !ok || !strings.Contains(verHelp, "!version") {
 		t.Fatalf("FormatHelp(\"version\") = (%q, %v)", verHelp, ok)
 	}
+}
+
+func TestCommandRouterSessionThreadsIntegration(t *testing.T) {
+	setupRouter := func(t *testing.T, r *fakeSessionThreadREST, root string, mediaIdx *audio.MediaIndex) (*CommandRouter, *Client, *BotIdentity) {
+		t.Helper()
+		c, err := NewClient(ClientOptions{
+			IdentityID:        "primary",
+			Token:             config.Secret("MTIzNDU2Nzg5MDEyMzQ1Njc4.synthetic.token"),
+			Gateway:           newStubGateway(),
+			SessionThreadREST: r,
+			MediaRootDir:      root,
+			VoiceConnFactory: func(snowflake.ID) (voice.VoiceConn, error) {
+				return &integrationVoiceConn{tr: integrationTransport{}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient() error: %v", err)
+		}
+		c.playback.openTrack = func(_ context.Context, spec TrackSpec) (audio.TrackSource, error) {
+			return &fakePlaybackTrack{name: spec.Source}, nil
+		}
+		if err := c.Open(context.Background()); err != nil {
+			t.Fatalf("Open() error: %v", err)
+		}
+		c.onReady(&events.Ready{
+			User: disgodiscord.OAuth2User{ID: 999, Username: "cadence"},
+		})
+		t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
+
+		bi := &BotIdentity{ID: "primary", Client: c}
+		reg := &BotRegistry{
+			identities: []*BotIdentity{bi},
+			byID:       map[string]*BotIdentity{"primary": bi},
+			allocator:  NewIdentityAllocator(),
+		}
+		router := newCommandRouter(reg, root, "", "", "test")
+		router.mediaIndex = mediaIdx
+		router.voiceStateFn = func(_ *Client, _, _ snowflake.ID) (disgodiscord.VoiceState, bool) {
+			vc := snowflake.ID(200)
+			return disgodiscord.VoiceState{ChannelID: &vc}, true
+		}
+		router.joinFn = func(id *BotIdentity, ctx context.Context, guildID, channelID snowflake.ID) error {
+			return id.Client.Join(ctx, guildID, channelID)
+		}
+		router.leaveFn = func(id *BotIdentity, ctx context.Context, guildID snowflake.ID) error {
+			return id.Client.Leave(ctx, guildID)
+		}
+		router.sessionStateFn = func(id *BotIdentity, guildID snowflake.ID) (voice.SessionState, snowflake.ID, bool) {
+			sess, ok := id.Client.sessions.Get(guildID)
+			if !ok {
+				return voice.StateIdle, 0, false
+			}
+			snap := sess.Snapshot()
+			return snap.State, snap.ChannelID, true
+		}
+		router.playbackFn = func(id *BotIdentity) *PlaybackManager {
+			return id.Client.playback
+		}
+		return router, c, bi
+	}
+
+	t.Run("first_play_creates_reuses_stop_keeps_open_and_thread_origin_resolves_parent", func(t *testing.T) {
+		root := t.TempDir()
+		trackPath := filepath.Join(root, "song1.mp3")
+		if err := os.WriteFile(trackPath, []byte("mp3"), 0o644); err != nil {
+			t.Fatalf("write track: %v", err)
+		}
+
+		r := newFakeSessionThreadREST()
+		const (
+			guildID   = snowflake.ID(1001)
+			parentCh  = snowflake.ID(3001)
+			otherThCh = snowflake.ID(3002)
+		)
+		r.channels[parentCh] = mustTextChannel(t, parentCh)
+		r.channels[otherThCh] = mustGuildThread(t, otherThCh, parentCh)
+
+		router, c, _ := setupRouter(t, r, root, nil)
+		ctx := context.Background()
+
+		// 1. First playback via prefix !play creates 1 session thread in parentCh.
+		var (
+			replyMu       sync.Mutex
+			prefixReplies []snowflake.ID
+		)
+		router.replyPresFn = func(_ *Client, _ context.Context, chID snowflake.ID, _ ResponsePresentation) {
+			replyMu.Lock()
+			prefixReplies = append(prefixReplies, chID)
+			replyMu.Unlock()
+		}
+		router.HandleMessage(c, &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				MessageID: 1,
+				GuildID:   guildID,
+				ChannelID: parentCh,
+				Message: disgodiscord.Message{
+					Author:  disgodiscord.User{ID: 42, Username: "alice"},
+					Content: "!play song1.mp3",
+				},
+			},
+		})
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			replyMu.Lock()
+			n := len(prefixReplies)
+			replyMu.Unlock()
+			return c.sessionThreads.ThreadID(guildID) != 0 && n == 1
+		}, "expected first !play to create session thread and send prefix reply")
+
+		thID := c.sessionThreads.ThreadID(guildID)
+		replyMu.Lock()
+		firstReply := prefixReplies[0]
+		replyMu.Unlock()
+		if firstReply != parentCh {
+			t.Fatalf("prefix reply went to %d, want parentCh %d", firstReply, parentCh)
+		}
+
+		// 2. Subsequent !play from inside an existing thread resolves to parentCh (reuses thID),
+		//    while the prefix reply stays in otherThCh!
+		out2 := router.executeCommand(ctx, c, commandRequest{
+			Command: "play", Arg: "song1.mp3", GuildID: guildID, TextChannelID: otherThCh, AuthorID: 42, AuthorName: "alice",
+		})
+		if out2.Presentation == nil || out2.Presentation.Tone != ToneSuccess {
+			t.Fatalf("second play failed: %+v", out2.Presentation)
+		}
+		r.mu.Lock()
+		if len(r.threadCreates) != 1 {
+			t.Fatalf("expected thread reuse (1 CreateThread), got %d", len(r.threadCreates))
+		}
+		r.mu.Unlock()
+
+		// 3. !stop updates presentation but does NOT archive the thread.
+		stopOut := router.executeCommand(ctx, c, commandRequest{
+			Command: "stop", GuildID: guildID, TextChannelID: parentCh, AuthorID: 42,
+		})
+		if stopOut.Presentation == nil || stopOut.Presentation.Tone != ToneSuccess {
+			t.Fatalf("stop failed: %+v", stopOut.Presentation)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return len(r.msgUpdates) >= 1
+		}, "expected NP message updated on !stop")
+		r.mu.Lock()
+		if len(r.archivedThreads) != 0 {
+			t.Fatalf("!stop must not archive thread, got %+v", r.archivedThreads)
+		}
+		r.mu.Unlock()
+
+		// 4. Slash /play from inside otherThCh keeps response in slash deferred interaction, not thread.
+		var slashResponses int
+		router.deferFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate) error { return nil }
+		router.updatePresFn = func(_ *Client, _ *events.ApplicationCommandInteractionCreate, p ResponsePresentation) error {
+			slashResponses++
+			return nil
+		}
+		slashOut := router.executeCommand(ctx, c, commandRequest{
+			Command: "play", Arg: "song1.mp3", GuildID: guildID, TextChannelID: otherThCh, AuthorID: 42, IsSlash: true,
+		})
+		if slashOut.Presentation == nil || slashOut.Presentation.Tone != ToneSuccess {
+			t.Fatalf("slash play failed: %+v", slashOut.Presentation)
+		}
+		if c.sessionThreads.ThreadID(guildID) != thID {
+			t.Fatalf("expected thread %d reused, got %d", thID, c.sessionThreads.ThreadID(guildID))
+		}
+		// Ensure slash response was not posted as a thread message.
+		r.mu.Lock()
+		msgCreatesCount := len(r.msgCreates)
+		r.mu.Unlock()
+		if msgCreatesCount != 2 { // 1 parent notice + 1 persistent NP message
+			t.Fatalf("expected only parent notice + 1 NP message (no slash redirect), got %d creates", msgCreatesCount)
+		}
+	})
+
+	t.Run("all_four_enqueue_paths_and_thread_creation_failure_fallback", func(t *testing.T) {
+		root := t.TempDir()
+		albDir := filepath.Join(root, "ArtistA", "AlbumA")
+		if err := os.MkdirAll(albDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		relPath := filepath.Join("ArtistA", "AlbumA", "01.mp3")
+		trackFile := filepath.Join(albDir, "01.mp3")
+		if err := os.WriteFile(trackFile, []byte("mp3"), 0o644); err != nil {
+			t.Fatalf("write 01.mp3: %v", err)
+		}
+		st, err := os.Stat(trackFile)
+		if err != nil {
+			t.Fatalf("stat 01.mp3: %v", err)
+		}
+		cat := &testMediaCatalogue{
+			entries: []audio.MediaCatalogueEntry{
+				{
+					RelPath:   filepath.ToSlash(relPath),
+					Filename:  "01",
+					Size:      st.Size(),
+					ModTimeNs: st.ModTime().UTC().UnixNano(),
+					Metadata: audio.TrackMetadata{
+						Title:       "01",
+						Artist:      "ArtistA",
+						AlbumArtist: "ArtistA",
+						Album:       "AlbumA",
+						TrackNumber: 1,
+						Duration:    120 * time.Second,
+						Provider:    "local",
+					},
+				},
+			},
+		}
+		idx := audio.NewMediaIndex(audio.MediaIndexOptions{
+			RootDir:      root,
+			Catalogue:    cat,
+			DisableProbe: true,
+			RefreshTTL:   time.Hour,
+		})
+		t.Cleanup(func() { _ = idx.Close(context.Background()) })
+		if err := idx.Refresh(context.Background()); err != nil {
+			t.Fatalf("Refresh error: %v", err)
+		}
+
+		// Sub-check A: YouTube playlist, album, and artist enqueue paths all establish session thread.
+		for _, tc := range []struct {
+			name string
+			req  commandRequest
+		}{
+			{
+				name: "youtube_playlist",
+				req:  commandRequest{Command: "play", Arg: "https://www.youtube.com/playlist?list=PL999", GuildID: 1002, TextChannelID: 3010, AuthorID: 42},
+			},
+			{
+				name: "album",
+				req:  commandRequest{Command: "play", Arg: "--album AlbumA", GuildID: 1003, TextChannelID: 3011, AuthorID: 42},
+			},
+			{
+				name: "artist",
+				req:  commandRequest{Command: "play", Arg: "--artist ArtistA", GuildID: 1004, TextChannelID: 3012, AuthorID: 42},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := newFakeSessionThreadREST()
+				r.channels[tc.req.TextChannelID] = mustTextChannel(t, tc.req.TextChannelID)
+				router, c, _ := setupRouter(t, r, root, idx)
+				router.youtubeResolvePlaylistFn = func(_ context.Context, rawURL string) (audio.YouTubePlaylist, error) {
+					return audio.YouTubePlaylist{
+						ID:        "PL999",
+						Title:     "Test PL",
+						SourceURL: rawURL,
+						Entries: []audio.YouTubePlaylistEntry{
+							{ID: "vid12345678", Metadata: audio.TrackMetadata{Title: "V1", Provider: "youtube", SourceURL: "https://www.youtube.com/watch?v=vid12345678"}},
+						},
+					}, nil
+				}
+				out := router.executeCommand(context.Background(), c, tc.req)
+				if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
+					t.Fatalf("%s play failed: %+v", tc.name, out.Presentation)
+				}
+				waitThreadUntil(t, 2*time.Second, func() bool {
+					return c.sessionThreads.ThreadID(tc.req.GuildID) != 0
+				}, "expected session thread created for "+tc.name)
+			})
+		}
+
+		// Sub-check B: CreateThread 403 Forbidden does not break playback and falls back to parent channel.
+		rFail := newFakeSessionThreadREST()
+		const parentCh = snowflake.ID(3020)
+		rFail.channels[parentCh] = mustTextChannel(t, parentCh)
+		rFail.createThreadErr = &rest.Error{
+			Response: &http.Response{StatusCode: http.StatusForbidden},
+			Code:     rest.JSONErrorCodeLackPermissionsToPerformAction,
+			Message:  "Missing Permissions",
+		}
+		routerFail, cFail, _ := setupRouter(t, rFail, root, idx)
+		out := routerFail.executeCommand(context.Background(), cFail, commandRequest{
+			Command: "play", Arg: filepath.Join("ArtistA", "AlbumA", "01.mp3"), GuildID: 1005, TextChannelID: parentCh, AuthorID: 42,
+		})
+		if out.Presentation == nil || out.Presentation.Tone != ToneSuccess {
+			t.Fatalf("expected playback to succeed despite CreateThread 403, got %+v", out.Presentation)
+		}
+		waitThreadUntil(t, 2*time.Second, func() bool {
+			rFail.mu.Lock()
+			defer rFail.mu.Unlock()
+			return len(rFail.msgCreates) == 1 && rFail.msgCreates[0].channelID == parentCh
+		}, "expected fallback NP message in parentCh after CreateThread 403")
+	})
 }

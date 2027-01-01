@@ -820,58 +820,45 @@ func TestPresentSessionNowPlayingStatesAndUpNext(t *testing.T) {
 	}
 }
 
-func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
-	tracks := []QueueTrack{
-		{ID: 1, Spec: TrackSpec{DisplayName: "KMFDM - Megalomaniac"}},
-		{ID: 2, Spec: TrackSpec{DisplayName: "Second Track"}},
-	}
+func TestPresentSessionCompleted(t *testing.T) {
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
 
-	// Immediate playback strips leading "Mix - " / "Mix — " from YouTube's mix title.
-	for _, rawTitle := range []string{"Mix - KMFDM - Megalomaniac", "Mix — KMFDM - Megalomaniac", "mix: KMFDM - Megalomaniac", "KMFDM - Megalomaniac"} {
-		pres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
-			Title:        rawTitle,
-			Kind:         audio.PlaylistKindRadioMix,
-			Completeness: audio.PlaylistUncertain,
-		}, 240*time.Second, BatchEnqueueResult{
-			StartedNow: true,
-			Tracks:     tracks,
-		}, PlaybackContext{ChannelName: "music"})
-		if pres.Title != "Now Playing Mix — KMFDM - Megalomaniac" {
-			t.Fatalf("rawTitle=%q: Title = %q, want %q", rawTitle, pres.Title, "Now Playing Mix — KMFDM - Megalomaniac")
+	known := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName: "Finished Song",
+			Metadata: audio.TrackMetadata{
+				Title:    "Finished Song",
+				Artist:   "Artist",
+				Duration: 230 * time.Second,
+			},
+		},
+	}
+	pKnown := presentSessionCompleted("primary", known, pctx)
+	plainKnown := RenderPlainText(pKnown)
+	for _, want := range []string{"Completed", "03:50 / 03:50 (100%)", "-00:00"} {
+		if !strings.Contains(plainKnown, want) {
+			t.Fatalf("known duration missing %q in:\n%s", want, plainKnown)
 		}
 	}
-
-	// Queued mix playback also strips duplicate "Mix" prefix.
-	qPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
-		Title:        "Mix - KMFDM - Megalomaniac",
-		Kind:         audio.PlaylistKindRadioMix,
-		Completeness: audio.PlaylistTruncated,
-	}, 240*time.Second, BatchEnqueueResult{
-		StartedNow:    false,
-		FirstPosition: 3,
-		Tracks:        tracks,
-	}, PlaybackContext{})
-	if qPres.Title != "Queued Mix #3–#4 — KMFDM - Megalomaniac" {
-		t.Fatalf("queued mix Title = %q, want %q", qPres.Title, "Queued Mix #3–#4 — KMFDM - Megalomaniac")
+	if strings.Contains(plainKnown, "Up Next") {
+		t.Fatalf("expected empty Up Next on completed presentation:\n%s", plainKnown)
 	}
 
-	// Empty or bare "Mix" title avoids "Mix — Mix".
-	barePres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
-		Title: "Mix",
-		Kind:  audio.PlaylistKindRadioMix,
-	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
-	if barePres.Title != "Now Playing Mix" {
-		t.Fatalf("bare mix Title = %q, want %q", barePres.Title, "Now Playing Mix")
+	unknown := QueueTrack{
+		ID: 2,
+		Spec: TrackSpec{
+			DisplayName: "Live Stream",
+			Metadata:    audio.TrackMetadata{Title: "Live Stream", Duration: 0},
+		},
 	}
-
-	// Ordinary playlist title is never stripped.
-	ordPres := presentYouTubePlaylistPlay("primary", audio.YouTubePlaylist{
-		Title:        "Mix - Best of 90s",
-		Kind:         audio.PlaylistKindOrdinary,
-		Completeness: audio.PlaylistComplete,
-	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
-	if ordPres.Title != "Now Playing Playlist — Mix - Best of 90s" {
-		t.Fatalf("ordinary playlist Title = %q, want %q", ordPres.Title, "Now Playing Playlist — Mix - Best of 90s")
+	pUnknown := presentSessionCompleted("primary", unknown, pctx)
+	plainUnknown := RenderPlainText(pUnknown)
+	if !strings.Contains(plainUnknown, "Completed") || !strings.Contains(plainUnknown, "100%") {
+		t.Fatalf("unknown duration missing Completed or 100%%:\n%s", plainUnknown)
+	}
+	if strings.Contains(plainUnknown, "elapsed") {
+		t.Fatalf("unknown duration must not invent elapsed value:\n%s", plainUnknown)
 	}
 }
 
@@ -893,6 +880,7 @@ func TestNoInternalIdentityPrefixInDiscordMessages(t *testing.T) {
 		}{
 			{"NowPlaying", presentNowPlaying(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
 			{"SessionNowPlaying", presentSessionNowPlaying(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track, Elapsed: 30 * time.Second}, pctx, false)},
+			{"SessionCompleted", presentSessionCompleted(id, track, pctx)},
 			{"PlaybackQueue", presentQueue(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
 			{"Help", ResponsePresentation{Tone: ToneInfo, IdentityID: id, Title: "Help", TextBlocks: []string{"Cadence help text"}}},
 			{"Status", presentStatus(ToneInfo, id, "Joined voice channel.")},

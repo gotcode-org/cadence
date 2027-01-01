@@ -123,8 +123,8 @@ func TestRenderDiscordMessageSecurityAndParity(t *testing.T) {
 		t.Fatalf("len(Embeds) = %d, want 1", len(msg.Embeds))
 	}
 	emb := msg.Embeds[0]
-	if emb.Author == nil || emb.Author.Name != "[primary]" {
-		t.Fatalf("Author = %+v, want unescaped [primary]", emb.Author)
+	if emb.Author != nil {
+		t.Fatalf("Author = %+v, want nil (no internal identity prefix)", emb.Author)
 	}
 	if emb.Color != colorSuccess {
 		t.Fatalf("Color = %#x, want %#x", emb.Color, colorSuccess)
@@ -159,9 +159,14 @@ func TestRenderDiscordMessageSecurityAndParity(t *testing.T) {
 	if !strings.HasPrefix(plain, codeFenceOpen) || !strings.HasSuffix(plain, codeFenceClose) {
 		t.Fatalf("expected fenced code block, got:\n%s", plain)
 	}
-	for _, want := range []string{"[primary]", "Artist: Artist_Name", "Duration: 03:45", "https://music.example.com/track/1", "https://en.wikipedia.org/wiki/Song_(track)", "Requested by User"} {
+	for _, want := range []string{"Track [Fake](https://evil.test)", "Artist: Artist_Name", "Duration: 03:45", "https://music.example.com/track/1", "https://en.wikipedia.org/wiki/Song_(track)", "Requested by User"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("plain-text fallback missing %q:\n%s", want, plain)
+		}
+	}
+	for _, forbidden := range []string{"[primary]", "[Cadence]"} {
+		if strings.Contains(plain, forbidden) {
+			t.Fatalf("plain-text fallback must not contain %q:\n%s", forbidden, plain)
 		}
 	}
 }
@@ -176,7 +181,7 @@ func TestRenderDiscordMessageTextOnlyAndEmptyMetadata(t *testing.T) {
 	if len(msg.Embeds) != 0 {
 		t.Fatalf("expected 0 embeds for StyleTextOnly, got %d", len(msg.Embeds))
 	}
-	if !strings.Contains(msg.Content, "[secondary] Paused playback.") {
+	if !strings.Contains(msg.Content, "Paused playback.") || strings.Contains(msg.Content, "[secondary]") || strings.Contains(msg.Content, "[Cadence]") {
 		t.Fatalf("unexpected text-only content:\n%s", msg.Content)
 	}
 
@@ -190,8 +195,8 @@ func TestRenderDiscordMessageTextOnlyAndEmptyMetadata(t *testing.T) {
 		Title:      "Help",
 		TextBlocks: []string{"Line one\nLine two", "Footer block"},
 	})
-	if !strings.Contains(blockPlain, "[primary] Help\n\nLine one\nLine two\n\nFooter block") {
-		t.Fatalf("TextBlocks not preserved in RenderPlainText:\n%s", blockPlain)
+	if !strings.Contains(blockPlain, "Help\n\nLine one\nLine two\n\nFooter block") || strings.Contains(blockPlain, "[primary]") {
+		t.Fatalf("TextBlocks not preserved or leaked identity prefix in RenderPlainText:\n%s", blockPlain)
 	}
 }
 
@@ -518,8 +523,8 @@ func TestStage3CommandPresentations(t *testing.T) {
 			t.Fatalf("expected 1 embed, got %d", len(msg.Embeds))
 		}
 		emb := msg.Embeds[0]
-		if emb.Author == nil || emb.Author.Name != "[primary]" {
-			t.Fatalf("Author.Name = %+v, want unescaped [primary]", emb.Author)
+		if emb.Author != nil {
+			t.Fatalf("Author = %+v, want nil (no internal identity prefix)", emb.Author)
 		}
 		if emb.Title != "Midnight City" || emb.URL != "https://example.com/tracks/1" {
 			t.Fatalf("unexpected title/URL: %q / %q", emb.Title, emb.URL)
@@ -586,7 +591,9 @@ func TestStage3CommandPresentations(t *testing.T) {
 			t.Fatalf("unexpected stop embed description: %q", emb.Description)
 		}
 		plain := RenderPlainText(p)
-		if !strings.Contains(plain, "[primary] Playback stopped.") ||
+		if !strings.Contains(plain, "Playback stopped.") ||
+			strings.Contains(plain, "[primary]") ||
+			strings.Contains(plain, "[Cadence]") ||
 			!strings.Contains(plain, "pending queue has") ||
 			!strings.Contains(plain, "been cleared.") ||
 			!strings.Contains(plain, "Voice connection remains active.") {
@@ -865,5 +872,55 @@ func TestPresentYouTubeMixTitleDeduplication(t *testing.T) {
 	}, 120*time.Second, BatchEnqueueResult{StartedNow: true, Tracks: tracks[:1]}, PlaybackContext{})
 	if ordPres.Title != "Now Playing Playlist — Mix - Best of 90s" {
 		t.Fatalf("ordinary playlist Title = %q, want %q", ordPres.Title, "Now Playing Playlist — Mix - Best of 90s")
+	}
+}
+
+func TestNoInternalIdentityPrefixInDiscordMessages(t *testing.T) {
+	pctx := PlaybackContext{GuildID: 1, ChannelName: "music-vc", IdentityID: "primary"}
+	track := QueueTrack{
+		ID: 1,
+		Spec: TrackSpec{
+			DisplayName: "Song",
+			Metadata:    audio.TrackMetadata{Title: "Song", Artist: "Artist", Duration: 120 * time.Second},
+		},
+	}
+
+	for _, id := range []string{"primary", "secondary", "tertiary"} {
+		pctx.IdentityID = id
+		cases := []struct {
+			name string
+			pres ResponsePresentation
+		}{
+			{"NowPlaying", presentNowPlaying(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
+			{"SessionNowPlaying", presentSessionNowPlaying(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track, Elapsed: 30 * time.Second}, pctx, false)},
+			{"PlaybackQueue", presentQueue(id, PlaybackSnapshot{State: PlaybackPlaying, Current: &track}, pctx)},
+			{"Help", ResponsePresentation{Tone: ToneInfo, IdentityID: id, Title: "Help", TextBlocks: []string{"Cadence help text"}}},
+			{"Status", presentStatus(ToneInfo, id, "Joined voice channel.")},
+			{"Error", presentError(id, "Unable to play track.", errors.New("boom"))},
+		}
+
+		for _, tc := range cases {
+			msg := RenderDiscordMessage(tc.pres, false)
+			if tc.pres.Style != StyleTextOnly {
+				if len(msg.Embeds) != 1 {
+					t.Fatalf("%s (%s): len(Embeds) = %d, want 1", tc.name, id, len(msg.Embeds))
+				}
+				if msg.Embeds[0].Author != nil {
+					t.Fatalf("%s (%s): embed Author = %+v, want nil", tc.name, id, msg.Embeds[0].Author)
+				}
+				upd := RenderDiscordMessageUpdate(tc.pres)
+				if upd.Embeds == nil || len(*upd.Embeds) != 1 || (*upd.Embeds)[0].Author != nil {
+					t.Fatalf("%s (%s): update embed Author must be nil", tc.name, id)
+				}
+			}
+			plain := RenderPlainText(tc.pres)
+			badge := fmt.Sprintf("[%s]", id)
+			if strings.Contains(plain, badge) || strings.Contains(plain, "[Cadence]") {
+				t.Fatalf("%s (%s): plain text must not contain %q or [Cadence]:\n%s", tc.name, id, badge, plain)
+			}
+			if strings.Contains(msg.Content, badge) || strings.Contains(msg.Content, "[Cadence]") {
+				t.Fatalf("%s (%s): message content must not contain %q or [Cadence]:\n%s", tc.name, id, badge, msg.Content)
+			}
+		}
 	}
 }

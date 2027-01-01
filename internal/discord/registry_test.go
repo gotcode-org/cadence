@@ -324,8 +324,8 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	bot2.Client.onGuildMessageCreate(evJoinA)
 
 	r := <-replies
-	if !strings.Contains(r, "[bot1] Joined voice channel.") {
-		t.Fatalf("join A reply = %q, want bot1", r)
+	if !strings.Contains(r, "Joined voice channel.") || strings.Contains(r, "[bot1]") {
+		t.Fatalf("join A reply = %q, want Joined voice channel. without [bot1]", r)
 	}
 	if joinCalls.Load() != 1 {
 		t.Fatalf("joinCalls after deduplicated event = %d, want 1", joinCalls.Load())
@@ -335,22 +335,22 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	evJoinB := newTestMessageEvent(500, 900, 22, false, false, "!join")
 	evJoinB.MessageID = 70002
 	bot1.Client.onGuildMessageCreate(evJoinB)
-	if r = <-replies; !strings.Contains(r, "[bot2] Joined voice channel.") {
-		t.Fatalf("join B reply = %q, want bot2", r)
+	if r = <-replies; !strings.Contains(r, "Joined voice channel.") || strings.Contains(r, "[bot2]") {
+		t.Fatalf("join B reply = %q, want Joined voice channel. without [bot2]", r)
 	}
 
 	// Both channels play independently.
 	evPlayA := newTestMessageEvent(500, 900, 11, false, false, "!play alpha.wav")
 	evPlayA.MessageID = 70003
 	bot2.Client.onGuildMessageCreate(evPlayA)
-	if r = <-replies; !strings.Contains(r, "[bot1] Playback queued: alpha.wav") {
+	if r = <-replies; !strings.Contains(r, "Playback queued: alpha.wav") || strings.Contains(r, "[bot1]") {
 		t.Fatalf("play A reply = %q", r)
 	}
 
 	evPlayB := newTestMessageEvent(500, 900, 22, false, false, "!play beta.wav")
 	evPlayB.MessageID = 70004
 	bot1.Client.onGuildMessageCreate(evPlayB)
-	if r = <-replies; !strings.Contains(r, "[bot2] Playback queued: beta.wav") {
+	if r = <-replies; !strings.Contains(r, "Playback queued: beta.wav") || strings.Contains(r, "[bot2]") {
 		t.Fatalf("play B reply = %q", r)
 	}
 
@@ -358,7 +358,7 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	evStopA := newTestMessageEvent(500, 900, 11, false, false, "!stop")
 	evStopA.MessageID = 70005
 	bot1.Client.onGuildMessageCreate(evStopA)
-	if r = <-replies; !strings.Contains(r, "[bot1] Playback stopped.") {
+	if r = <-replies; !strings.Contains(r, "Playback stopped.") || strings.Contains(r, "[bot1]") {
 		t.Fatalf("stop A reply = %q", r)
 	}
 	mu.Lock()
@@ -372,7 +372,7 @@ func TestCommandRouterDeduplicationRoutingAndIsolation(t *testing.T) {
 	evLeaveA := newTestMessageEvent(500, 900, 11, false, false, "!leave")
 	evLeaveA.MessageID = 70006
 	bot1.Client.onGuildMessageCreate(evLeaveA)
-	if r = <-replies; !strings.Contains(r, "[bot1] Left voice channel.") {
+	if r = <-replies; !strings.Contains(r, "Left voice channel.") || strings.Contains(r, "[bot1]") {
 		t.Fatalf("leave A reply = %q", r)
 	}
 	if _, busy := reg.Allocator().LookupIdentity(500, "bot1"); busy {
@@ -538,7 +538,7 @@ func TestCommandRouterConfirmRaceAndStaleAllocationRecovery(t *testing.T) {
 	ev2.MessageID = 80002
 	bot1.Client.onGuildMessageCreate(ev2)
 
-	if r := <-replies; !strings.Contains(r, "[bot1] Playback queued: track.wav") {
+	if r := <-replies; !strings.Contains(r, "Playback queued: track.wav") || strings.Contains(r, "[bot1]") {
 		t.Fatalf("reply on stale-session recovery = %q", r)
 	}
 	if rejoinCount.Load() != 1 || srcClosed.Load() != 1 {
@@ -611,10 +611,10 @@ func TestCommandRouterReplyAttributionToAssignedIdentity(t *testing.T) {
 		cmd   string
 		want  string
 	}{
-		{msgID: 1, cmd: "!join", want: "[bot1] Joined voice channel."},
-		{msgID: 2, cmd: "!play song.mp3", want: "[bot1] Playback queued: song.mp3"},
-		{msgID: 3, cmd: "!stop", want: "[bot1] Playback stopped."},
-		{msgID: 4, cmd: "!leave", want: "[bot1] Left voice channel."},
+		{msgID: 1, cmd: "!join", want: "Joined voice channel."},
+		{msgID: 2, cmd: "!play song.mp3", want: "Playback queued: song.mp3"},
+		{msgID: 3, cmd: "!stop", want: "Playback stopped."},
+		{msgID: 4, cmd: "!leave", want: "Left voice channel."},
 	} {
 		got := dispatchFromBot3First(tc.msgID, tc.cmd)
 		if got.client != bot1.Client {
@@ -732,29 +732,29 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 
 	// Prefix !play on Channel A -> bot1 plays a.mp3, queues b.mp3.
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play a.mp3"))
-	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1]") || !strings.Contains(m.text, "Now Playing") || !strings.Contains(m.text, "a.mp3") {
+	if m := <-prefixCh; m.client != bot1.Client || strings.Contains(m.text, "[bot1]") || !strings.Contains(m.text, "Now Playing") || !strings.Contains(m.text, "a.mp3") {
 		t.Fatalf("!play a.mp3 = %+v", m)
 	}
 	router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, "!play b.mp3"))
-	if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, "[bot1] Queued #1") || !strings.Contains(m.text, "b.mp3") {
+	if m := <-prefixCh; m.client != bot1.Client || strings.Contains(m.text, "[bot1]") || !strings.Contains(m.text, "Queued #1") || !strings.Contains(m.text, "b.mp3") {
 		t.Fatalf("!play b.mp3 = %+v", m)
 	}
 
 	// Slash /play on Channel B invoked on bot2 -> bot2 owns Channel B and responds via bot2.
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 22, "play", "file", "c.mp3"))
-	if s := <-slashCh; s.source != bot2.Client || !s.deferred || !strings.Contains(s.text, "[bot2]") || !strings.Contains(s.text, "Now Playing") || !strings.Contains(s.text, "c.mp3") {
+	if s := <-slashCh; s.source != bot2.Client || !s.deferred || strings.Contains(s.text, "[bot2]") || !strings.Contains(s.text, "Now Playing") || !strings.Contains(s.text, "c.mp3") {
 		t.Fatalf("/play c.mp3 = %+v", s)
 	}
 
-	// Slash /nowplaying on Channel A invoked on bot2 -> rejected ephemerally via bot2 naming [bot1].
+	// Slash /nowplaying on Channel A invoked on bot2 -> rejected ephemerally via bot2 with neutral ownership wording.
 	router.HandleInteraction(bot2.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
-	if s := <-slashCh; s.source != bot2.Client || !s.ephemeral || s.deferred || !strings.Contains(s.text, "[bot1]") {
+	if s := <-slashCh; s.source != bot2.Client || !s.ephemeral || s.deferred || !strings.Contains(s.text, "This voice channel is currently handled by another Cadence bot") || strings.Contains(s.text, "[bot1]") {
 		t.Fatalf("/nowplaying wrong-identity = %+v", s)
 	}
 
 	// Slash /nowplaying on Channel A invoked on bot1 -> responds via bot1, reports bot1's track.
 	router.HandleInteraction(bot1.Client, makeTestSlashInteraction(t, 10, 500, 11, "nowplaying", "", ""))
-	if s := <-slashCh; s.source != bot1.Client || s.deferred || !strings.Contains(s.text, "[bot1]") || !strings.Contains(s.text, "Now Playing") {
+	if s := <-slashCh; s.source != bot1.Client || s.deferred || strings.Contains(s.text, "[bot1]") || !strings.Contains(s.text, "Now Playing") {
 		t.Fatalf("/nowplaying = %+v", s)
 	}
 
@@ -769,12 +769,12 @@ func TestCommandRouterMultiIdentityQueueSlashAndPrefix(t *testing.T) {
 		cmd  string
 		want string
 	}{
-		{"!pause", "[bot1] Playback paused."},
-		{"!resume", "[bot1] Playback resumed."},
+		{"!pause", "Playback paused."},
+		{"!resume", "Playback resumed."},
 		{"!skip", "Now playing: b.mp3"},
-		{"!clear", "[bot1] Playback queue is already empty."},
-		{"!stop", "[bot1] Playback stopped."},
-		{"!leave", "[bot1] Left voice channel."},
+		{"!clear", "Playback queue is already empty."},
+		{"!stop", "Playback stopped."},
+		{"!leave", "Left voice channel."},
 	} {
 		router.HandleMessage(bot2.Client, newTestMessageEvent(10, 500, 11, false, false, tc.cmd))
 		if m := <-prefixCh; m.client != bot1.Client || !strings.Contains(m.text, tc.want) {
@@ -1552,8 +1552,8 @@ func TestSlashCommandOwnershipEnforcement(t *testing.T) {
 				t.Fatalf("/%s rejection expected immediate ephemeral response, got %+v", tc.cmd, got)
 			}
 			text := RenderPlainText(got.pres)
-			if !strings.Contains(text, "[primary]") {
-				t.Fatalf("/%s rejection should identify [primary], got:\n%s", tc.cmd, text)
+			if !strings.Contains(text, "This voice channel is currently handled by another Cadence bot") || strings.Contains(text, "[primary]") || strings.Contains(text, "[tertiary]") {
+				t.Fatalf("/%s rejection should use neutral ownership wording without identity prefix, got:\n%s", tc.cmd, text)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatalf("/%s timed out waiting for rejection", tc.cmd)
@@ -1608,7 +1608,7 @@ func TestSlashCommandOwnershipEnforcement(t *testing.T) {
 		AuthorID: user1,
 		IsSlash:  true,
 	})
-	if raceOut.Presentation == nil || raceOut.Presentation.Tone != ToneError || !strings.Contains(RenderPlainText(*raceOut.Presentation), "[primary]") {
+	if raceOut.Presentation == nil || raceOut.Presentation.Tone != ToneError || !strings.Contains(RenderPlainText(*raceOut.Presentation), "This voice channel is currently handled by another Cadence bot") || strings.Contains(RenderPlainText(*raceOut.Presentation), "[primary]") {
 		t.Fatalf("executeCommand wrong-identity slash = %+v", raceOut.Presentation)
 	}
 }

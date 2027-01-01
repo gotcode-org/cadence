@@ -697,7 +697,7 @@ func (r *CommandRouter) prevalidateSlash(source *Client, req commandRequest) (st
 
 	if assignedID, assigned := r.registry.allocator.LookupChannel(req.GuildID, targetChannel); assigned {
 		if source != nil && source.identityID != "" && assignedID != source.identityID {
-			return fmt.Sprintf("This voice channel is currently handled by [%s]. Use slash commands on [%s] (or prefix commands) instead.", assignedID, assignedID), true
+			return "This voice channel is currently handled by another Cadence bot. Use the bot currently connected to that voice channel for slash commands (or use prefix commands).", true
 		}
 	}
 
@@ -747,7 +747,7 @@ func (r *CommandRouter) executeCommand(ctx context.Context, source *Client, req 
 	if req.IsSlash {
 		if assignedID, assigned := r.registry.allocator.LookupChannel(req.GuildID, targetChannel); assigned {
 			if source != nil && source.identityID != "" && assignedID != source.identityID {
-				msg := fmt.Sprintf("This voice channel is currently handled by [%s]. Use slash commands on [%s] (or prefix commands) instead.", assignedID, assignedID)
+				msg := "This voice channel is currently handled by another Cadence bot. Use the bot currently connected to that voice channel for slash commands (or use prefix commands)."
 				return presentOutcome(nil, presentStatus(ToneError, "", msg), true)
 			}
 		}

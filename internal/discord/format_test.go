@@ -351,7 +351,8 @@ func TestAllCommandPathsFencedAndParity(t *testing.T) {
 	queueFull := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "play", Arg: "second.mp3", GuildID: 3, AuthorID: 10})
 	assertValidFencedText(t, queueFull.Message)
 	if !queueFull.Ephemeral || queueFull.Target != bot1 ||
-		!strings.Contains(queueFull.Message, fmt.Sprintf("[bot1] Playback queue is full (maximum %d", DefaultMaxQueueLen)) ||
+		!strings.Contains(queueFull.Message, fmt.Sprintf("Playback queue is full (maximum %d", DefaultMaxQueueLen)) ||
+		strings.Contains(queueFull.Message, "[bot1]") ||
 		!strings.Contains(queueFull.Message, "tracks).") {
 		t.Fatalf("unexpected queue-full response: %+v", queueFull)
 	}
@@ -361,7 +362,8 @@ func TestAllCommandPathsFencedAndParity(t *testing.T) {
 	cleanupPending := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "leave", GuildID: 3, AuthorID: 10})
 	assertValidFencedText(t, cleanupPending.Message)
 	if !cleanupPending.Ephemeral || cleanupPending.Target != bot1 ||
-		!strings.Contains(cleanupPending.Message, "[bot1] Leave cleanup pending;") ||
+		!strings.Contains(cleanupPending.Message, "Leave cleanup pending;") ||
+		strings.Contains(cleanupPending.Message, "[bot1]") ||
 		!strings.Contains(cleanupPending.Message, "teardown completes.") {
 		t.Fatalf("unexpected cleanup-pending response: %+v", cleanupPending)
 	}
@@ -436,7 +438,7 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 	})
 	assertValidFencedText(t, playPrefix.Message)
 	for _, want := range []string{
-		"[bot1] Harder, Better, Faster",
+		"Harder, Better, Faster",
 		"Artist: Daft Punk",
 		"Album: Discovery",
 		"Duration: 03:44",
@@ -459,7 +461,8 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 		IsSlash:    true,
 	})
 	assertValidFencedText(t, playSlash.Message)
-	if !strings.Contains(playSlash.Message, "[bot1] Queued #1") ||
+	if !strings.Contains(playSlash.Message, "Queued #1") ||
+		strings.Contains(playSlash.Message, "[bot1]") ||
 		!strings.Contains(playSlash.Message, "Harder, Better, Faster") ||
 		!strings.Contains(playSlash.Message, "Duration: 03:44") ||
 		!strings.Contains(playSlash.Message, "Requested: Alex") {
@@ -474,7 +477,8 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 
 	qOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "queue", GuildID: 10, AuthorID: 1})
 	assertValidFencedText(t, qOut.Message)
-	if !strings.Contains(qOut.Message, "[bot1] Playback Queue") ||
+	if !strings.Contains(qOut.Message, "Playback Queue") ||
+		strings.Contains(qOut.Message, "[bot1]") ||
 		!strings.Contains(qOut.Message, "Now Playing (Playing, #707)") ||
 		!strings.Contains(qOut.Message, "Harder, Better, Faster") ||
 		!strings.Contains(qOut.Message, "Daft Punk • 03:44 • req: Justin") ||
@@ -485,7 +489,8 @@ func TestCommandRouterMetadataPresentationAndFFprobeWiring(t *testing.T) {
 
 	skipOut := router.executeCommand(context.Background(), bot1.Client, commandRequest{Command: "skip", GuildID: 10, AuthorID: 1})
 	assertValidFencedText(t, skipOut.Message)
-	if !strings.Contains(skipOut.Message, "[bot1] Skipped Track") ||
+	if !strings.Contains(skipOut.Message, "Skipped Track") ||
+		strings.Contains(skipOut.Message, "[bot1]") ||
 		!strings.Contains(skipOut.Message, "Skipped: Harder, Better, Faster") ||
 		!strings.Contains(skipOut.Message, "Now playing: Harder, Better, Faster") ||
 		!strings.Contains(skipOut.Message, "req: Alex") {

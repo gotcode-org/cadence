@@ -393,9 +393,6 @@ func RenderDiscordMessage(p ResponsePresentation, ephemeral bool) disgodiscord.M
 	}
 
 	embed := disgodiscord.NewEmbed().WithColor(toneColor(p.Tone))
-	if id := safeInlineLabel(p.IdentityID); id != "" {
-		embed = embed.WithAuthorName(fmt.Sprintf("[%s]", id))
-	}
 	if title := escapeDiscordMarkdownInline(p.Title); title != "" {
 		embed = embed.WithTitle(title)
 		if validURL, ok := ValidateMediaURL(p.TitleURL); ok {
@@ -481,12 +478,9 @@ func RenderDiscordMessageUpdate(p ResponsePresentation) disgodiscord.MessageUpda
 // guaranteed not to exceed Discord's 2000-character message limit.
 func RenderPlainText(p ResponsePresentation) string {
 	var b strings.Builder
-	prefix := identityPrefix(p.IdentityID)
 
 	if title := safeInlineText(p.Title); title != "" {
-		fmt.Fprintf(&b, "%s%s", prefix, title)
-	} else if prefix != "" {
-		b.WriteString(strings.TrimSpace(prefix))
+		b.WriteString(title)
 	}
 
 	if len(p.TextBlocks) > 0 {

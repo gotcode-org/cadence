@@ -369,8 +369,9 @@ func TestPlayModesAlbumQueueingArtistListingAndMultiIdentity(t *testing.T) {
 		return nil
 	}
 	reg.router.HandleInteraction(bot2.Client, ev)
-	if wrongPres.Tone != ToneError || !strings.Contains(RenderPlainText(wrongPres), "[primary]") {
-		t.Fatalf("expected ownership rejection for bot2, got %+v", wrongPres)
+	wrongPlain := RenderPlainText(wrongPres)
+	if wrongPres.Tone != ToneError || !strings.Contains(wrongPlain, "This voice channel is currently handled by another Cadence bot") || strings.Contains(wrongPlain, "[primary]") || strings.Contains(wrongPlain, "[secondary]") || strings.Contains(wrongPlain, "[Cadence]") {
+		t.Fatalf("expected ownership rejection without identity prefix for bot2, got %+v / %q", wrongPres, wrongPlain)
 	}
 
 	// Allowed identity (bot1) executes slash /play mode:artist and queues FFDP's catalogue.

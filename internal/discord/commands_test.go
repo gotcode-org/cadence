@@ -570,12 +570,16 @@ func TestCommandRouterSessionThreadsIntegration(t *testing.T) {
 		if c.sessionThreads.ThreadID(guildID) != thID {
 			t.Fatalf("expected thread %d reused, got %d", thID, c.sessionThreads.ThreadID(guildID))
 		}
-		// Ensure slash response was not posted as a thread message.
+		// Ensure slash response was not posted as a thread message and no parent announcement was sent.
 		r.mu.Lock()
 		msgCreatesCount := len(r.msgCreates)
+		var firstTarget snowflake.ID
+		if msgCreatesCount > 0 {
+			firstTarget = r.msgCreates[0].channelID
+		}
 		r.mu.Unlock()
-		if msgCreatesCount != 2 { // 1 parent notice + 1 persistent NP message
-			t.Fatalf("expected only parent notice + 1 NP message (no slash redirect), got %d creates", msgCreatesCount)
+		if msgCreatesCount != 1 || firstTarget != thID {
+			t.Fatalf("expected only 1 NP message in thread %d (no parent notice or slash redirect), got count=%d target=%d", thID, msgCreatesCount, firstTarget)
 		}
 	})
 

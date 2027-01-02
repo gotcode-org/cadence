@@ -144,8 +144,7 @@ type guildThreadSession struct {
 	nowPlayingTrackID uint64
 	nowPlayingTrack   *QueueTrack
 	lastElapsed       time.Duration
-	parentNoticed     bool
-	threadDisabled  bool
+	threadDisabled    bool
 	stopped         bool
 
 	workerCancel context.CancelFunc
@@ -614,7 +613,6 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 	msgID := sess.nowPlayingMsgID
 	trackID := sess.nowPlayingTrackID
 	lastTrack := sess.nowPlayingTrack
-	parentNoticed := sess.parentNoticed
 	threadDisabled := sess.threadDisabled
 	stopped := sess.stopped
 	m.mu.Unlock()
@@ -659,28 +657,6 @@ func (m *SessionThreadManager) syncSessionPresentation(workerCtx context.Context
 			m.mu.Unlock()
 			if !stillValid {
 				return false
-			}
-			if !parentNoticed {
-				noticeCtx, noticeCancel := context.WithTimeout(workerCtx, m.restTimeout)
-				_, noticeErr := m.rest.CreateMessage(noticeCtx, parentID, disgodiscord.MessageCreate{
-					Content:         fmt.Sprintf("Playback session thread: <#%d>", createdThreadID),
-					AllowedMentions: disabledAllowedMentions(),
-				})
-				noticeCancel()
-				if noticeErr != nil {
-					m.logger.Warn("failed to post session thread parent notice",
-						slog.Uint64("guild_id", uint64(sess.guildID)),
-						slog.Uint64("parent_channel_id", uint64(parentID)),
-						slog.Uint64("thread_id", uint64(createdThreadID)),
-						slog.Any("err", noticeErr),
-					)
-				} else {
-					m.mu.Lock()
-					if !m.closed && m.sessions[sess.guildID] == sess && sess.sessionGen == myGen {
-						sess.parentNoticed = true
-					}
-					m.mu.Unlock()
-				}
 			}
 		}
 	}

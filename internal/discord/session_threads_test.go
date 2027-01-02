@@ -237,8 +237,8 @@ func TestSessionThreadManagerLifecycleAndParentResolution(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.threadCreates) == 1 && len(r.msgCreates) == 2
-	}, "timed out waiting for lazy thread, parent notice, and initial NP message")
+		return len(r.threadCreates) == 1 && len(r.msgCreates) == 1
+	}, "timed out waiting for lazy thread and initial NP message")
 
 	r.mu.Lock()
 	tc := r.threadCreates[0]
@@ -249,15 +249,12 @@ func TestSessionThreadManagerLifecycleAndParentResolution(t *testing.T) {
 	if thread1 == 0 {
 		t.Fatal("expected non-zero ThreadID")
 	}
-	if r.msgCreates[0].channelID != textParentCh || !strings.Contains(r.msgCreates[0].msg.Content, thread1.String()) {
-		t.Fatalf("expected parent notice in %d linking %d, got %+v", textParentCh, thread1, r.msgCreates[0])
-	}
-	if r.msgCreates[1].channelID != thread1 {
-		t.Fatalf("expected NP message in thread %d, got %d", thread1, r.msgCreates[1].channelID)
+	if r.msgCreates[0].channelID != thread1 {
+		t.Fatalf("expected NP message in thread %d (and no parent notice in %d), got %d", thread1, textParentCh, r.msgCreates[0].channelID)
 	}
 	r.mu.Unlock()
 
-	// 3. Reusing the same voice session reuses the thread and edits the same NP message (no second notice or GetChannel call).
+	// 3. Reusing the same voice session reuses the thread and edits the same NP message (no extra creates or GetChannel call).
 	getCallsBeforeReuse := r.getChannelCalls.Load()
 	mgr.EnsureSession(context.Background(), guildID, voiceCh1, textParentCh)
 	if got := r.getChannelCalls.Load(); got != getCallsBeforeReuse {
@@ -274,7 +271,7 @@ func TestSessionThreadManagerLifecycleAndParentResolution(t *testing.T) {
 	}, "timed out waiting for NP UpdateMessage")
 
 	r.mu.Lock()
-	if len(r.threadCreates) != 1 || len(r.msgCreates) != 2 {
+	if len(r.threadCreates) != 1 || len(r.msgCreates) != 1 {
 		t.Fatalf("expected thread reuse without extra creates: threads=%d msgs=%d", len(r.threadCreates), len(r.msgCreates))
 	}
 	r.mu.Unlock()
@@ -360,8 +357,8 @@ func TestSessionThreadManagerErrorsAndEmbedFallback(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 2
-	}, "expected thread notice + initial NP message")
+		return len(r.msgCreates) == 1
+	}, "expected initial NP message")
 
 	// 1. Trigger embed rejection -> fallback plain-text UpdateMessage succeeds.
 	mgr.Notify(guildID)
@@ -381,7 +378,7 @@ func TestSessionThreadManagerErrorsAndEmbedFallback(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 3
+		return len(r.msgCreates) == 2
 	}, "expected NP message recreation after 404 Unknown Message")
 
 	// 3. Trigger 404 Unknown Channel -> clears threadID and disables thread presentation.
@@ -395,7 +392,7 @@ func TestSessionThreadManagerErrorsAndEmbedFallback(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 4 && r.msgCreates[3].channelID == parentCh
+		return len(r.msgCreates) == 3 && r.msgCreates[2].channelID == parentCh
 	}, "expected fallback NP message posted in parentCh")
 }
 
@@ -815,14 +812,14 @@ func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
 	})
 	defer func() { _ = mgr.Shutdown(context.Background()) }()
 
-	// 1. Track 1 creates parent notice + msg1.
+	// 1. Track 1 creates msg1 inside the session thread.
 	mgr.EnsureSession(context.Background(), guildID, voiceCh, parentCh)
 	mgr.NotifyEvent(PlaybackStateEvent{GuildID: guildID, Kind: PlaybackEventPlay})
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 2
-	}, "expected parent notice + msg1 for Track 1")
+		return len(r.msgCreates) == 1
+	}, "expected msg1 for Track 1")
 	thID := mgr.ThreadID(guildID)
 
 	// Multiple notifications for Track 1 + periodic tick must edit msg1 in place (no duplicate CreateMessage).
@@ -862,7 +859,7 @@ func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
 	}, "expected msg1 edited on periodic tick")
 
 	r.mu.Lock()
-	if len(r.msgCreates) != 2 {
+	if len(r.msgCreates) != 1 {
 		t.Fatalf("expected no duplicate CreateMessage for Track 1, got %d", len(r.msgCreates))
 	}
 	msg1ID := r.msgUpdates[0].messageID
@@ -878,7 +875,7 @@ func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 3 && len(r.msgUpdates) == updatesBeforeTrack2+1
+		return len(r.msgCreates) == 2 && len(r.msgUpdates) == updatesBeforeTrack2+1
 	}, "expected msg1 finalized to Completed and msg2 created for Track 2")
 
 	// Subsequent tick edits msg2, never msg1.
@@ -926,7 +923,7 @@ func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 4
+		return len(r.msgCreates) == 3
 	}, "expected fresh msg3 after !stop + !play")
 
 	// 4. Natural queue completion edits msg3 once to Completed / 100%, stops ticker, and keeps thread open.
@@ -976,7 +973,7 @@ func TestSessionThreadManagerTrackByTrackLifecycle(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 5
+		return len(r.msgCreates) == 4
 	}, "expected retry CreateMessage for Track 4 to succeed")
 	r.mu.Lock()
 	if len(r.msgUpdates) != updatesBeforeEOF+1 {
@@ -1066,7 +1063,7 @@ func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 2
+		return len(r.msgCreates) == 1
 	}, "expected msg1 created")
 
 	snapMu.Lock()
@@ -1076,10 +1073,10 @@ func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 3 && len(r.msgUpdates) == 1
+		return len(r.msgCreates) == 2 && len(r.msgUpdates) == 1
 	}, "expected msg1 finalized to Completed and msg2 created on queued transition")
 	r.mu.Lock()
-	if !sawCompletedUpdate || createsAtCompletedUpdate != 2 {
+	if !sawCompletedUpdate || createsAtCompletedUpdate != 1 {
 		t.Fatalf("expected msg1 finalized before msg2 creation (createsAtUpdate=%d, saw=%v)", createsAtCompletedUpdate, sawCompletedUpdate)
 	}
 	msg1ID := r.msgUpdates[0].messageID
@@ -1118,7 +1115,7 @@ func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return !failUpdate.Load() && len(r.msgCreates) == 4
+		return !failUpdate.Load() && len(r.msgCreates) == 3
 	}, "expected Track 2b created despite failed Completed UpdateMessage on msg2")
 
 	// 2. Final Completed UpdateMessage failure detaches state cleanly and subsequent Track 3 creates msg3.
@@ -1142,7 +1139,7 @@ func TestSessionThreadManagerNaturalCompletionEdgeCases(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 5
+		return len(r.msgCreates) == 4
 	}, "expected fresh msg3 after failed Completed UpdateMessage")
 
 	// 3. Failed CreateMessage for Track 4 followed by natural completion does not create or edit a message.
@@ -1280,7 +1277,7 @@ func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) >= 4 // 2 parent notices + 2 track messages
+		return len(r.msgCreates) >= 2 // 2 track messages, no parent notices
 	}, "expected initial messages for guild1 and guild2")
 
 	// 2. Rapid >32 consecutive skips on guild1 (Track 1 -> Track 36) before worker wakes; guild2 also skips concurrently.
@@ -1307,7 +1304,7 @@ func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgUpdates) >= 2 && len(r.msgCreates) >= 5
+		return len(r.msgUpdates) >= 2 && len(r.msgCreates) >= 3
 	}, "expected Skipped updates for guild1 & guild2 and Track 36 creation")
 
 	r.mu.Lock()
@@ -1328,8 +1325,8 @@ func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
 	if !sawG1Skipped || !sawG2Skipped {
 		t.Fatalf("missing Skipped updates: g1=%v g2=%v", sawG1Skipped, sawG2Skipped)
 	}
-	if len(r.msgCreates) != 5 {
-		t.Fatalf("expected exactly 5 CreateMessages (no retroactive 2..35), got %d", len(r.msgCreates))
+	if len(r.msgCreates) != 3 {
+		t.Fatalf("expected exactly 3 CreateMessages (no retroactive 2..35), got %d", len(r.msgCreates))
 	}
 	r.mu.Unlock()
 
@@ -1349,7 +1346,7 @@ func TestSessionThreadManagerSkippedPresentation(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 6 && !failUpdate.Load()
+		return len(r.msgCreates) == 4 && !failUpdate.Load()
 	}, "expected Track 37 created after 404 on Track 36 Skipped update")
 
 	// Verify AckSkips ran before/with Track 37 and cleared Track 36.
@@ -1429,7 +1426,7 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	ctx := context.Background()
 	mgr.EnsureSession(ctx, guildID, voiceCh, parentCh)
 
-	// 1. Play Track 1 and wait for its Now Playing message (msgCreates[1], after parent notice).
+	// 1. Play Track 1 and wait for its Now Playing message inside the thread.
 	res1, err := pb.Play(ctx, guildID, TrackSpec{
 		Source:      "track1.mp3",
 		DisplayName: "Track 1",
@@ -1441,7 +1438,7 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 2
+		return len(r.msgCreates) == 1
 	}, "expected Track 1 Now Playing message")
 
 	// Gate PlaybackManager.runObserver deterministically on Pause so Stop -> Play coalesce in latestEvents.
@@ -1466,7 +1463,7 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 3 && len(r.msgUpdates) >= 1
+		return len(r.msgCreates) == 2 && len(r.msgUpdates) >= 1
 	}, "expected Track 1 finalized and Track 2 created after coalesced Stop -> Play")
 
 	lastUpdateWithTitle := func(title string) string {
@@ -1508,7 +1505,7 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 4
+		return len(r.msgCreates) == 3
 	}, "expected Track 3 created after ForceResetGuild -> Play")
 
 	forceBody := lastUpdateWithTitle("Track 2")
@@ -1536,7 +1533,7 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 5
+		return len(r.msgCreates) == 4
 	}, "expected Track 4 created after natural completion")
 
 	natBody := lastUpdateWithTitle("Track 3")
@@ -1550,7 +1547,7 @@ func TestSessionThreadManagerCoalescedStopPlayIntegration(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 6
+		return len(r.msgCreates) == 5
 	}, "expected Track 5 created after Skip")
 
 	skipBody := lastUpdateWithTitle("Track 4")
@@ -1638,7 +1635,7 @@ func TestSessionThreadManagerStopCoalescingAndFailureModes(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 2
+		return len(r.msgCreates) == 1
 	}, "expected Track 1 message created")
 
 	// 2. Coalesced Stop -> Play before session worker wakes (Layer 2).
@@ -1657,7 +1654,7 @@ func TestSessionThreadManagerStopCoalescingAndFailureModes(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 3 && len(r.msgUpdates) == 2
+		return len(r.msgCreates) == 2 && len(r.msgUpdates) == 2
 	}, "expected Track 1 finalized as Stopped and Track 2 created")
 
 	r.mu.Lock()
@@ -1685,7 +1682,7 @@ func TestSessionThreadManagerStopCoalescingAndFailureModes(t *testing.T) {
 	waitThreadUntil(t, 2*time.Second, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return len(r.msgCreates) == 4 && !failUpdate.Load()
+		return len(r.msgCreates) == 3 && !failUpdate.Load()
 	}, "expected Track 4 created even when Track 2 Stopped update failed")
 
 	mu.Lock()
@@ -1779,7 +1776,7 @@ func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
 		waitThreadUntil(t, 2*time.Second, func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return len(r.msgCreates) == 2
+			return len(r.msgCreates) == 1
 		}, "expected initial Now Playing message")
 
 		updatesBefore := 0
@@ -1834,7 +1831,7 @@ func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
 		waitThreadUntil(t, 2*time.Second, func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return len(r.msgCreates) == 2
+			return len(r.msgCreates) == 1
 		}, "expected Move Track message created")
 		th1 := mgr.ThreadID(guildID)
 
@@ -1878,7 +1875,7 @@ func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
 		waitThreadUntil(t, 2*time.Second, func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return len(r.msgCreates) == 2
+			return len(r.msgCreates) == 1
 		}, "expected Shutdown Track message created")
 
 		expiredCtx, cancel := context.WithCancel(context.Background())
@@ -1926,7 +1923,7 @@ func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
 			waitThreadUntil(t, 2*time.Second, func() bool {
 				r.mu.Lock()
 				defer r.mu.Unlock()
-				return len(r.msgCreates) == 2
+				return len(r.msgCreates) == 1
 			}, "expected message created")
 
 			if err := mgr.ArchiveSession(context.Background(), guildID); err != nil {
@@ -1982,7 +1979,7 @@ func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
 		waitThreadUntil(t, 2*time.Second, func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return len(r.msgCreates) == 2
+			return len(r.msgCreates) == 1
 		}, "expected Old Track created")
 
 		// Block worker inside UpdateMessage, then start ArchiveSession concurrently.
@@ -2013,7 +2010,7 @@ func TestSessionThreadManagerFinalizeBeforeArchival(t *testing.T) {
 		waitThreadUntil(t, 2*time.Second, func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return len(r.msgCreates) == 4 // 2 sessions * (parent notice + Now Playing)
+			return len(r.msgCreates) == 2 // 2 sessions * Now Playing
 		}, "expected New Track created in new session")
 
 		r.mu.Lock()
